@@ -215,6 +215,7 @@ CREATE TABLE diagnostics (
     end_line        INTEGER CHECK(end_line IS NULL OR end_line >= 1),
     end_col         INTEGER CHECK(end_col IS NULL OR end_col >= 1),
     related_node_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK(domain != 'file' OR file_id IS NOT NULL),
     CHECK(
         (file_id IS NULL AND line IS NULL AND col IS NULL AND end_line IS NULL AND end_col IS NULL) OR
         (file_id IS NOT NULL AND line IS NOT NULL AND col IS NOT NULL)
@@ -534,7 +535,7 @@ pub fn inspect_db_state(conn: &Connection) -> Result<DbState, StoreError> {
     if user_version == 0 {
         let object_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND type IN ('table','view','index','trigger')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND type IN ('table','view','index','trigger')",
                 [],
                 |r| r.get(0),
             )
@@ -591,7 +592,7 @@ pub fn inspect_db_state(conn: &Connection) -> Result<DbState, StoreError> {
 
 fn verify_schema_objects(conn: &Connection) -> Result<Option<String>, StoreError> {
     let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
         .map_err(map_sqlite_error)?;
     let tables: BTreeSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -604,7 +605,7 @@ fn verify_schema_objects(conn: &Connection) -> Result<Option<String>, StoreError
         }
     }
     let mut idx_stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT GLOB 'sqlite_*'")
         .map_err(map_sqlite_error)?;
     let indexes: BTreeSet<String> = idx_stmt
         .query_map([], |r| r.get::<_, String>(0))

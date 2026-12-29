@@ -525,8 +525,18 @@ fn publish_inner(
 }
 
 fn validate_plan(plan: &PublicationPlan) -> Result<(), StoreError> {
+    if plan.settings_path.as_ref().is_some_and(RepoPath::is_root) {
+        return Err(StoreError::CorruptIndex(
+            "settings_path must not be the repository root".to_string(),
+        ));
+    }
     let mut upsert_paths = BTreeSet::new();
     for f in &plan.upserted_files {
+        if f.path.is_root() {
+            return Err(StoreError::CorruptIndex(
+                "IntrinsicFile.path must not be the repository root".to_string(),
+            ));
+        }
         if !upsert_paths.insert(f.path.as_str()) {
             return Err(StoreError::CorruptIndex(format!(
                 "duplicate upserted file path '{}'",

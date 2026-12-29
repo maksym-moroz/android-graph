@@ -100,6 +100,10 @@ fn verify_full(
             FreshnessState::Unknown,
             Some("freshness_check_timed_out".to_string()),
         ),
+        Err(AppError::SourceIo(SourceIoError::FileTooLarge(_))) => (
+            FreshnessState::Stale,
+            Some("oversized_input_discovered_during_verification".to_string()),
+        ),
         Err(AppError::SourceIo(
             SourceIoError::ConcurrentMutation(_)
             | SourceIoError::Missing(_)
@@ -656,6 +660,32 @@ room {
         assert_eq!(
             f_full_big.reason.as_deref(),
             Some("stored_file_exceeded_size_limit")
+        );
+
+        // Newly added oversized eligible file during full verification must report Stale, not Unknown.
+        std::fs::remove_file(&oversized).unwrap();
+        write_file(&repo, "app/src/main/kotlin/com/example/App.kt", "package com.example\nclass App\n");
+        run_index(&IndexOptions {
+            repo_root: repo.clone(),
+            db_path: Some(db.clone()),
+            full: false,
+        })
+        .unwrap();
+        let (meta2, stored2) = load_status(&repo, &db);
+        let new_oversized = repo.join("New.kt");
+        let f_new = std::fs::File::create(&new_oversized).unwrap();
+        f_new.set_len(64 * 1024 * 1024 + 1).unwrap();
+        drop(f_new);
+        let f_new_big = assess_freshness(
+            &canon,
+            &meta2,
+            &stored2,
+            &FreshnessOptions::for_verify(true),
+        );
+        assert_eq!(f_new_big.state, FreshnessState::Stale);
+        assert_eq!(
+            f_new_big.reason.as_deref(),
+            Some("oversized_input_discovered_during_verification")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

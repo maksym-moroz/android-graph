@@ -123,6 +123,8 @@ pub enum CursorValue {
 /// Expected SQLite storage class at a cursor tuple slot (enforces exact keyset binding).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorKind {
+    /// Non-null keyset marker slot emitting only `Int(0)`.
+    NonNullMarker,
     /// SQLite boolean `(k IS NULL)` slot accepting only `Int(0)` or `Int(1)`.
     NullFlag,
     Int,
@@ -219,7 +221,8 @@ pub fn validate_cursor_binding(
     for (val, kind) in decoded.sort_tuple.iter().zip(expected_kinds.iter()) {
         let ok = matches!(
             (val, kind),
-            (CursorValue::Int(0 | 1), CursorKind::NullFlag)
+            (CursorValue::Int(0), CursorKind::NonNullMarker)
+                | (CursorValue::Int(0 | 1), CursorKind::NullFlag)
                 | (CursorValue::Int(_), CursorKind::Int)
                 | (CursorValue::Text(_), CursorKind::Text)
         );
@@ -490,10 +493,7 @@ impl QueryEngine {
         match db_path.try_exists() {
             Ok(false) => return Err(QueryError::IndexMissing),
             Ok(true) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(QueryError::IndexInaccessible);
-            }
-            Err(e) => return Err(QueryError::CorruptIndex(e.to_string())),
+            Err(_) => return Err(QueryError::IndexInaccessible),
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(db_path, flags)
@@ -603,7 +603,7 @@ impl QueryEngine {
                     params_hash,
                     Some(&budget_key),
                     &[
-                        CursorKind::NullFlag,
+                        CursorKind::NonNullMarker,
                         CursorKind::Text,
                         CursorKind::Text,
                         CursorKind::Text,
@@ -1187,7 +1187,7 @@ impl QueryEngine {
                     "find_di_binding",
                     params_hash,
                     None,
-                    &[CursorKind::NullFlag, CursorKind::Text, CursorKind::Text],
+                    &[CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text],
                 )?;
                 Some(decoded.sort_tuple)
             } else {
@@ -1364,8 +1364,18 @@ impl QueryEngine {
                         QueryError::CorruptIndex(format!("DI binding '{reg_id}' missing col"))
                     })?)
                     .map_err(|_| QueryError::CorruptIndex("DI col out of range".to_string()))?,
-                    end_line_opt.and_then(|v| u32::try_from(v).ok()),
-                    end_col_opt.and_then(|v| u32::try_from(v).ok()),
+                    end_line_opt
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            QueryError::CorruptIndex("DI end_line out of range".to_string())
+                        })?,
+                    end_col_opt
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            QueryError::CorruptIndex("DI end_col out of range".to_string())
+                        })?,
                 )
                 .map_err(|e| QueryError::CorruptIndex(format!("invalid DI span: {e}")))?;
 
@@ -1818,10 +1828,10 @@ impl QueryEngine {
         }))?;
 
         let expected_kinds: &[CursorKind] = if req.view == "components" {
-            &[CursorKind::NullFlag, CursorKind::Text, CursorKind::Text]
+            &[CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text]
         } else {
             &[
-                CursorKind::NullFlag,
+                CursorKind::NonNullMarker,
                 CursorKind::Text,
                 CursorKind::Int,
                 CursorKind::Text,
@@ -1950,8 +1960,20 @@ impl QueryEngine {
                             ))
                         })?)
                         .map_err(|_| QueryError::CorruptIndex("filter col out of range".to_string()))?,
-                        end_line.and_then(|v| u32::try_from(v).ok()),
-                        end_col.and_then(|v| u32::try_from(v).ok()),
+                        end_line
+                            .map(u32::try_from)
+                            .transpose()
+                            .map_err(|_| {
+                                QueryError::CorruptIndex(
+                                    "filter end_line out of range".to_string(),
+                                )
+                            })?,
+                        end_col
+                            .map(u32::try_from)
+                            .transpose()
+                            .map_err(|_| {
+                                QueryError::CorruptIndex("filter end_col out of range".to_string())
+                            })?,
                     )
                     .map_err(|e| QueryError::CorruptIndex(format!("invalid filter span: {e}")))?;
 
@@ -2126,8 +2148,18 @@ impl QueryEngine {
                         ))
                     })?)
                     .map_err(|_| QueryError::CorruptIndex("component col out of range".to_string()))?,
-                    end_line.and_then(|v| u32::try_from(v).ok()),
-                    end_col.and_then(|v| u32::try_from(v).ok()),
+                    end_line
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            QueryError::CorruptIndex("component end_line out of range".to_string())
+                        })?,
+                    end_col
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            QueryError::CorruptIndex("component end_col out of range".to_string())
+                        })?,
                 )
                 .map_err(|e| QueryError::CorruptIndex(format!("invalid component span: {e}")))?;
 
@@ -2860,14 +2892,8 @@ fn interpret_gradle_edge_applicability(
         }
         None => false,
     };
-    let mut unknown_applicability = app_kind == Some("unknown");
-    let variant_dims = match parse_variant_dimensions(app_json, variant_hint) {
-        Ok(dims) => dims,
-        Err(_) => {
-            unknown_applicability = true;
-            BTreeMap::new()
-        }
-    };
+    let unknown_applicability = app_kind == Some("unknown");
+    let variant_dims = parse_variant_dimensions(app_json, variant_hint)?;
     Ok(EdgeApplicability {
         has_guards,
         unknown_applicability,
@@ -3532,6 +3558,14 @@ fn load_room_tables(conn: &Connection, ver_node_id: &str) -> Result<Vec<RoomTabl
             }
         }
         pk_entries.sort_by_key(|(pos, _)| *pos);
+        for (idx, (pos, col_name)) in pk_entries.iter().enumerate() {
+            let expected = (idx + 1) as i64;
+            if *pos != expected {
+                return Err(QueryError::CorruptIndex(format!(
+                    "room table '{table_name}' primary key column '{col_name}' has non-contiguous pk_position {pos} (expected {expected})"
+                )));
+            }
+        }
         let primary_key_columns = pk_entries.into_iter().map(|(_, name)| name).collect();
 
         // Load indices.
@@ -4062,7 +4096,10 @@ pub fn validate_di_type_query(query: &str, match_mode: &str) -> Result<&'static 
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{TraceEdge, TracePass, bfs_trace, matches_di_type, raw_classifier, EdgeApplicability};
+    use super::{
+        EdgeApplicability, QueryError, TraceEdge, TracePass, bfs_trace,
+        interpret_gradle_edge_applicability, matches_di_type, raw_classifier,
+    };
     use analysis::provenance::Knowledge;
     use std::collections::BTreeMap;
 
@@ -4207,5 +4244,18 @@ mod unit_tests {
         assert!(clean.hops.is_none());
         assert_eq!(clean.stop_reason, "EXHAUSTED");
         assert!(clean.unresolved_frontier_edges.is_empty());
+    }
+
+    #[test]
+    fn malformed_gradle_applicability_fails_loud() {
+        assert!(matches!(
+            interpret_gradle_edge_applicability(
+                Some("variant_scoped"),
+                Some(r#"{"dimensions":{"flavor":42}}"#),
+                Some("[]"),
+                None,
+            ),
+            Err(QueryError::CorruptIndex(_))
+        ));
     }
 }

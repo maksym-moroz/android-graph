@@ -188,9 +188,17 @@ impl BlastSectionArg {
     }
 }
 
+fn parse_non_blank_arg(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("target must not be blank".to_string());
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct BlastRadiusArgs {
     /// Target module path (e.g. `:core:ui`), canonical module ID, or repo-relative file path.
+    #[arg(value_parser = parse_non_blank_arg)]
     pub target: String,
     /// Target interpretation mode.
     #[arg(long, value_enum, default_value_t = TargetKindArg::Auto)]
@@ -454,8 +462,10 @@ impl TraceToKindArg {
 #[derive(Clone, Debug, Args)]
 pub struct TraceArgs {
     /// Source module path or canonical module ID.
+    #[arg(value_parser = parse_non_blank_arg)]
     pub from: String,
     /// Destination module path, canonical ID, or external coordinate.
+    #[arg(value_parser = parse_non_blank_arg)]
     pub to: String,
     /// Destination target interpretation mode.
     #[arg(long, value_enum, default_value_t = TraceToKindArg::Auto)]
@@ -788,6 +798,9 @@ mod tests {
 
         assert!(parse(&["agm", "query", "blast-radius", ":app", "--limit", "0"]).is_err());
         assert!(parse(&["agm", "query", "blast-radius", ":app", "--limit", "51"]).is_err());
+        assert!(parse(&["agm", "query", "blast-radius", " "]).is_err());
+        assert!(parse(&["agm", "query", "trace", ":app", ""]).is_err());
+        assert!(parse(&["agm", "query", "trace", "   ", ":core"]).is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use analysis::contracts::DomainKind;
+use analysis::contracts::{DomainKind, ParseStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::index::open_readonly_conn;
@@ -68,7 +68,7 @@ struct CoverageDiag {
 struct SnapshotData {
     meta: SnapshotMeta,
     domains: BTreeSet<DomainKind>,
-    file_status: BTreeMap<String, String>,
+    file_status: BTreeMap<String, ParseStatus>,
     room_histories: BTreeSet<String>,
     room_versions: BTreeSet<(String, i64)>,
     room_ver_to_history: BTreeMap<String, String>,
@@ -186,7 +186,7 @@ pub fn diff_snapshots(
     // 4. File parse status regressions (ok -> partial/error, partial -> error).
     for (path, base_status) in &base_data.file_status {
         if let Some(head_status) = head_data.file_status.get(path)
-            && parse_status_regressed(base_status, head_status)
+            && parse_status_regressed(*base_status, *head_status)
         {
             regressed_files.insert(path.clone());
         }
@@ -331,10 +331,11 @@ fn compare_items(
     }
 }
 
-fn parse_status_regressed(base: &str, head: &str) -> bool {
+fn parse_status_regressed(base: ParseStatus, head: ParseStatus) -> bool {
     matches!(
         (base, head),
-        ("ok", "partial" | "error") | ("partial", "error")
+        (ParseStatus::Ok, ParseStatus::Partial | ParseStatus::Error)
+            | (ParseStatus::Partial, ParseStatus::Error)
     )
 }
 
@@ -395,7 +396,10 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
             .map_err(map_sqlite_error)?;
         for row in rows {
             let (p, s) = row.map_err(map_sqlite_error)?;
-            file_status.insert(p, s);
+            let status = ParseStatus::from_db_str(&s).ok_or_else(|| {
+                StoreError::CorruptIndex(format!("unknown parse_status '{s}' for file '{p}'"))
+            })?;
+            file_status.insert(p, status);
         }
     }
 
@@ -509,10 +513,13 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
             let dom_str: String = r.get(1).map_err(map_sqlite_error)?;
             let kind: String = r.get(2).map_err(map_sqlite_error)?;
             let hash = blob_to_array32(r.get(3).map_err(map_sqlite_error)?, "nodes.semantic_hash")?;
+            let dom = DomainKind::from_db_str(&dom_str).ok_or_else(|| {
+                StoreError::CorruptIndex(format!("unknown node domain '{dom_str}'"))
+            })?;
             nodes.insert(
                 id,
                 CanonicalItem {
-                    domain: DomainKind::from_db_str(&dom_str),
+                    domain: Some(dom),
                     kind,
                     semantic_hash: hash,
                     evidence_paths: BTreeSet::new(),
@@ -547,10 +554,13 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
             let dom_str: String = r.get(1).map_err(map_sqlite_error)?;
             let kind: String = r.get(2).map_err(map_sqlite_error)?;
             let hash = blob_to_array32(r.get(3).map_err(map_sqlite_error)?, "edges.semantic_hash")?;
+            let dom = DomainKind::from_db_str(&dom_str).ok_or_else(|| {
+                StoreError::CorruptIndex(format!("unknown edge domain '{dom_str}'"))
+            })?;
             edges.insert(
                 id,
                 CanonicalItem {
-                    domain: DomainKind::from_db_str(&dom_str),
+                    domain: Some(dom),
                     kind,
                     semantic_hash: hash,
                     evidence_paths: BTreeSet::new(),
@@ -597,10 +607,17 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
             if let Some(p) = path {
                 evidence_paths.insert(p);
             }
+            let domain = if dom_str == "file" {
+                None
+            } else {
+                Some(DomainKind::from_db_str(&dom_str).ok_or_else(|| {
+                    StoreError::CorruptIndex(format!("unknown diagnostic domain '{dom_str}'"))
+                })?)
+            };
             diagnostics.insert(
                 id,
                 CanonicalItem {
-                    domain: DomainKind::from_db_str(&dom_str),
+                    domain,
                     kind: reason_code,
                     semantic_hash: hash,
                     evidence_paths,
