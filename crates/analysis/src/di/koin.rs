@@ -6,7 +6,7 @@ use tree_sitter::Node;
 
 use crate::di::kotlin_ast::{
     children_of_kind, clean_type_text, extract_simple_string_literal, first_child_of_kind,
-    function_receiver_type, function_return_type, has_modifier, parse_kclass_list_arg,
+    function_receiver_type, function_return_type, has_modifier, parse_kclass_list_arg_checked,
     parse_kclass_ref, parse_simple_string_arg, property_declared_type, property_initializer,
     property_name, split_value_arg,
 };
@@ -23,6 +23,7 @@ use crate::model::di::{
     DiRawImport, DiRawModuleFact, DiRawRequestFact, Lifetime, OriginTag, RequestContext,
     RequestKind, RequestOwnerKind,
 };
+use crate::provenance::Span;
 use crate::syntax::ParsedSyntax;
 
 pub struct KoinExtractResult {
@@ -469,15 +470,17 @@ fn match_koin_module_call<'a>(
     source: &str,
     ctx: &KoinFileCtx<'_>,
 ) -> Option<(Node<'a>, Node<'a>)> {
-    if expr.kind() != "call_expression" || !ctx.is_likely_koin_file() {
+    if expr.kind() != "call_expression" {
         return None;
     }
     let callee = expr.named_child(0)?;
     let callee_txt = node_text(callee, source).trim();
-    if !matches!(
+    let is_qualified = matches!(
         callee_txt,
-        "module" | "org.koin.dsl.module" | "lazyModule" | "org.koin.dsl.lazyModule"
-    ) {
+        "org.koin.dsl.module" | "org.koin.dsl.lazyModule"
+    );
+    let is_unqualified = matches!(callee_txt, "module" | "lazyModule");
+    if !is_qualified && !(is_unqualified && ctx.is_likely_koin_file()) {
         return None;
     }
     let lambda = first_child_of_kind(expr, "annotated_lambda")
@@ -649,6 +652,17 @@ fn parse_koin_binding_or_chain<'tree>(
                         for va in children_of_kind(vargs, "value_argument") {
                             if let Some(k) = parse_kclass_ref(node_text(va, source)) {
                                 extra_secondary_types.push(k);
+                            } else {
+                                emit_koin_custom_dsl(
+                                    syntax,
+                                    cur,
+                                    module_fact,
+                                    "bind_unsupported_operand",
+                                    None,
+                                    current_scope,
+                                    fp_counts,
+                                    out,
+                                );
                             }
                         }
                     }
@@ -658,7 +672,21 @@ fn parse_koin_binding_or_chain<'tree>(
                 "binds" => {
                     if let Some(vargs) = first_child_of_kind(cur, "value_arguments") {
                         for va in children_of_kind(vargs, "value_argument") {
-                            extra_secondary_types.extend(parse_kclass_list_arg(node_text(va, source)));
+                            let (parsed, has_unsupported) =
+                                parse_kclass_list_arg_checked(node_text(va, source));
+                            extra_secondary_types.extend(parsed);
+                            if has_unsupported {
+                                emit_koin_custom_dsl(
+                                    syntax,
+                                    cur,
+                                    module_fact,
+                                    "binds_unsupported_operand",
+                                    None,
+                                    current_scope,
+                                    fp_counts,
+                                    out,
+                                );
+                            }
                         }
                     }
                     cur = receiver;
@@ -668,14 +696,25 @@ fn parse_koin_binding_or_chain<'tree>(
                     if let Some(lambda) = first_child_of_kind(cur, "annotated_lambda")
                         .and_then(|al| first_child_of_kind(al, "lambda_literal"))
                     {
-                        parse_with_options_lambda(
+                        let unsupported_opts = parse_with_options_lambda(
                             ctx,
+                            syntax,
                             lambda,
                             source,
                             &mut extra_secondary_types,
                             &mut extra_qualifier,
                             &mut extra_override,
                         );
+                        for (label, opt_span) in unsupported_opts {
+                            emit_koin_custom_dsl_at_span(
+                                module_fact,
+                                &label,
+                                current_scope,
+                                fp_counts,
+                                opt_span,
+                                out,
+                            );
+                        }
                     }
                     cur = receiver;
                     continue;
@@ -700,7 +739,24 @@ fn parse_koin_binding_or_chain<'tree>(
         {
             match op.as_str() {
                 "bind" | "binds" => {
-                    extra_secondary_types.extend(parse_secondary_bind_expr(&op, rhs, source));
+                    let (parsed, has_unsupported) = parse_secondary_bind_expr(&op, rhs, source);
+                    extra_secondary_types.extend(parsed);
+                    if has_unsupported {
+                        emit_koin_custom_dsl(
+                            syntax,
+                            cur,
+                            module_fact,
+                            if op == "bind" {
+                                "bind_unsupported_operand"
+                            } else {
+                                "binds_unsupported_operand"
+                            },
+                            None,
+                            current_scope,
+                            fp_counts,
+                            out,
+                        );
+                    }
                 }
                 "onClose" => {}
                 _ => {
@@ -1004,21 +1060,43 @@ fn handle_decomposed_koin_call<'tree>(
         .value_args_node
         .and_then(|va| extract_koin_qualifier_from_vargs(ctx, va, source))
         .or(extra_qualifier);
-    let mut declared_override = d
+    let (varg_override, dynamic_override_span) = d
         .value_args_node
-        .and_then(|va| extract_override_from_vargs(va, source))
-        .or(extra_override);
+        .map(|va| extract_override_from_vargs(syntax, va, source))
+        .unwrap_or((None, None));
+    if let Some(dyn_span) = dynamic_override_span {
+        emit_koin_custom_dsl_at_span(
+            module_fact,
+            "dynamic_override",
+            current_scope,
+            fp_counts,
+            dyn_span,
+            out,
+        );
+    }
+    let mut declared_override = varg_override.or(extra_override);
 
     if is_of_builder {
         if let Some(opt_lambda) = d.lambda_literal {
-            parse_with_options_lambda(
+            let unsupported_opts = parse_with_options_lambda(
                 ctx,
+                syntax,
                 opt_lambda,
                 source,
                 &mut extra_secondary_types,
                 &mut qualifier,
                 &mut declared_override,
             );
+            for (label, opt_span) in unsupported_opts {
+                emit_koin_custom_dsl_at_span(
+                    module_fact,
+                    &label,
+                    current_scope,
+                    fp_counts,
+                    opt_span,
+                    out,
+                );
+            }
         }
 
         let callable_ref = d
@@ -1354,23 +1432,53 @@ fn split_infix<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, String, No
     }
 }
 
-fn parse_secondary_bind_expr(op: &str, rhs: Node<'_>, source: &str) -> Vec<String> {
+fn emit_koin_custom_dsl_at_span(
+    module_fact: &DiRawModuleFact,
+    label: &str,
+    current_scope: Option<&str>,
+    fp_counts: &mut std::collections::BTreeMap<String, usize>,
+    span: Span,
+    out: &mut KoinExtractResult,
+) {
+    let fp = format!(
+        "koin_dsl:{}:*:{}",
+        crate::id::pct_enc(label),
+        crate::id::pct_enc(current_scope.unwrap_or("root"))
+    );
+    let dup_idx = *fp_counts
+        .entry(fp.clone())
+        .and_modify(|v| *v += 1)
+        .or_insert(0);
+    let owner_key = format!("{}#{fp}#{dup_idx}", module_fact.symbol);
+    out.meta_annotations.push(make_meta(
+        META_KOIN_CUSTOM_DSL,
+        vec![owner_key, label.to_string()],
+        span,
+    ));
+}
+
+fn parse_secondary_bind_expr(op: &str, rhs: Node<'_>, source: &str) -> (Vec<String>, bool) {
     let txt = node_text(rhs, source).trim();
     if op == "bind" {
-        parse_kclass_ref(txt).into_iter().collect()
+        match parse_kclass_ref(txt) {
+            Some(k) => (vec![k], false),
+            None => (Vec::new(), true),
+        }
     } else {
-        parse_kclass_list_arg(txt)
+        parse_kclass_list_arg_checked(txt)
     }
 }
 
 fn parse_with_options_lambda(
     ctx: &KoinFileCtx<'_>,
+    syntax: &ParsedSyntax,
     lambda: Node<'_>,
     source: &str,
     secondary_types: &mut Vec<String>,
     qualifier: &mut Option<String>,
     declared_override: &mut Option<bool>,
-) {
+) -> Vec<(String, Span)> {
+    let mut unsupported = Vec::new();
     let mut c = lambda.walk();
     for ch in lambda.children(&mut c) {
         let stmt = if ch.kind() == "statement" {
@@ -1393,6 +1501,11 @@ fn parse_with_options_lambda(
                         for va in children_of_kind(vargs, "value_argument") {
                             if let Some(k) = parse_kclass_ref(node_text(va, source)) {
                                 secondary_types.push(k);
+                            } else {
+                                unsupported.push((
+                                    "bind_unsupported_operand".to_string(),
+                                    node_span(syntax, stmt),
+                                ));
                             }
                         }
                     }
@@ -1400,7 +1513,15 @@ fn parse_with_options_lambda(
                 "binds" => {
                     if let Some(vargs) = first_child_of_kind(stmt, "value_arguments") {
                         for va in children_of_kind(vargs, "value_argument") {
-                            secondary_types.extend(parse_kclass_list_arg(node_text(va, source)));
+                            let (parsed, has_unsupported) =
+                                parse_kclass_list_arg_checked(node_text(va, source));
+                            secondary_types.extend(parsed);
+                            if has_unsupported {
+                                unsupported.push((
+                                    "binds_unsupported_operand".to_string(),
+                                    node_span(syntax, stmt),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1410,7 +1531,13 @@ fn parse_with_options_lambda(
                 "override" => {
                     *declared_override = Some(true);
                 }
-                _ => {}
+                "createdAtStart" => {}
+                other => {
+                    unsupported.push((
+                        format!("with_options:{other}"),
+                        node_span(syntax, stmt),
+                    ));
+                }
             }
         } else if stmt.kind() == "assignment" {
             let txt = node_text(stmt, source);
@@ -1424,11 +1551,17 @@ fn parse_with_options_lambda(
                         *declared_override = Some(true);
                     } else if rhs == "false" {
                         *declared_override = Some(false);
+                    } else {
+                        unsupported.push((
+                            "dynamic_override".to_string(),
+                            node_span(syntax, stmt),
+                        ));
                     }
                 }
             }
         }
     }
+    unsupported
 }
 
 fn extract_type_arg_first(call_node: Node<'_>, source: &str) -> Option<String> {
@@ -1449,20 +1582,24 @@ fn extract_callable_ref_from_vargs(vargs: Node<'_>, source: &str) -> Option<Stri
     None
 }
 
-fn extract_override_from_vargs(vargs: Node<'_>, source: &str) -> Option<bool> {
+fn extract_override_from_vargs(
+    syntax: &ParsedSyntax,
+    vargs: Node<'_>,
+    source: &str,
+) -> (Option<bool>, Option<Span>) {
     for va in children_of_kind(vargs, "value_argument") {
         let (arg_name, expr_opt) = split_value_arg(va, source);
         if arg_name == Some("override")
             && let Some(expr) = expr_opt
         {
             match node_text(expr, source).trim() {
-                "true" => return Some(true),
-                "false" => return Some(false),
-                _ => {}
+                "true" => return (Some(true), None),
+                "false" => return (Some(false), None),
+                _ => return (None, Some(node_span(syntax, expr))),
             }
         }
     }
-    None
+    (None, None)
 }
 
 fn extract_koin_qualifier_from_vargs(

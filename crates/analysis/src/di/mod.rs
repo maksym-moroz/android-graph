@@ -3341,4 +3341,137 @@ val reqIdModule = module {
             "semantic DiRequestId should encode resolved target type: {ids_b:?}"
         );
     }
+
+    #[test]
+    fn b4_qualified_koin_visibility_partial_operands_and_diag_ids() {
+        // 1. Qualified org.koin.dsl.module & lazyModule with zero imports; bare module excluded.
+        let qualified = parse_kt(
+            "feature/src/main/kotlin/com/example/Qual.kt",
+            r#"package com.example
+class Foo
+class Bar
+val m1 = org.koin.dsl.module { single { Foo() } }
+val m2 = org.koin.dsl.lazyModule { single { Bar() } }
+"#,
+        );
+        let (oq, _) = resolve_files(&[qualified], &GradleContextFacts::empty());
+        assert_eq!(di_proj(&oq).modules.len(), 2);
+        assert_eq!(di_proj(&oq).bindings.len(), 2);
+
+        let unrelated = parse_kt(
+            "feature/src/main/kotlin/com/example/Unrel.kt",
+            "package com.example\nclass Baz\nval m = module { single { Baz() } }\n",
+        );
+        let (ou, _) = resolve_files(&[unrelated], &GradleContextFacts::empty());
+        assert!(di_proj(&ou).modules.is_empty());
+
+        // 2. main -> test/debug visibility blocked; equal-ranked ambiguity is Heuristic and order-independent.
+        let main_parent = parse_kt(
+            "app/src/main/kotlin/com/example/MainMod.kt",
+            "package com.example\nimport org.koin.dsl.module\nval parent = module { includes(childMod) }\n",
+        );
+        let test_child = parse_kt(
+            "app/src/test/kotlin/com/example/ChildMod.kt",
+            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
+        );
+        let (o_vis, _) = resolve_files(&[main_parent.clone(), test_child], &GradleContextFacts::empty());
+        assert!(
+            !o_vis.edges.iter().any(|e| e.kind() == "includes"),
+            "main module must not resolve test-only include candidate"
+        );
+
+        let dup_a = parse_kt(
+            "app/src/main/kotlin/com/example/DupA.kt",
+            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
+        );
+        let dup_b = parse_kt(
+            "app/src/main/kotlin/com/example/DupB.kt",
+            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
+        );
+        let main_short = parse_kt(
+            "app/src/main/kotlin/com/example/Parent.kt",
+            "package com.example\nimport org.koin.dsl.module\nval parent = module { includes(childMod) }\n",
+        );
+        let (o_ab, _) = resolve_files(
+            &[main_short.clone(), dup_a.clone(), dup_b.clone()],
+            &GradleContextFacts::empty(),
+        );
+        let (o_ba, _) = resolve_files(&[dup_b, dup_a, main_short], &GradleContextFacts::empty());
+        let inc_ab: Vec<_> = o_ab.edges.iter().filter(|e| e.kind() == "includes").collect();
+        let inc_ba: Vec<_> = o_ba.edges.iter().filter(|e| e.kind() == "includes").collect();
+        assert_eq!(inc_ab.len(), 1);
+        assert_eq!(inc_ab[0].knowledge(), Knowledge::Heuristic);
+        assert_eq!(inc_ab[0].reason_code(), Some(ReasonCode::AmbiguousBinding));
+        assert_eq!(inc_ab[0].to_id(), inc_ba[0].to_id());
+
+        // 3. Strict parse_kclass_ref, partial KClass list, withOptions, dynamic override, createdAtStart.
+        assert!(crate::di::kotlin_ast::parse_kclass_ref("Api::class.java").is_none());
+        let koin_opts = parse_kt(
+            "app/src/main/kotlin/com/example/Opts.kt",
+            r#"package com.example
+import org.koin.dsl.module
+import org.koin.core.module.dsl.singleOf
+import org.koin.core.module.dsl.withOptions
+interface Api
+class Impl : Api
+val flag = true
+val optsMod = module {
+    single { Impl() } binds arrayOf(Api::class, resolveType())
+    singleOf(::Impl) { createdAtStart() }
+    singleOf(::Impl) { customOptions() }
+    single(override = flag) { Impl() }
+}
+"#,
+        );
+        let (o_opts, _) = resolve_files(&[koin_opts], &GradleContextFacts::empty());
+        let dsl_keys: Vec<_> = o_opts
+            .diagnostics
+            .iter()
+            .filter(|d| d.reason_code == ReasonCode::UnsupportedDsl)
+            .collect();
+        assert!(
+            dsl_keys.len() >= 3,
+            "expected diagnostics for binds partial list, customOptions, and dynamic override: {dsl_keys:?}"
+        );
+
+        let dagger_partial = parse_kt(
+            "app/src/main/kotlin/com/example/DaggerPartial.kt",
+            r#"package com.example
+import dagger.Module
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+@Module
+@InstallIn(value = [SingletonComponent::class, dynamicComp()])
+object BadMod
+"#,
+        );
+        let (o_dp, _) = resolve_files(&[dagger_partial], &GradleContextFacts::empty());
+        assert!(
+            o_dp.nodes.iter().any(|n| n.kind() == "di_module" && n.knowledge() != Knowledge::Declared),
+            "partial @InstallIn must downgrade module knowledge"
+        );
+
+        // 4. Simultaneous unresolved include and unresolved extension both retained.
+        let both = parse_kt(
+            "app/src/main/kotlin/com/example/Both.kt",
+            r#"package com.example
+import org.koin.dsl.module
+val bothMod = module {
+    includes(missingMod)
+    missingModuleAdditions()
+}
+"#,
+        );
+        let (o_both, _) = resolve_files(&[both], &GradleContextFacts::empty());
+        let keys: std::collections::BTreeSet<_> = o_both
+            .diagnostics
+            .iter()
+            .map(|d| d.message_key.as_str())
+            .collect();
+        assert!(keys.contains("koin_unresolved_include"), "missing include diag: {keys:?}");
+        assert!(
+            keys.contains("koin_unresolved_extension"),
+            "missing extension diag: {keys:?}"
+        );
+    }
 }
