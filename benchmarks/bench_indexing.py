@@ -197,9 +197,9 @@ def _base_mutations(repo: str) -> list[tuple[str, tuple[MutationSpec, ...], tupl
                         ops=(EditOp(kind="append_bytes", payload=_b("\n// benchmark comment probe (non-semantic)\n")),),
                     ),
                 ),
-                ("gradle", "room", "manifest", "di"),
-                ("gradle", "room", "manifest", "di"),
-                "Trailing comment edit; causal facts_blob diff captured in diagnostic_probes.comment_edit_probes.",
+                (),
+                ("gradle",),
+                "Trailing comment edit; facts_hash unchanged so no domain output is republished.",
                 None,
             ),
             (
