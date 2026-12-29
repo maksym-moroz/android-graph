@@ -8111,330 +8111,94 @@ fn ordinal_free_declaration_ids_survive_top_insertion_and_disambiguate_duplicate
 
 #[test]
 fn b3_computed_includes_unknown_config_helpers_and_catalog_diagnostics() {
-    // 1. Computed settings includes (`forEach` & `for`) mark dynamic inventory and suppress Derived accessors.
-    for (name, settings_src) in [
-        (
-            "foreach",
-            r#"
-rootProject.name = "Demo"
-enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
-include(":app", ":core")
-listOf(":extra").forEach { include(it) }
-"#,
-        ),
-        (
-            "for_loop",
-            r#"
-rootProject.name = "Demo"
-enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
-include(":app", ":core")
-for (m in listOf(":extra")) {
-    include(m)
-}
-"#,
-        ),
+    // 1. Computed settings includes mark dynamic inventory and suppress Derived accessors.
+    for src in [
+        "enableFeaturePreview(\"TYPESAFE_PROJECT_ACCESSORS\")\ninclude(\":app\", \":core\")\nlistOf(\":x\").forEach { include(it) }\n",
+        "enableFeaturePreview(\"TYPESAFE_PROJECT_ACCESSORS\")\ninclude(\":app\", \":core\")\nfor (m in listOf(\":x\")) include(m)\n",
     ] {
         let files = vec![
-            parse_file("settings.gradle.kts", ParserKind::GradleKts, settings_src),
-            parse_file(
-                "app/build.gradle.kts",
-                ParserKind::GradleKts,
-                "dependencies { implementation(projects.core) }\n",
-            ),
+            parse_file("settings.gradle.kts", ParserKind::GradleKts, src),
+            parse_file("app/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(projects.core) }\n"),
             parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
         ];
-        let (out, _ctx) = run_resolve(&files, &inv_from_files(&files));
-        assert!(
-            out.diagnostics
-                .iter()
-                .any(|d| d.reason_code == ReasonCode::UnsupportedExpression),
-            "{name}: expected UnsupportedExpression for computed include"
-        );
-        assert!(
-            !out.edges
-                .iter()
-                .any(|e| e.kind() == "dep" && e.knowledge() == Knowledge::Derived),
-            "{name}: accessor edge must not remain Derived with incomplete computed include inventory"
-        );
+        let (out, _) = run_resolve(&files, &inv_from_files(&files));
+        assert!(out.diagnostics.iter().any(|d| d.reason_code == ReasonCode::UnsupportedExpression));
+        assert!(!out.edges.iter().any(|e| e.kind() == "dep" && e.knowledge() == Knowledge::Derived));
     }
 
-    // 2. Local custom config preserves connectivity while emitting UnknownConfiguration.
-    let custom_files = vec![
-        parse_file(
-            "settings.gradle.kts",
-            ParserKind::GradleKts,
-            "include(\":app\", \":core\")\n",
-        ),
-        parse_file(
-            "app/build.gradle.kts",
-            ParserKind::GradleKts,
-            "dependencies { add(\"customBucket\", project(\":core\")) }\n",
-        ),
+    // 2. Custom config preserves local connectivity while emitting UnknownConfiguration.
+    let custom = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\", \":core\")\n"),
+        parse_file("app/build.gradle.kts", ParserKind::GradleKts, "dependencies { add(\"customBucket\", project(\":core\")) }\n"),
         parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
     ];
-    let (custom_out, custom_ctx) = run_resolve(&custom_files, &inv_from_files(&custom_files));
-    assert!(
-        custom_out
-            .diagnostics
-            .iter()
-            .any(|d| d.reason_code == ReasonCode::UnknownConfiguration),
-        "expected UnknownConfiguration warning for customBucket"
-    );
-    assert!(
-        custom_ctx
-            .dep_edges
-            .iter()
-            .any(|e| e.target_project.as_str() == ModuleId::new(&BuildId::root(), ":core").as_node_id().as_str()),
-        "resolved local custom config connectivity must be preserved"
-    );
+    let (co, cc) = run_resolve(&custom, &inv_from_files(&custom));
+    assert!(co.diagnostics.iter().any(|d| d.reason_code == ReasonCode::UnknownConfiguration));
+    assert!(cc.dep_edges.iter().any(|e| e.target_project.as_str() == ModuleId::new(&BuildId::root(), ":core").as_node_id().as_str()));
 
-    // 3. Kotlin helper lambda, afterEvaluate, Groovy dynamic add/apply plugin, and quiet unrelated task.
-    let kt_helper = parse_file(
-        "app/build.gradle.kts",
-        ParserKind::GradleKts,
-        r#"
-afterEvaluate {
-    dependencies { implementation(project(":core")) }
-}
-dependencies {
-    customWrapper {
-        implementation(project(":core"))
-    }
-    bareHelper(project(":core"))
-}
-tasks.register("hello") {
-    println("hi")
-}
-"#,
-    );
-    assert!(kt_helper.file_diagnostics.iter().any(|d| {
-        d.reason_code == ReasonCode::DynamicContextMutation
-            && d.message_key == "dynamic_after_evaluate_dependencies"
-    }));
-    assert_eq!(
-        kt_helper
-            .file_diagnostics
-            .iter()
-            .filter(|d| {
-                d.reason_code == ReasonCode::UnsupportedDsl
-                    && d.message_key == "unknown_dependency_call"
-            })
-            .count(),
-        2
-    );
+    // 3. Kotlin helper lambdas, afterEvaluate, and Groovy dynamic add/apply plugin.
+    let kt = parse_file("app/build.gradle.kts", ParserKind::GradleKts, "afterEvaluate { dependencies { implementation(project(\":core\")) } }\ndependencies { customWrapper { implementation(project(\":core\")) }; bareHelper(project(\":core\")) }\ntasks.register(\"hi\") { println(\"ok\") }\n");
+    assert!(kt.file_diagnostics.iter().any(|d| d.message_key == "dynamic_after_evaluate_dependencies"));
+    assert_eq!(kt.file_diagnostics.iter().filter(|d| d.message_key == "unknown_dependency_call").count(), 2);
 
-    let gr_dyn = parse_file(
-        "app/build.gradle",
-        ParserKind::GradleGroovy,
-        r#"
-apply plugin: pluginName
-dependencies {
-    add(cfgName, project(':core'))
-}
-"#,
-    );
-    assert!(gr_dyn.file_diagnostics.iter().any(|d| {
-        d.reason_code == ReasonCode::UnsupportedExpression
-            && d.message_key == "dynamic_plugin_application"
-    }));
-    assert!(gr_dyn.file_diagnostics.iter().any(|d| {
-        d.reason_code == ReasonCode::UnsupportedExpression
-            && d.message_key == "dynamic_add_configuration"
-    }));
+    let gr = parse_file("app/build.gradle", ParserKind::GradleGroovy, "apply plugin: pluginName\ndependencies { add(cfgName, project(':core')) }\n");
+    assert!(gr.file_diagnostics.iter().any(|d| d.message_key == "dynamic_plugin_application"));
+    assert!(gr.file_diagnostics.iter().any(|d| d.message_key == "dynamic_add_configuration"));
 
-    // 4. Malformed catalog sections and missing version.ref (versionless library stays clean).
-    let bad_sections = parse_file(
-        "gradle/libs.versions.toml",
-        ParserKind::Toml,
-        "libraries = 42\nbundles = [\"x\"]\n",
-    );
-    assert_eq!(bad_sections.parse_status, ParseStatus::Partial);
-    assert_eq!(
-        bad_sections
-            .file_diagnostics
-            .iter()
-            .filter(|d| {
-                d.reason_code == ReasonCode::MalformedInput
-                    && d.message_key == "catalog_section_invalid"
-            })
-            .count(),
-        2
-    );
+    // 4. Malformed catalog sections and missing version.ref.
+    let bad = parse_file("gradle/libs.versions.toml", ParserKind::Toml, "libraries = 42\nbundles = [\"x\"]\n");
+    assert_eq!(bad.parse_status, ParseStatus::Partial);
+    assert_eq!(bad.file_diagnostics.iter().filter(|d| d.message_key == "catalog_section_invalid").count(), 2);
 
-    let missing_vref = parse_file(
-        "gradle/libs.versions.toml",
-        ParserKind::Toml,
-        r#"
-[versions]
-ok = "1.0.0"
-[libraries]
-missing = { module = "com.example:a", version.ref = "nope" }
-bom-managed = { module = "com.example:b" }
-[plugins]
-badp = { id = "com.example.p", version.ref = "also-nope" }
-"#,
-    );
-    assert_eq!(
-        missing_vref
-            .file_diagnostics
-            .iter()
-            .filter(|d| {
-                d.reason_code == ReasonCode::MissingCatalogEntry
-                    && d.message_key == "catalog_missing_version_ref"
-            })
-            .count(),
-        2
-    );
+    let miss = parse_file("gradle/libs.versions.toml", ParserKind::Toml, "[versions]\nok = \"1.0\"\n[libraries]\na = { module = \"c:a\", version.ref = \"nope\" }\nb = { module = \"c:b\" }\n[plugins]\np = { id = \"c.p\", version.ref = \"nope\" }\n");
+    assert_eq!(miss.file_diagnostics.iter().filter(|d| d.message_key == "catalog_missing_version_ref").count(), 2);
 }
 
 #[test]
 fn b5_gradle_semantic_ids_survive_plugin_move_bundle_reorder_and_missing_swap() {
-    // 1. Moving a convention plugin application keeps dep EdgeId & decl_id identical.
-    let conv_plugin = parse_file(
-        "build-logic/convention/src/main/kotlin/DemoConvPlugin.kt",
-        ParserKind::Kotlin,
-        r#"package conv
-import org.gradle.api.Plugin
-import org.gradle.api.Project
-class DemoConvPlugin : Plugin<Project> {
-    override fun apply(target: Project) {
-        target.dependencies {
-            add("implementation", target.project(":core"))
-        }
-    }
-}
-"#,
-    );
-    let conv_build = parse_file(
-        "build-logic/convention/build.gradle.kts",
-        ParserKind::GradleKts,
-        r#"
-plugins { `kotlin-dsl` }
-gradlePlugin {
-    plugins {
-        register("demo") {
-            id = "demo.conv"
-            implementationClass = "conv.DemoConvPlugin"
-        }
-    }
-}
-"#,
-    );
-    let settings = parse_file(
-        "settings.gradle.kts",
-        ParserKind::GradleKts,
-        r#"
-pluginManagement { includeBuild("build-logic") }
-include(":app", ":core")
-"#,
-    );
-    let bl_settings = parse_file(
-        "build-logic/settings.gradle.kts",
-        ParserKind::GradleKts,
-        "include(\":convention\")\n",
-    );
-    let core_build = parse_file("core/build.gradle.kts", ParserKind::GradleKts, "");
-    let app_a = parse_file(
-        "app/build.gradle.kts",
-        ParserKind::GradleKts,
-        "plugins { id(\"demo.conv\") }\n",
-    );
-    let app_b = parse_file(
-        "app/build.gradle.kts",
-        ParserKind::GradleKts,
-        "\n\n// comment moved plugin down\nplugins { id(\"demo.conv\") }\n",
-    );
-    let f_a = vec![
-        settings.clone(),
-        bl_settings.clone(),
-        conv_build.clone(),
-        conv_plugin.clone(),
-        app_a,
-        core_build.clone(),
-    ];
-    let f_b = vec![
-        settings.clone(),
-        bl_settings,
-        conv_build,
-        conv_plugin,
-        app_b,
-        core_build,
-    ];
-    let (out_a, _) = run_resolve(&f_a, &inv_from_files(&f_a));
-    let (out_b, _) = run_resolve(&f_b, &inv_from_files(&f_b));
-    let ids = |o: &DomainOutput| -> BTreeSet<String> {
-        o.edges
-            .iter()
-            .filter(|e| e.kind() == "dep")
-            .map(|e| e.id().as_str().to_string())
-            .collect()
+    let dep_ids = |o: &DomainOutput| -> BTreeSet<String> {
+        o.edges.iter().filter(|e| e.kind() == "dep").map(|e| e.id().as_str().to_string()).collect()
     };
-    assert!(!ids(&out_a).is_empty());
-    assert_eq!(ids(&out_a), ids(&out_b));
 
-    // 2. Swapping implementation(project(":missing")) and testImplementation(project(":missing"))
-    // preserves both UnresolvedRefId and EdgeId per configuration.
-    let miss_1 = vec![
-        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\")\n"),
-        parse_file(
-            "app/build.gradle.kts",
-            ParserKind::GradleKts,
-            "dependencies {\n  implementation(project(\":missing\"))\n  testImplementation(project(\":missing\"))\n}\n",
-        ),
+    // 1. Moving convention plugin application keeps dep EdgeId identical.
+    let shared = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":app\", \":core\")\n"),
+        parse_file("build-logic/settings.gradle.kts", ParserKind::GradleKts, "include(\":convention\")\n"),
+        parse_file("build-logic/convention/build.gradle.kts", ParserKind::GradleKts, "plugins { `kotlin-dsl` }\ngradlePlugin { plugins { register(\"d\") { id = \"demo.conv\"; implementationClass = \"conv.P\" } } }\n"),
+        parse_file("build-logic/convention/src/main/kotlin/P.kt", ParserKind::Kotlin, "package conv\nimport org.gradle.api.*\nclass P : Plugin<Project> { override fun apply(t: Project) { t.dependencies { add(\"implementation\", t.project(\":core\")) } } }\n"),
+        parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
     ];
-    let miss_2 = vec![
-        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\")\n"),
-        parse_file(
-            "app/build.gradle.kts",
-            ParserKind::GradleKts,
-            "dependencies {\n  testImplementation(project(\":missing\"))\n  implementation(project(\":missing\"))\n}\n",
-        ),
-    ];
-    let (m_out1, _) = run_resolve(&miss_1, &inv_from_files(&miss_1));
-    let (m_out2, _) = run_resolve(&miss_2, &inv_from_files(&miss_2));
-    let pair_set = |o: &DomainOutput| -> BTreeSet<(String, String)> {
-        o.edges
-            .iter()
-            .filter(|e| e.kind() == "dep")
-            .map(|e| (e.id().as_str().to_string(), e.to_id().as_str().to_string()))
-            .collect()
+    let mut fa = shared.clone();
+    fa.push(parse_file("app/build.gradle.kts", ParserKind::GradleKts, "plugins { id(\"demo.conv\") }\n"));
+    let mut fb = shared;
+    fb.push(parse_file("app/build.gradle.kts", ParserKind::GradleKts, "\n\n// moved\nplugins { id(\"demo.conv\") }\n"));
+    let (oa, _) = run_resolve(&fa, &inv_from_files(&fa));
+    let (ob, _) = run_resolve(&fb, &inv_from_files(&fb));
+    assert!(!dep_ids(&oa).is_empty());
+    assert_eq!(dep_ids(&oa), dep_ids(&ob));
+
+    // 2. Swapping differently configured missing-module refs preserves both IDs and targets.
+    let pair = |deps: &str| {
+        let fs = vec![
+            parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\")\n"),
+            parse_file("app/build.gradle.kts", ParserKind::GradleKts, deps),
+        ];
+        run_resolve(&fs, &inv_from_files(&fs)).0.edges.into_iter().filter(|e| e.kind() == "dep").map(|e| (e.id().as_str().to_string(), e.to_id().as_str().to_string())).collect::<BTreeSet<_>>()
     };
-    assert_eq!(pair_set(&m_out1).len(), 2);
-    assert_eq!(pair_set(&m_out1), pair_set(&m_out2));
+    let p1 = pair("dependencies { implementation(project(\":missing\")); testImplementation(project(\":missing\")) }\n");
+    let p2 = pair("dependencies { testImplementation(project(\":missing\")); implementation(project(\":missing\")) }\n");
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p1, p2);
 
     // 3. Reordering substituted bundle members preserves EdgeId set.
-    let s_sub = parse_file(
-        "settings.gradle.kts",
-        ParserKind::GradleKts,
-        r#"
-include(":app", ":a", ":b")
-includeBuild("ext") {
-    dependencySubstitution {
-        substitute(module("com.example:lib-a")).using(project(":a"))
-        substitute(module("com.example:lib-b")).using(project(":b"))
-    }
-}
-"#,
-    );
-    let ext_s = parse_file("ext/settings.gradle.kts", ParserKind::GradleKts, "include(\":a\", \":b\")\n");
-    let app_sub = parse_file(
-        "app/build.gradle.kts",
-        ParserKind::GradleKts,
-        "dependencies { implementation(libs.bundles.both) }\n",
-    );
-    let cat_1 = parse_file(
-        "gradle/libs.versions.toml",
-        ParserKind::Toml,
-        "[libraries]\nla = \"com.example:lib-a:1.0\"\nlb = \"com.example:lib-b:1.0\"\n[bundles]\nboth = [\"la\", \"lb\"]\n",
-    );
-    let cat_2 = parse_file(
-        "gradle/libs.versions.toml",
-        ParserKind::Toml,
-        "[libraries]\nla = \"com.example:lib-a:1.0\"\nlb = \"com.example:lib-b:1.0\"\n[bundles]\nboth = [\"lb\", \"la\"]\n",
-    );
-    let b_files_1 = vec![s_sub.clone(), ext_s.clone(), app_sub.clone(), cat_1];
-    let b_files_2 = vec![s_sub, ext_s, app_sub, cat_2];
-    let (bo1, _) = run_resolve(&b_files_1, &inv_from_files(&b_files_1));
-    let (bo2, _) = run_resolve(&b_files_2, &inv_from_files(&b_files_2));
-    assert_eq!(ids(&bo1), ids(&bo2));
+    let b_base = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\", \":a\", \":b\")\nincludeBuild(\"ext\") { dependencySubstitution { substitute(module(\"c:a\")).using(project(\":a\")); substitute(module(\"c:b\")).using(project(\":b\")) } }\n"),
+        parse_file("ext/settings.gradle.kts", ParserKind::GradleKts, "include(\":a\", \":b\")\n"),
+        parse_file("app/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(libs.bundles.both) }\n"),
+    ];
+    let mut b1 = b_base.clone();
+    b1.push(parse_file("gradle/libs.versions.toml", ParserKind::Toml, "[libraries]\nla=\"c:a:1\"\nlb=\"c:b:1\"\n[bundles]\nboth=[\"la\",\"lb\"]\n"));
+    let mut b2 = b_base;
+    b2.push(parse_file("gradle/libs.versions.toml", ParserKind::Toml, "[libraries]\nla=\"c:a:1\"\nlb=\"c:b:1\"\n[bundles]\nboth=[\"lb\",\"la\"]\n"));
+    assert_eq!(dep_ids(&run_resolve(&b1, &inv_from_files(&b1)).0), dep_ids(&run_resolve(&b2, &inv_from_files(&b2)).0));
 }

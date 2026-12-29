@@ -13,7 +13,7 @@ Because `android-graph` does not run Gradle, the JVM, or KSP/kapt, explicit stat
 - [ ] **Room:** Configure `room { schemaDirectory("$projectDir/schemas") }`, set `@Database(exportSchema = true)`, and commit `schemas/<fqn>/<version>.json` to Git.
 - [ ] **DI (Koin 4 / Hilt):** Use top-level `module { ... }` / `lazyModule { ... }` with constructor DSL or typed `get<T>()`, or single-component Kotlin `@Module @InstallIn(...)` classes.
 - [ ] **`AndroidManifest.xml`:** Declare explicit `android:exported="true|false"` booleans on components with `<intent-filter>`.
-- [ ] **Projections & CI:** Install the desired definitions from [`projections-pack/`](../projections-pack/) into `.projections/` (choosing strict vs. exploration deliberately) and tailor `rules.yaml` to your module naming scheme.
+- [ ] **Projections & CI:** Install the desired definitions from [`projections-pack/`](../projections-pack/) into `.projections/` (choosing strict vs. exploration deliberately) and tailor `rules.yaml` to your module naming scheme. For freshness CI gates, check `android-graph query status --verify --format json | jq -e '.freshness.state == "fresh"'` (exit `0` alone does not prove freshness).
 
 ---
 

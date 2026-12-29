@@ -28,6 +28,10 @@ flowchart LR
     Repo["Android Repository"] --> Fs["SafeFsReader (Unix openat / O_NOFOLLOW)"]
     Fs --> Analysis["crates/analysis (4 Pure Extractors: Gradle, Room, Manifest, DI)"]
     Analysis -->|"index orchestrator"| Store["crates/store (STRICT SQLite WAL + canonical_digest)"]
+    Repo -.->|"optional git --no-optional-locks"| Store
+    Fs -.->|"freshness check"| Fresh["Freshness (quick / --verify)"]
+    Fresh -.-> Cli
+    Fresh -.-> Mcp
     Store --> Cli["CLI Readers (query, diff, doctor)"]
     Store --> Mcp["Read-Only MCP Server (rmcp, 6 Tools, 32 KiB Cap)"]
     Analysis -->|"Stateless (no SQLite, no $HOME)"| Proj["projections-emit (--contract 1, protocolVersion 0)"]
@@ -129,7 +133,7 @@ All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-rel
 
 ## Quickstart B — `githubnext/projections` Android Pack
 
-[`projections-pack/`](./projections-pack/) ships 6 stateless `protocolVersion: 0` / `--contract 1` definitions backed by `android-graph projections-emit` (zero SQLite, zero `$HOME`, zero Gradle execution). Tested against upstream `projections 0.13.0` (install the upstream [`githubnext/projections`](https://github.com/githubnext/projections) CLI separately).
+[`projections-pack/`](./projections-pack/) ships 6 stateless `protocolVersion: 0` / `--contract 1` definitions backed by `android-graph projections-emit` (zero SQLite, zero `$HOME`, zero Gradle execution). Tested against upstream `projections 0.13.0` (install the upstream [`githubnext/projections`](https://github.com/githubnext/projections) CLI separately; `projections-pack/` is bundled in release tarballs going forward).
 
 Key strict-vs-exploration choices:
 

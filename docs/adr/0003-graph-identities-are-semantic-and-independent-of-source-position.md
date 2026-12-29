@@ -11,7 +11,7 @@ Architectural diffs are only useful when unrelated edits stay silent. IDs derive
 - Gradle `DeclarationId` derives from `(module_id, decl_file, configuration, source_set, chain_sig, canonical_target, target_request)` plus a duplicate occurrence index assigned only on exact collisions.
 - Non-default Gradle `TargetRequest` modifiers (`testFixtures`, `platform`, `enforcedPlatform`) are encoded in both edge IDs and visual labels so `implementation(projects.foo)` and `implementation(testFixtures(projects.foo))` remain distinct.
 - Koin registration IDs derive from `(module, callee_name, primary, qualifier, scope, secondaries)` plus a duplicate index on exact collisions—no AST body hash and no statement ordinal.
-- Typed `DiRequestId` is keyed semantically by `(req_role, target_type, qualifier, dup_idx)`.
+- Typed `DiRequestId` is keyed semantically by `(req_role, target_type, qualifier, dup_idx)` after wrapper and `Map<K, Provider<V>>` normalization.
 - In `android-di-discovery`, `sourceOrder` is emitted only on colliding exposures (`count > 1`).
 - Non-compiled Kotlin/Java files under `src/<sourceSet>/resources/**/*.kt|java` are excluded from source indexing so test fixtures do not pollute graphs or diagnostics.
 

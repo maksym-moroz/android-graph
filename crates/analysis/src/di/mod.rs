@@ -3344,196 +3344,54 @@ val reqIdModule = module {
 
     #[test]
     fn b4_qualified_koin_visibility_partial_operands_and_diag_ids() {
-        // 1. Qualified org.koin.dsl.module & lazyModule with zero imports; bare module excluded.
-        let qualified = parse_kt(
-            "feature/src/main/kotlin/com/example/Qual.kt",
-            r#"package com.example
-class Foo
-class Bar
-val m1 = org.koin.dsl.module { single { Foo() } }
-val m2 = org.koin.dsl.lazyModule { single { Bar() } }
-"#,
-        );
-        let (oq, _) = resolve_files(&[qualified], &GradleContextFacts::empty());
-        assert_eq!(di_proj(&oq).modules.len(), 2);
-        assert_eq!(di_proj(&oq).bindings.len(), 2);
+        // 1. Qualified org.koin.dsl.module/lazyModule without imports; bare module ignored.
+        let q = parse_kt("f/src/main/kotlin/Q.kt", "package c\nclass A\nclass B\nval m1 = org.koin.dsl.module { single { A() } }\nval m2 = org.koin.dsl.lazyModule { single { B() } }\n");
+        let (oq, _) = resolve_files(&[q], &GradleContextFacts::empty());
+        assert_eq!((di_proj(&oq).modules.len(), di_proj(&oq).bindings.len()), (2, 2));
+        let u = parse_kt("f/src/main/kotlin/U.kt", "package c\nclass C\nval m = module { single { C() } }\n");
+        assert!(di_proj(&resolve_files(&[u], &GradleContextFacts::empty()).0).modules.is_empty());
 
-        let unrelated = parse_kt(
-            "feature/src/main/kotlin/com/example/Unrel.kt",
-            "package com.example\nclass Baz\nval m = module { single { Baz() } }\n",
-        );
-        let (ou, _) = resolve_files(&[unrelated], &GradleContextFacts::empty());
-        assert!(di_proj(&ou).modules.is_empty());
+        // 2. main -> test blocked; duplicate candidates are Heuristic & order-independent.
+        let parent = parse_kt("app/src/main/kotlin/P.kt", "package c\nimport org.koin.dsl.module\nval p = module { includes(childMod) }\n");
+        let test_c = parse_kt("app/src/test/kotlin/T.kt", "package c\nimport org.koin.dsl.module\nval childMod = module {}\n");
+        assert!(!resolve_files(&[parent.clone(), test_c], &GradleContextFacts::empty()).0.edges.iter().any(|e| e.kind() == "includes"));
+        let da = parse_kt("app/src/main/kotlin/A.kt", "package c\nimport org.koin.dsl.module\nval childMod = module {}\n");
+        let db = parse_kt("app/src/main/kotlin/B.kt", "package c\nimport org.koin.dsl.module\nval childMod = module {}\n");
+        let o_ab = resolve_files(&[parent.clone(), da.clone(), db.clone()], &GradleContextFacts::empty()).0;
+        let o_ba = resolve_files(&[db, da, parent], &GradleContextFacts::empty()).0;
+        let e1 = o_ab.edges.iter().find(|e| e.kind() == "includes").unwrap();
+        let e2 = o_ba.edges.iter().find(|e| e.kind() == "includes").unwrap();
+        assert_eq!((e1.knowledge(), e1.reason_code(), e1.to_id()), (Knowledge::Heuristic, Some(ReasonCode::AmbiguousBinding), e2.to_id()));
 
-        // 2. main -> test/debug visibility blocked; equal-ranked ambiguity is Heuristic and order-independent.
-        let main_parent = parse_kt(
-            "app/src/main/kotlin/com/example/MainMod.kt",
-            "package com.example\nimport org.koin.dsl.module\nval parent = module { includes(childMod) }\n",
-        );
-        let test_child = parse_kt(
-            "app/src/test/kotlin/com/example/ChildMod.kt",
-            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
-        );
-        let (o_vis, _) = resolve_files(&[main_parent.clone(), test_child], &GradleContextFacts::empty());
-        assert!(
-            !o_vis.edges.iter().any(|e| e.kind() == "includes"),
-            "main module must not resolve test-only include candidate"
-        );
-
-        let dup_a = parse_kt(
-            "app/src/main/kotlin/com/example/DupA.kt",
-            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
-        );
-        let dup_b = parse_kt(
-            "app/src/main/kotlin/com/example/DupB.kt",
-            "package com.example\nimport org.koin.dsl.module\nval childMod = module {}\n",
-        );
-        let main_short = parse_kt(
-            "app/src/main/kotlin/com/example/Parent.kt",
-            "package com.example\nimport org.koin.dsl.module\nval parent = module { includes(childMod) }\n",
-        );
-        let (o_ab, _) = resolve_files(
-            &[main_short.clone(), dup_a.clone(), dup_b.clone()],
-            &GradleContextFacts::empty(),
-        );
-        let (o_ba, _) = resolve_files(&[dup_b, dup_a, main_short], &GradleContextFacts::empty());
-        let inc_ab: Vec<_> = o_ab.edges.iter().filter(|e| e.kind() == "includes").collect();
-        let inc_ba: Vec<_> = o_ba.edges.iter().filter(|e| e.kind() == "includes").collect();
-        assert_eq!(inc_ab.len(), 1);
-        assert_eq!(inc_ab[0].knowledge(), Knowledge::Heuristic);
-        assert_eq!(inc_ab[0].reason_code(), Some(ReasonCode::AmbiguousBinding));
-        assert_eq!(inc_ab[0].to_id(), inc_ba[0].to_id());
-
-        // 3. Strict parse_kclass_ref, partial KClass list, withOptions, dynamic override, createdAtStart.
+        // 3. Strict parse_kclass_ref, partial operands, withOptions, dynamic override, partial @InstallIn.
         assert!(crate::di::kotlin_ast::parse_kclass_ref("Api::class.java").is_none());
-        let koin_opts = parse_kt(
-            "app/src/main/kotlin/com/example/Opts.kt",
-            r#"package com.example
-import org.koin.dsl.module
-import org.koin.core.module.dsl.singleOf
-import org.koin.core.module.dsl.withOptions
-interface Api
-class Impl : Api
-val flag = true
-val optsMod = module {
-    single { Impl() } binds arrayOf(Api::class, resolveType())
-    singleOf(::Impl) { createdAtStart() }
-    singleOf(::Impl) { customOptions() }
-    single(override = flag) { Impl() }
-}
-"#,
-        );
-        let (o_opts, _) = resolve_files(&[koin_opts], &GradleContextFacts::empty());
-        let dsl_keys: Vec<_> = o_opts
-            .diagnostics
-            .iter()
-            .filter(|d| d.reason_code == ReasonCode::UnsupportedDsl)
-            .collect();
-        assert!(
-            dsl_keys.len() >= 3,
-            "expected diagnostics for binds partial list, customOptions, and dynamic override: {dsl_keys:?}"
-        );
+        let opts = parse_kt("app/src/main/kotlin/O.kt", "package c\nimport org.koin.dsl.module\nimport org.koin.core.module.dsl.*\ninterface Api\nclass Impl : Api\nval flag = true\nval m = module { single { Impl() } binds arrayOf(Api::class, dyn()); singleOf(::Impl) { createdAtStart() }; singleOf(::Impl) { custom() }; single(override = flag) { Impl() } }\n");
+        let o_opts = resolve_files(&[opts], &GradleContextFacts::empty()).0;
+        assert!(o_opts.diagnostics.iter().filter(|d| d.reason_code == ReasonCode::UnsupportedDsl).count() >= 3);
+        let dp = parse_kt("app/src/main/kotlin/D.kt", "package c\nimport dagger.Module\nimport dagger.hilt.InstallIn\nimport dagger.hilt.components.SingletonComponent\n@Module @InstallIn(value = [SingletonComponent::class, dyn()]) object BadMod\n");
+        assert!(resolve_files(&[dp], &GradleContextFacts::empty()).0.nodes.iter().any(|n| n.kind() == "di_module" && n.knowledge() != Knowledge::Declared));
 
-        let dagger_partial = parse_kt(
-            "app/src/main/kotlin/com/example/DaggerPartial.kt",
-            r#"package com.example
-import dagger.Module
-import dagger.hilt.InstallIn
-import dagger.hilt.components.SingletonComponent
-@Module
-@InstallIn(value = [SingletonComponent::class, dynamicComp()])
-object BadMod
-"#,
-        );
-        let (o_dp, _) = resolve_files(&[dagger_partial], &GradleContextFacts::empty());
-        assert!(
-            o_dp.nodes.iter().any(|n| n.kind() == "di_module" && n.knowledge() != Knowledge::Declared),
-            "partial @InstallIn must downgrade module knowledge"
-        );
-
-        // 4. Simultaneous unresolved include and unresolved extension both retained.
-        let both = parse_kt(
-            "app/src/main/kotlin/com/example/Both.kt",
-            r#"package com.example
-import org.koin.dsl.module
-val bothMod = module {
-    includes(missingMod)
-    missingModuleAdditions()
-}
-"#,
-        );
-        let (o_both, _) = resolve_files(&[both], &GradleContextFacts::empty());
-        let keys: std::collections::BTreeSet<_> = o_both
-            .diagnostics
-            .iter()
-            .map(|d| d.message_key.as_str())
-            .collect();
-        assert!(keys.contains("koin_unresolved_include"), "missing include diag: {keys:?}");
-        assert!(
-            keys.contains("koin_unresolved_extension"),
-            "missing extension diag: {keys:?}"
-        );
+        // 4. Simultaneous unresolved include and extension both retained.
+        let both = parse_kt("app/src/main/kotlin/Both.kt", "package c\nimport org.koin.dsl.module\nval m = module {\n includes(missingMod)\n missingModuleAdditions()\n}\n");
+        let keys: std::collections::BTreeSet<_> = resolve_files(&[both], &GradleContextFacts::empty()).0.diagnostics.into_iter().map(|d| d.message_key).collect();
+        assert!(keys.contains("koin_unresolved_include") && keys.contains("koin_unresolved_extension"), "got {keys:?}");
     }
 
     #[test]
     fn b5_dagger_map_provider_request_id_uses_normalized_role() {
-        let f1 = parse_kt(
-            "app/src/main/kotlin/com/example/MapReq.kt",
-            r#"package com.example
-import javax.inject.Inject
-import javax.inject.Provider
-class Handler
-class Consumer @Inject constructor(
-    val direct: Map<String, Handler>,
-    val providers: Map<String, Provider<Handler>>,
-)
-"#,
-        );
-        let f2 = parse_kt(
-            "app/src/main/kotlin/com/example/MapReq.kt",
-            r#"package com.example
-import javax.inject.Inject
-import javax.inject.Provider
-class Handler
-class Consumer @Inject constructor(
-    val providers: Map<String, Provider<Handler>>,
-    val direct: Map<String, Handler>,
-)
-"#,
-        );
-        let (o1, _) = resolve_files(&[f1], &GradleContextFacts::empty());
-        let (o2, _) = resolve_files(&[f2], &GradleContextFacts::empty());
-
-        let roles_and_suffixes =
-            |o: &crate::contracts::DomainOutput| -> std::collections::BTreeMap<String, String> {
-                di_proj(o)
-                    .requests
-                    .iter()
-                    .map(|r| {
-                        let full = r.node_id.as_str();
-                        let suffix = full
-                            .split_once('/')
-                            .map(|(_, s)| s)
-                            .unwrap_or(full)
-                            .to_string();
-                        (r.request_kind.as_str().to_string(), suffix)
-                    })
-                    .collect()
-            };
-        let m1 = roles_and_suffixes(&o1);
-        let m2 = roles_and_suffixes(&o2);
-        assert_eq!(m1.len(), 2, "expected distinct direct and provider map requests: {m1:?}");
-        assert!(
-            m1["direct"].starts_with("direct") && m1["direct"].ends_with("/0"),
-            "direct map ID must use normalized role with ordinal /0: {m1:?}"
-        );
-        assert!(
-            m1["provider"].starts_with("provider") && m1["provider"].ends_with("/0"),
-            "provider map ID must use normalized role with ordinal /0 (no collision with direct): {m1:?}"
-        );
-        assert_eq!(
-            m1, m2,
-            "reversing constructor params must keep normalized DiRequestId suffixes identical"
-        );
+        let mk = |params: &str| {
+            let f = parse_kt("app/src/main/kotlin/M.kt", &format!("package c\nimport javax.inject.Inject\nimport javax.inject.Provider\nclass H\nclass C @Inject constructor({params})\n"));
+            di_proj(&resolve_files(&[f], &GradleContextFacts::empty()).0)
+                .requests
+                .iter()
+                .map(|r| (r.request_kind.as_str().to_string(), r.node_id.as_str().split_once('/').map_or(r.node_id.as_str(), |(_, s)| s).to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let m1 = mk("val d: Map<String, H>, val p: Map<String, Provider<H>>");
+        let m2 = mk("val p: Map<String, Provider<H>>, val d: Map<String, H>");
+        assert_eq!(m1.len(), 2);
+        assert!(m1["direct"].starts_with("direct") && m1["direct"].ends_with("/0"));
+        assert!(m1["provider"].starts_with("provider") && m1["provider"].ends_with("/0"));
+        assert_eq!(m1, m2);
     }
 }

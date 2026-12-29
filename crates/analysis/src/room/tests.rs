@@ -2807,175 +2807,46 @@ fn b6_conventional_dir_fk_validation_endpoint_and_auto_migration_diag() {
     use crate::model::room::UnknownFieldScope;
     use crate::provenance::{DiagnosticScope, ReasonCode};
 
-    assert!(super::is_conventional_room_history_dir(
-        &RepoPath::new("app/schemas/com.example.AppDb").unwrap()
-    ));
-    assert!(super::is_conventional_room_history_dir(
-        &RepoPath::new("schemas/com.example.Outer$Inner").unwrap()
-    ));
-    assert!(!super::is_conventional_room_history_dir(
-        &RepoPath::new("app/schemas/notes").unwrap()
-    ));
-    assert!(!super::is_conventional_room_history_dir(
-        &RepoPath::new("app/other/com.example.AppDb").unwrap()
-    ));
+    assert!(super::is_conventional_room_history_dir(&RepoPath::new("app/schemas/com.example.AppDb").unwrap()));
+    assert!(super::is_conventional_room_history_dir(&RepoPath::new("schemas/com.example.Outer$Inner").unwrap()));
+    assert!(!super::is_conventional_room_history_dir(&RepoPath::new("app/schemas/notes").unwrap()));
+    assert!(!super::is_conventional_room_history_dir(&RepoPath::new("app/other/com.example.AppDb").unwrap()));
 
-    // Corrupt numeric JSON inside conventional `schemas/<db.fqn>/` is flagged even without
-    // declared `room_schema_roots`.
-    let bad_path = RepoPath::new("app/schemas/com.example.AppDb/1.json").unwrap();
-    let bad_intr = extract_intrinsic(
-        SourceFile {
-            path: &bad_path,
-            bytes: b"{ not json",
-        },
-        ParserKind::Json,
-    )
-    .unwrap();
     let inv = RepoInventory::empty();
-    let out = resolve(
-        [0u8; 32],
-        &[(&bad_intr, bad_intr.facts.room.as_ref().unwrap())],
-        &inv,
-        &GradleContextFacts::empty(),
-        &ResolutionOptions::v1_default(),
-    );
-    let DomainProjections::Room(rp) = out.projections else {
-        panic!("expected room projections");
+    let parse_json = |path: &str, bytes: &[u8]| {
+        let p = RepoPath::new(path).unwrap();
+        extract_intrinsic(SourceFile { path: &p, bytes }, ParserKind::Json).unwrap()
     };
-    assert!(
-        rp.issues
-            .iter()
-            .any(|i| i.kind == RoomExportIssueKind::MalformedJson),
-        "expected MalformedJson for corrupt numeric JSON in conventional schemas/ dir, got {:?}",
-        rp.issues
-    );
 
-    // Invalid FK action is rejected loudly.
-    let bad_fk_json = r#"{
-      "formatVersion": 1,
-      "database": {
-        "version": 1,
-        "identityHash": "abc",
-        "entities": [{
-          "tableName": "child",
-          "createSql": "CREATE TABLE child (id INTEGER)",
-          "fields": [{"fieldPath": "id", "columnName": "id", "affinity": "INTEGER", "notNull": true}],
-          "primaryKey": {"columnNames": ["id"]},
-          "indices": [],
-          "foreignKeys": [{
-            "table": "parent",
-            "onDelete": "DROP",
-            "onUpdate": "NO ACTION",
-            "columns": ["id"],
-            "referencedColumns": ["id"]
-          }]
-        }]
-      }
-    }"#;
-    let fk_path = RepoPath::new("app/schemas/com.example.Fk/1.json").unwrap();
-    let fk_intr = extract_intrinsic(
-        SourceFile {
-            path: &fk_path,
-            bytes: bad_fk_json.as_bytes(),
-        },
-        ParserKind::Json,
-    )
-    .unwrap();
-    assert_eq!(
-        fk_intr.facts.room.as_ref().unwrap().json_candidate,
-        Some(RoomJsonCandidate::Malformed {
-            reason_key: "missing_or_invalid_fk_on_delete".to_string()
-        })
-    );
+    // Corrupt numeric JSON inside conventional `schemas/<db.fqn>/` fails without `room_schema_roots`.
+    let bad_intr = parse_json("app/schemas/com.example.AppDb/1.json", b"{ not json");
+    let out = resolve([0u8; 32], &[(&bad_intr, bad_intr.facts.room.as_ref().unwrap())], &inv, &GradleContextFacts::empty(), &ResolutionOptions::v1_default());
+    let DomainProjections::Room(rp) = out.projections else { panic!("expected room projections") };
+    assert!(rp.issues.iter().any(|i| i.kind == RoomExportIssueKind::MalformedJson));
 
-    // Comma-bearing FK column names do not collide with split column lists in unknown-field scope.
-    let fk_comma_json = |cols: &str| {
+    // Invalid FK action rejected; comma-bearing FK column names produce distinct endpoint scopes.
+    let fk_doc = |on_del: &str, cols: &str| {
         format!(
-            r#"{{
-              "formatVersion": 1,
-              "database": {{
-                "version": 1,
-                "identityHash": "abc",
-                "entities": [{{
-                  "tableName": "child",
-                  "createSql": "CREATE TABLE child (id INTEGER)",
-                  "fields": [{{"fieldPath": "id", "columnName": "id", "affinity": "INTEGER", "notNull": true}}],
-                  "primaryKey": {{"columnNames": ["id"]}},
-                  "indices": [],
-                  "foreignKeys": [{{
-                    "table": "parent",
-                    "onDelete": "cascade",
-                    "onUpdate": "no action",
-                    "columns": {cols},
-                    "referencedColumns": ["id"],
-                    "xExtra": true
-                  }}]
-                }}]
-              }}
-            }}"#
+            r#"{{"formatVersion":1,"database":{{"version":1,"identityHash":"abc","entities":[{{"tableName":"c","createSql":"CREATE TABLE c (id INTEGER)","fields":[{{"fieldPath":"id","columnName":"id","affinity":"INTEGER","notNull":true}}],"primaryKey":{{"columnNames":["id"]}},"indices":[],"foreignKeys":[{{"table":"p","onDelete":"{on_del}","onUpdate":"no action","columns":{cols},"referencedColumns":["id"],"xExtra":true}}]}}]}}}}"#
         )
     };
-    let c1 = extract_intrinsic(
-        SourceFile {
-            path: &fk_path,
-            bytes: fk_comma_json(r#"["a,b"]"#).as_bytes(),
-        },
-        ParserKind::Json,
-    )
-    .unwrap();
-    let c2 = extract_intrinsic(
-        SourceFile {
-            path: &fk_path,
-            bytes: fk_comma_json(r#"["a","b"]"#).as_bytes(),
-        },
-        ParserKind::Json,
-    )
-    .unwrap();
-    let RoomJsonCandidate::ParsedV1(r1) = c1.facts.room.as_ref().unwrap().json_candidate.as_ref().unwrap() else {
-        panic!("expected ParsedV1 for lowercase cascade/no action");
+    let fk_bad = parse_json("app/schemas/com.example.Fk/1.json", fk_doc("DROP", r#"["id"]"#).as_bytes());
+    assert_eq!(
+        fk_bad.facts.room.as_ref().unwrap().json_candidate,
+        Some(RoomJsonCandidate::Malformed { reason_key: "missing_or_invalid_fk_on_delete".to_string() })
+    );
+    let ep = |cols: &str| {
+        let intr = parse_json("app/schemas/com.example.Fk/1.json", fk_doc("cascade", cols).as_bytes());
+        let Some(RoomJsonCandidate::ParsedV1(r)) = intr.facts.room.as_ref().unwrap().json_candidate.as_ref() else { panic!("expected ParsedV1") };
+        match &r.unknown_fields[0].scope { UnknownFieldScope::ForeignKey { endpoint, .. } => endpoint.clone(), other => panic!("{other:?}") }
     };
-    let RoomJsonCandidate::ParsedV1(r2) = c2.facts.room.as_ref().unwrap().json_candidate.as_ref().unwrap() else {
-        panic!("expected ParsedV1 for split columns");
-    };
-    let ep1 = match &r1.unknown_fields[0].scope {
-        UnknownFieldScope::ForeignKey { endpoint, .. } => endpoint.clone(),
-        other => panic!("expected ForeignKey scope, got {other:?}"),
-    };
-    let ep2 = match &r2.unknown_fields[0].scope {
-        UnknownFieldScope::ForeignKey { endpoint, .. } => endpoint.clone(),
-        other => panic!("expected ForeignKey scope, got {other:?}"),
-    };
-    assert_ne!(ep1, ep2);
+    assert_ne!(ep(r#"["a,b"]"#), ep(r#"["a","b"]"#));
 
     // Unsupported @AutoMigration args emit file-scoped warnings.
-    let kt_src = r#"
-        package com.example
-        import androidx.room.AutoMigration
-        import androidx.room.Database
-        @Database(
-            entities = [],
-            version = 2,
-            autoMigrations = [
-                AutoMigration(from = CONST_FROM, to = 2),
-                AutoMigration(from = 1, to = 2, spec = badSpec())
-            ]
-        )
-        abstract class AppDb
-    "#;
     let kt_path = RepoPath::new("app/src/main/java/com/example/AppDb.kt").unwrap();
-    let kt_intr = extract_intrinsic(
-        SourceFile {
-            path: &kt_path,
-            bytes: kt_src.as_bytes(),
-        },
-        ParserKind::Kotlin,
-    )
-    .unwrap();
-    let am_diags: Vec<_> = kt_intr
-        .file_diagnostics
-        .iter()
-        .filter(|d| d.message_key == "room_unsupported_auto_migration_arg")
-        .collect();
+    let kt_src = "package com.example\nimport androidx.room.AutoMigration\nimport androidx.room.Database\n@Database(entities=[],version=2,autoMigrations=[AutoMigration(from=CONST_FROM,to=2),AutoMigration(from=1,to=2,spec=badSpec())])\nabstract class AppDb\n";
+    let kt_intr = extract_intrinsic(SourceFile { path: &kt_path, bytes: kt_src.as_bytes() }, ParserKind::Kotlin).unwrap();
+    let am_diags: Vec<_> = kt_intr.file_diagnostics.iter().filter(|d| d.message_key == "room_unsupported_auto_migration_arg").collect();
     assert_eq!(am_diags.len(), 2, "got {:?}", kt_intr.file_diagnostics);
     for d in am_diags {
         assert_eq!(d.domain, DiagnosticScope::File);
@@ -2983,36 +2854,9 @@ fn b6_conventional_dir_fk_validation_endpoint_and_auto_migration_diag() {
         assert_eq!(d.reason_code, ReasonCode::UnsupportedExpression);
     }
 
-    // A single history with `db_id == None` must NOT claim unbound auto_migration_evidence.
-    let valid_json = r#"{
-      "formatVersion": 1,
-      "database": {
-        "version": 1,
-        "identityHash": "h1",
-        "entities": []
-      }
-    }"#;
-    let hist_path = RepoPath::new("app/schemas/com.example.UnboundDb/1.json").unwrap();
-    let hist_intr = extract_intrinsic(
-        SourceFile {
-            path: &hist_path,
-            bytes: valid_json.as_bytes(),
-        },
-        ParserKind::Json,
-    )
-    .unwrap();
-    let out_unbound = resolve(
-        [0u8; 32],
-        &[(&hist_intr, hist_intr.facts.room.as_ref().unwrap())],
-        &inv,
-        &GradleContextFacts::empty(),
-        &ResolutionOptions::v1_default(),
-    );
-    let hist_node = out_unbound
-        .nodes
-        .iter()
-        .find(|n| n.kind() == "room_history")
-        .unwrap();
-    let sem: serde_json::Value = serde_json::from_str(hist_node.semantic_json()).unwrap();
+    // Single history with `db_id == None` must not claim unbound `auto_migration_evidence`.
+    let hist_intr = parse_json("app/schemas/com.example.UnboundDb/1.json", br#"{"formatVersion":1,"database":{"version":1,"identityHash":"h1","entities":[]}}"#);
+    let out_unbound = resolve([0u8; 32], &[(&hist_intr, hist_intr.facts.room.as_ref().unwrap())], &inv, &GradleContextFacts::empty(), &ResolutionOptions::v1_default());
+    let sem: serde_json::Value = serde_json::from_str(out_unbound.nodes.iter().find(|n| n.kind() == "room_history").unwrap().semantic_json()).unwrap();
     assert_eq!(sem["auto_migration_evidence"], serde_json::json!([]));
 }
