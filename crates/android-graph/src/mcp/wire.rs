@@ -1,13 +1,10 @@
 //! Wire-size budgeting, dual output encoding, prefix-safe pagination, and privacy-safe error mapping.
 
-use analysis::contracts::canonical_json_bytes;
 use analysis::provenance::Knowledge;
 use rmcp::model::{
     CallToolResult, ContentBlock, ProtocolVersion, RequestId, ServerJsonRpcMessage, ServerResult,
 };
-use serde::Serialize;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use store::SnapshotIdentity;
 use store::query::{Completeness, KeyedItem, QueryError, encode_cursor};
 
@@ -40,13 +37,6 @@ pub const fn knowledge_to_confidence(knowledge: Knowledge) -> &'static str {
         Knowledge::Heuristic => "heuristic",
         Knowledge::Unresolved => "unresolved",
     }
-}
-
-/// Computes the exact `effective_params_hash` matching `store::query`'s cursor binding.
-pub fn hash_effective_params<T: Serialize>(value: &T) -> Result<[u8; 32], QueryError> {
-    let bytes = canonical_json_bytes(value)
-        .map_err(|e| QueryError::CorruptIndex(format!("failed to hash params: {e}")))?;
-    Ok(Sha256::digest(&bytes).into())
 }
 
 /// Computes cumulative serialized byte lengths `prefix[k]` for `values[..k]` so descending

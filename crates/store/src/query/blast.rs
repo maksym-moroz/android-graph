@@ -74,6 +74,25 @@ pub struct BlastRadiusResponse {
 
 // --- 2. find_di_binding DTOs ---
 
+/// Returns the canonical budget key bound into `module_blast_radius` cursors.
+pub fn blast_budget_key() -> String {
+    format!("relax:{MAX_BLAST_RELAXATIONS}")
+}
+
+impl BlastRadiusRequest {
+    /// Computes the canonical `effective_params_hash` bound into `module_blast_radius` cursors.
+    pub fn cursor_params_hash(&self) -> Result<[u8; 32], QueryError> {
+        hash_params(&serde_json::json!({
+            "target": self.target,
+            "target_kind": self.target_kind,
+            "max_depth": self.max_depth,
+            "section": self.section,
+            "include_tests": self.include_tests,
+            "include_unresolved": self.include_unresolved,
+        }))
+    }
+}
+
 impl QueryEngine {
     /// 1. `module_blast_radius` — 4-channel lattice, cycle-safe depth-layered propagation,
     ///    3 top-level buckets, 3-category unresolved cone, and cursor pagination.
@@ -111,15 +130,8 @@ impl QueryEngine {
             )));
         }
 
-        let params_hash = hash_params(&serde_json::json!({
-            "target": req.target,
-            "target_kind": req.target_kind,
-            "max_depth": req.max_depth,
-            "section": req.section,
-            "include_tests": req.include_tests,
-            "include_unresolved": req.include_unresolved,
-        }))?;
-        let budget_key = format!("relax:{MAX_BLAST_RELAXATIONS}");
+        let params_hash = req.cursor_params_hash()?;
+        let budget_key = blast_budget_key();
 
         self.with_read_tx(|conn, meta| {
             let incoming_cursor = if let Some(ref raw) = req.cursor {

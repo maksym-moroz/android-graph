@@ -80,6 +80,30 @@ pub struct FindDiBindingResponse {
 
 // --- 3. room_schema_diff DTOs ---
 
+impl FindDiBindingRequest {
+    /// Computes the canonical `effective_params_hash` bound into `find_di_binding` cursors.
+    pub fn cursor_params_hash(&self) -> Result<[u8; 32], QueryError> {
+        let effective_mode = validate_di_type_query(&self.type_query, &self.match_mode)
+            .map_err(|msg| QueryError::InvalidInput(msg.to_string()))?;
+        self.cursor_params_hash_with_mode(effective_mode)
+    }
+
+    fn cursor_params_hash_with_mode(&self, effective_mode: &str) -> Result<[u8; 32], QueryError> {
+        hash_params(&serde_json::json!({
+            "type_query": self.type_query,
+            "match_mode": effective_mode,
+            "qualifier_filter": self.qualifier_filter,
+            "build_id": self.build_id,
+            "gradle_project": self.gradle_project,
+            "source_set": self.source_set,
+            "family": self.family,
+            "include_tests": self.include_tests,
+            "include_multibindings": self.include_multibindings,
+            "include_unresolved": self.include_unresolved,
+        }))
+    }
+}
+
 impl QueryEngine {
     /// 2. `find_di_binding` — Hilt/Dagger/JSR-330 + Koin lookup with `COUNT(DISTINCT reg_id)`
     ///    cardinality, `include_tests: false` default, and null-safe `COLLATE BINARY` keyset pagination.
@@ -90,19 +114,7 @@ impl QueryEngine {
         let limit = validate_limit(req.limit)?;
         let effective_mode = validate_di_type_query(&req.type_query, &req.match_mode)
             .map_err(|msg| QueryError::InvalidInput(msg.to_string()))?;
-
-        let params_hash = hash_params(&serde_json::json!({
-            "type_query": req.type_query,
-            "match_mode": effective_mode,
-            "qualifier_filter": req.qualifier_filter,
-            "build_id": req.build_id,
-            "gradle_project": req.gradle_project,
-            "source_set": req.source_set,
-            "family": req.family,
-            "include_tests": req.include_tests,
-            "include_multibindings": req.include_multibindings,
-            "include_unresolved": req.include_unresolved,
-        }))?;
+        let params_hash = req.cursor_params_hash_with_mode(effective_mode)?;
 
         self.with_read_tx(|conn, meta| {
             let incoming_cursor = if let Some(ref raw) = req.cursor {
