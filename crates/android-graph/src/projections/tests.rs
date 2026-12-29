@@ -1681,3 +1681,53 @@ fn b6_room_pinned_empty_fails_conventional_dir_corrupt_fails_and_missing_diag_fo
     let repo_corrupt = corrupt_ctx.extract_repository().unwrap();
     assert!(room::emit(&corrupt_ctx, &repo_corrupt).is_err());
 }
+
+#[test]
+fn b8_manifest_duplicate_app_fails_and_source_set_uncertainty_forwarded() {
+    let tmp_dup = TempDir::new("b8-dup-app");
+    tmp_dup.write(
+        "app/src/main/AndroidManifest.xml",
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\
+         <application><activity android:name=\".A\" android:exported=\"true\" /></application>\
+         <application><receiver android:name=\".B\" android:exported=\"true\" /></application>\
+         </manifest>",
+    );
+    let files_dup = write_files_list(&tmp_dup, "_files.json", &["app/src/main/AndroidManifest.xml"]);
+    let dup_ctx = ProjectionsContext::from_request(
+        make_request(tmp_dup.path(), &files_dup, "", None, None, json!({}), None),
+        &default_opts(ExtractorKind::Manifest),
+    )
+    .unwrap();
+    let repo_dup = dup_ctx.extract_repository().unwrap();
+    assert!(manifest::emit(&dup_ctx, &repo_dup).is_err());
+
+    let tmp_ss = TempDir::new("b8-ss");
+    tmp_ss.write("settings.gradle.kts", "include(\":app\")\n");
+    tmp_ss.write(
+        "app/build.gradle.kts",
+        "android { sourceSets { getByName(\"main\") { manifest.srcFile(dynPath()) } } }\n",
+    );
+    tmp_ss.write(
+        "app/src/main/AndroidManifest.xml",
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\
+         <application><activity android:name=\".Main\" android:exported=\"true\" /></application>\
+         </manifest>",
+    );
+    let files_ss = write_files_list(
+        &tmp_ss,
+        "_files.json",
+        &["settings.gradle.kts", "app/build.gradle.kts", "app/src/main/AndroidManifest.xml"],
+    );
+    let ss_ctx = ProjectionsContext::from_request(
+        make_request(tmp_ss.path(), &files_ss, "", None, None, json!({}), None),
+        &default_opts(ExtractorKind::Manifest),
+    )
+    .unwrap();
+    let repo_ss = ss_ctx.extract_repository().unwrap();
+    let ext = manifest::emit(&ss_ctx, &repo_ss).unwrap();
+    let unres = ext.metadata["unresolved"].as_array().unwrap();
+    assert!(
+        unres.iter().any(|u| u["code"] == "UNRESOLVED_SOURCE_SET_CONFIG"),
+        "expected UNRESOLVED_SOURCE_SET_CONFIG in {unres:?}"
+    );
+}

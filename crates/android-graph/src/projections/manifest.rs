@@ -35,6 +35,26 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         ));
     }
 
+    // Reject declaration-dropping duplicate <application> diagnostics loudly and preserve
+    // non-fatal XML warnings in `metadata.unresolved` across both empty and non-empty outputs.
+    let mut xml_warnings: Vec<Value> = Vec::new();
+    for intr in &repo.intrinsics {
+        if intr.parser_kind != ParserKind::Xml {
+            continue;
+        }
+        for diag in &intr.file_diagnostics {
+            if diag.message_key == "manifest_duplicate_application" {
+                return Err(WireFailure::with_first(
+                    format!("manifest resolution failed: {}", diag.message_key),
+                    crate::projections::protocol::WireDiagnostic::from_analysis_diag(diag, ctx),
+                ));
+            }
+            if diag.severity == DiagnosticSeverity::Warning {
+                xml_warnings.push(diag_to_unresolved_entry(diag, ctx));
+            }
+        }
+    }
+
     let (_gradle_out, gradle_ctx) = ctx.resolve_gradle(repo);
     let pairs: Vec<(&IntrinsicFile, &analysis::model::manifest::ManifestFileFacts)> = repo
         .intrinsics
@@ -72,26 +92,26 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
             "scope".to_string(),
             Value::String("source-declarations".to_string()),
         );
-        metadata.insert(
-            "unresolved".to_string(),
-            Value::Array(
-                domain_out
-                    .diagnostics
-                    .iter()
-                    .map(|d| diag_to_unresolved_entry(d, ctx))
-                    .collect(),
-            ),
+        let mut unresolved: Vec<Value> = xml_warnings;
+        unresolved.extend(
+            domain_out
+                .diagnostics
+                .iter()
+                .map(|d| diag_to_unresolved_entry(d, ctx)),
         );
+        metadata.insert("unresolved".to_string(), Value::Array(unresolved));
         return Ok(WireExtraction::empty_present(SCHEMA, Vec::new(), metadata));
     }
 
     let mut entities: BTreeMap<String, WireEntity> = BTreeMap::new();
     let mut relationships: BTreeMap<String, WireRelationship> = BTreeMap::new();
-    let mut unresolved: Vec<Value> = domain_out
-        .diagnostics
-        .iter()
-        .map(|d| diag_to_unresolved_entry(d, ctx))
-        .collect();
+    let mut unresolved: Vec<Value> = xml_warnings;
+    unresolved.extend(
+        domain_out
+            .diagnostics
+            .iter()
+            .map(|d| diag_to_unresolved_entry(d, ctx)),
+    );
 
     let mut manifest_wire_by_id: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut comp_wire_by_analysis_id: BTreeMap<String, String> = BTreeMap::new();
@@ -195,6 +215,19 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
 
     for mf in &mp.files {
         let rel_path = ctx.analysis_to_project_rel(&mf.path);
+        if mf.has_unresolved_source_set_config {
+            let mut u = Map::new();
+            u.insert(
+                "code".to_string(),
+                Value::String("UNRESOLVED_SOURCE_SET_CONFIG".to_string()),
+            );
+            u.insert("source".to_string(), Value::String(rel_path.clone()));
+            u.insert(
+                "reason".to_string(),
+                Value::String("manifest_source_set_config_unresolved".to_string()),
+            );
+            unresolved.push(Value::Object(u));
+        }
         let manifest_wire_id = format!("android-manifest:{}", pct_enc(&rel_path));
         let ev = vec![WireEvidence::file_only(&mf.path, ctx)];
 
