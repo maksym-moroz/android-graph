@@ -12,6 +12,8 @@ These records capture the non-obvious architectural invariants that bound `andro
 
 ## Conventions
 
+See [`docs/CONVENTIONS.md`](../CONVENTIONS.md#4-architecture-decision-records-docsadr) for the full ADR write bar and formatting rules:
+
 - **Naming:** `docs/adr/NNNN-<assertive-invariant-slug>.md`, using the invariant itself as the H1 title (no numeric prefix in the heading).
 - **Status line:** `Status: accepted, DD Month YYYY.` Small clarifications may note `Revised DD Month YYYY ...`; real reversals get a new ADR that supersedes the old one.
 - **Structure:** `Context`, `Decision`, `Considered options` (when real alternatives were weighed), `Consequences`, and a final one-line pointer to the living doc that owns current operational details.

@@ -5,7 +5,7 @@ Static analyzer for Android architecture graphs—Gradle module dependencies, Ro
 Runs without invoking Gradle, the JVM, KSP/kapt, or the network (local indexing invokes `git --no-optional-locks rev-parse`/`status` only to record optional repository metadata when `.git` is present). Feeds three frontends: a unified CLI, a read-only local stdio MCP server (`rmcp`), and a stateless [`githubnext/projections`](https://github.com/githubnext/projections) `v0` Android Pack.
 
 - **Version:** `0.1.0` (Rust edition `2024`; `rust-version = "1.90"`, verified locally on Rust `1.100.1`, checked on `1.90.0` in CI)
-- **License:** Dual-licensed under [`MIT`](./LICENSE-MIT) or [`Apache-2.0`](./LICENSE-APACHE) · [Android Setup Guide](./docs/ANDROID_SETUP.md) · [Now in Android Examples](./examples/nowinandroid/README.md) · [ADRs](./docs/adr/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
+- **License:** Dual-licensed under [`MIT`](./LICENSE-MIT) or [`Apache-2.0`](./LICENSE-APACHE) · [Android Setup Guide](./docs/ANDROID_SETUP.md) · [Now in Android Examples](./examples/nowinandroid/README.md) · [Conventions](./docs/CONVENTIONS.md) · [ADRs](./docs/adr/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
 
 ---
 
@@ -307,6 +307,7 @@ crates/store/              STRICT SQLite WAL schema, incremental digest, diff, q
 crates/android-graph/      CLI binary, SafeFsReader, indexer, MCP server, projections-emit
 projections-pack/          6 githubnext/projections v0 definitions, rules, and comparators
 docs/ANDROID_SETUP.md      Copy-pasteable Android repository setup cookbook
+docs/CONVENTIONS.md        Closed set of 6 commit, versioning, ADR, security, and review conventions
 docs/adr/                  Architecture Decision Records capturing closed v1 invariants
 examples/nowinandroid/     Real CLI, snapshot, and PR #2142 diff outputs on nowinandroid
 benchmarks/                Reproducible indexing & frontend latency harnesses + JSON results
