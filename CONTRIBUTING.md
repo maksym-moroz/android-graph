@@ -9,6 +9,7 @@ This project maintains an explicit, closed v1 DSL grammar documented in [`GRAMMA
 1. Check whether the construct belongs in `GRAMMAR.md` or should emit an explicit diagnostic (`UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNRESOLVED_SYMBOL`).
 2. Never add silent heuristic fallbacks that mask unsupported syntax as absent or exact.
 3. Update `GRAMMAR.md` and `EXTRACTOR_VERSION` / `RESOLVER_VERSION` in `crates/analysis/src/contracts.rs` whenever extraction or ID invariants change.
+4. Record hard-to-reverse boundary, identity, or contract decisions in [`docs/adr/`](./docs/adr/README.md) using an assertive invariant title.
 
 ## Clean-Room Hygiene
 
