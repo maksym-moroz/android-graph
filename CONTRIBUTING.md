@@ -21,6 +21,7 @@ All code, tests, fixtures, docs, benchmarks, and images must be strictly clean-r
 
 - **Conventional Commits:** Use `type(optional-scope): concise summary` (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`), adding `!` or a `BREAKING CHANGE:` footer for breaking changes.
 - **Semantic Versioning:** Releases follow `MAJOR.MINOR.PATCH` tagged as `vX.Y.Z` (e.g., `v0.1.0`). `fix:` bumps `PATCH`; `feat:` (and breaking CLI/MCP/`projections`/`GRAMMAR.md` changes during `0.x.y`) bumps `MINOR`; standalone `docs:`, `chore:`, `test:`, or `ci:` changes do not bump the version. Pushing a `v*` tag triggers `.github/workflows/release.yml`.
+- **Changelog:** Record user-facing changes under `[Unreleased]` in [`CHANGELOG.md`](./CHANGELOG.md) following [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`).
 
 ## Local Verification
 

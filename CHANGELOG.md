@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Four compiler-free static extractors (`crates/analysis`) under the closed v1 grammar documented in [`GRAMMAR.md`](./GRAMMAR.md):
+  - **Gradle Module DAG:** Tree-sitter Kotlin/Groovy parsing of `settings.gradle[.kts]`, `build.gradle[.kts]`, `gradle/libs.versions.toml`, custom `versionCatalogs`, `gradle.properties` key names, `testFixtures`/`platform`/`enforcedPlatform` target wrappers, and fail-loud diagnostics for dynamic DSL and partial convention plugins.
+  - **Room Schema & DAO:** Exported `formatVersion: 1` Room schema JSON parsing (including Room 2.7+ omitted default `notNull`/`unique` booleans), `@Database`/`@Entity`/DAO SQL AST declarations, cross-file `AutoMigrationSpec` attribution, and intra-snapshot migration diffs.
+  - **Pre-Merger `AndroidManifest.xml`:** Components, intent filters, paired `<data>` attributes, permissions, and `tools:node` merger directives.
+  - **Kotlin DI:** Hilt/Dagger/JSR-330 and Koin 4 (`module` and `lazyModule`) extraction with explicit `declared | derived | heuristic | unresolved` knowledge states and provenance spans.
+- Canonical `STRICT` SQLite WAL store (`crates/store`, `PRAGMA user_version = 1`) with content-hashed incremental publication, `canonical_digest`, coverage-aware DB-to-DB snapshot diffs, and cursor-bound pagination.
+- Unified `android-graph` CLI (`index`, `query`, `diff`, `projections-emit`, `mcp serve`, `doctor`).
+- Read-only local stdio MCP server (`rmcp`, protocol `2025-06-18` and `2025-11-25`, `32,768 B` response cap) exposing 6 bounded tools: `module_blast_radius`, `find_di_binding`, `room_schema_diff`, `manifest_entrypoints`, `trace_dependency_path`, and `graph_status`.
+- Stateless [`githubnext/projections`](https://github.com/githubnext/projections) `v0` Android Pack (`projections-pack/`): 6 definitions (`android-room-schema`, `android-gradle-modules`, `android-gradle-modules-exploration`, `android-manifest`, `android-di`, `android-di-discovery`), `rules.yaml`, and `comparator.yaml` policy gates verified against upstream `projections 0.13.0`.
+- Documentation and reproducible artifacts: [`docs/ANDROID_SETUP.md`](./docs/ANDROID_SETUP.md) setup cookbook, [`examples/nowinandroid/`](./examples/nowinandroid/README.md) walkthrough and captures, `benchmarks/` and `evals/` suites, Conventional Commits and SemVer policy in [`CONTRIBUTING.md`](./CONTRIBUTING.md), GitHub Actions CI (`stable` + MSRV `1.90.0`), and release packaging workflow (`release.yml`).
+
+### Security
+
+- Unix `openat`/`O_NOFOLLOW` symlink-safe `SafeFsReader` (`64 MiB` per-file read limit), disallowing all symlink traversal in `projections-emit --projections-stdin`.
+- Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
+- MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
+
+[Unreleased]: https://github.com/maksym-moroz/android-graph/commits/main
