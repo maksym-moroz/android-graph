@@ -24,6 +24,23 @@ jobs:
         run: cargo test --workspace --locked
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run pinned projections CLI E2E
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/projections-cli-x86_64-unknown-linux-musl.tar.xz"
+          DEST="$RUNNER_TEMP/projections"
+          curl -fsSL \
+            "https://github.com/githubnext/projections/releases/download/v0.13.0/projections-cli-x86_64-unknown-linux-musl.tar.xz" \
+            -o "$ARCHIVE"
+          echo "116cc60db0ba78955a2d063527b7f87d08c27c86c72edcd0c90ba262f3601c76  $ARCHIVE" | sha256sum -c -
+          mkdir -p "$DEST"
+          tar -xJf "$ARCHIVE" -C "$DEST"
+          PROJECTIONS_BIN="$(find "$DEST" -type f -name projections -perm -u+x | head -n 1)"
+          test -n "$PROJECTIONS_BIN"
+          ANDROID_GRAPH_REQUIRE_EXTERNAL_E2E=1 \
+            PROJECTIONS_BIN="$PROJECTIONS_BIN" \
+            cargo test --locked -p android-graph --test projections_cli_e2e -- \
+              --skip corpus_nowinandroid_and_thunderbird_projections_cli_e2e
       - name: Clean-room path check
         run: |
           if git grep -nE '/Users/[A-Za-z0-9._-]+'; then

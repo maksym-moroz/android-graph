@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Failed loud in `android-manifest` on `manifest_duplicate_application`, forwarded non-fatal XML warnings and `UNRESOLVED_SOURCE_SET_CONFIG` into `metadata.unresolved`, and added a SHA-256-verified `githubnext/projections v0.13.0` E2E step to `CI/check-and-test`.
 - Enforced Room ownership, corrupt-export detection, and strict version selectors (`EXTRACTOR_VERSION` `8` → `9`, `RESOLVER_VERSION` `8` → `9`):
   - Removed the single-history `db_id == None` fallback for attributing `auto_migration_evidence` in `crates/analysis/src/room/resolve.rs` and `crates/store/src/lower.rs`.
   - Recognized conventional `schemas/<db.fqn>/` numeric JSON histories via `is_conventional_room_history_dir` so corrupt Room exports are rejected even without explicit Gradle `room_schema_dirs` configuration.
