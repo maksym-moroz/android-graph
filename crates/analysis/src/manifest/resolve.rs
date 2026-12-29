@@ -174,511 +174,489 @@ struct IndexedComponent<'a> {
     has_duplicate_sibling: bool,
 }
 
-pub fn resolve_manifests(
-    input_digest: [u8; 32],
-    facts: &[(&IntrinsicFile, &ManifestFileFacts)],
-    inv: &RepoInventory,
-    gradle: &GradleContextFacts,
-    _opts: &ResolutionOptions,
-) -> DomainOutput {
-    let mut nodes: Vec<NodeRecord> = Vec::new();
-    let mut edges: Vec<EdgeRecord> = Vec::new();
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
-    let mut manifest_file_projections: Vec<ManifestFileProjection> = Vec::new();
-    let mut manifest_component_projections: Vec<ManifestComponentProjection> = Vec::new();
-    let mut permissions_acc: BTreeMap<PermissionId, PendingPermission> = BTreeMap::new();
-    let mut diag_ords: BTreeMap<(ReasonCode, String), usize> = BTreeMap::new();
-    // Deduplicate placeholder diagnostics by `(path, related_node_id, field)` so repeated
-    // children lacking distinct locations cannot multiply component-ID strings.
-    let mut seen_placeholders: BTreeSet<(String, Option<String>, &'static str)> = BTreeSet::new();
+struct ManifestOutput {
+    nodes: Vec<NodeRecord>,
+    edges: Vec<EdgeRecord>,
+    files: Vec<ManifestFileProjection>,
+    components: Vec<ManifestComponentProjection>,
+    permissions: BTreeMap<PermissionId, PendingPermission>,
+    diagnostics: Vec<Diagnostic>,
+    // Ordinal allocation is keyed independently by `(reason_code, path)`.
+    diag_ords: BTreeMap<(ReasonCode, String), usize>,
+    // Placeholder deduplication is keyed independently by `(path, related_node_id, field)`
+    // so repeated children lacking distinct locations cannot multiply component-ID strings.
+    seen_placeholders: BTreeSet<(String, Option<String>, &'static str)>,
+}
 
-    // 1. Index Gradle module build scripts.
-    // Explicit `gradle.modules` `build_script` mappings ALWAYS take precedence over
-    // conventional `build.gradle.kts` / `build.gradle` discovery in the same directory.
-    let mut script_to_module: BTreeMap<RepoPath, ModuleId> = BTreeMap::new();
-    let mut dir_to_module: BTreeMap<RepoPath, ModuleId> = BTreeMap::new();
-    let mut explicit_module_scripts: BTreeSet<RepoPath> = BTreeSet::new();
-    let mut explicit_module_dirs: BTreeSet<RepoPath> = BTreeSet::new();
-    let mut build_dir_to_script: BTreeMap<RepoPath, RepoPath> = BTreeMap::new();
-
-    for (mod_id, mctx) in &gradle.modules {
-        if let Some(bs) = &mctx.build_script {
-            script_to_module.insert(bs.clone(), mod_id.clone());
-            explicit_module_scripts.insert(bs.clone());
-        }
-        if let Some(pd) = &mctx.project_dir {
-            dir_to_module.insert(pd.clone(), mod_id.clone());
-            if let Some(bs) = &mctx.build_script {
-                explicit_module_dirs.insert(pd.clone());
-                build_dir_to_script.insert(pd.clone(), bs.clone());
-            }
+impl ManifestOutput {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            files: Vec::new(),
+            components: Vec::new(),
+            permissions: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            diag_ords: BTreeMap::new(),
+            seen_placeholders: BTreeSet::new(),
         }
     }
 
-    // Pass 1: discover conventional scripts ONLY for directories without an explicit module script.
-    for (file, _) in facts {
-        if matches!(
-            file.parser_kind,
-            ParserKind::GradleKts | ParserKind::GradleGroovy
-        ) && is_module_build_script(&file.path)
-        {
-            let dir = file.path.parent().unwrap_or_else(RepoPath::root);
-            if !explicit_module_dirs.contains(&dir) {
-                register_preferred_build_script(&mut build_dir_to_script, dir, file.path.clone());
-            }
-        }
-    }
-    for df in &inv.files {
-        if matches!(
-            df.parser_kind,
-            ParserKind::GradleKts | ParserKind::GradleGroovy
-        ) && is_module_build_script(&df.path)
-        {
-            let dir = df.path.parent().unwrap_or_else(RepoPath::root);
-            if !explicit_module_dirs.contains(&dir) {
-                register_preferred_build_script(&mut build_dir_to_script, dir, df.path.clone());
-            }
-        }
+    fn next_diag_id(&mut self, reason_code: ReasonCode, path: &RepoPath) -> DiagnosticId {
+        let ord_key = (reason_code, path.as_str().to_string());
+        let entry = self.diag_ords.entry(ord_key).or_insert(0);
+        let ordinal = *entry;
+        *entry += 1;
+        DiagnosticId::new("manifest", reason_code.as_str(), path.as_str(), ordinal)
     }
 
-    // Pass 2: accept ONLY selected module build scripts or explicit Gradle-mapped scripts.
-    let selected_scripts: BTreeSet<RepoPath> = build_dir_to_script
-        .values()
-        .cloned()
-        .chain(explicit_module_scripts.iter().cloned())
-        .collect();
-
-    let mut build_scripts: BTreeMap<RepoPath, BuildScriptEntry<'_>> = BTreeMap::new();
-    for (file, mf) in facts {
-        if !matches!(
-            file.parser_kind,
-            ParserKind::GradleKts | ParserKind::GradleGroovy
-        ) {
-            continue;
-        }
-        if !selected_scripts.contains(&file.path) {
-            continue;
-        }
-        build_scripts.insert(
-            file.path.clone(),
-            BuildScriptEntry::from_facts(
-                &file.path,
-                &mf.gradle_namespaces,
-                &mf.gradle_src_files,
-            ),
-        );
-    }
-
-    // 2. Index declared `manifest.srcFile(...)` resolutions strictly from `inv.declared_resolutions`.
-    let mut declared_lookup: BTreeMap<(RepoPath, [u8; 32]), Vec<RepoPath>> = BTreeMap::new();
-    for dr in &inv.declared_resolutions {
-        if dr.kind == DeclaredPathKind::ManifestSrcFile
-            && matches!(
-                dr.outcome,
-                DeclaredResolutionOutcome::Resolved(
-                    ResolutionOutcome::RegularFile | ResolutionOutcome::SymlinkInRepo
-                )
-            )
-            && let Some(resolved) = &dr.resolved_path
-        {
-            declared_lookup
-                .entry((dr.base.clone(), dr.literal_sha256))
-                .or_default()
-                .push(resolved.clone());
-        }
-    }
-
-    let mut explicit_regs_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>> = BTreeMap::new();
-    let mut explicit_or_dynamic_overrides: BTreeSet<(RepoPath, String)> = BTreeSet::new();
-    let mut unresolved_src_file_owners: BTreeSet<(RepoPath, String)> = BTreeSet::new();
-    let mut unresolved_src_file_build_files: BTreeSet<RepoPath> = BTreeSet::new();
-
-    for entry in build_scripts.values() {
-        let owner_module_id = lookup_owner_module(entry.path, &script_to_module, &dir_to_module);
-        for obs in entry.src_files {
-            if obs.source_set_name.is_empty() {
-                // Dynamic/collection receiver (`configureEach`, `getByName(var)`):
-                // mark owner build file unresolved without fabricating a source-set name.
-                unresolved_src_file_build_files.insert(entry.path.clone());
-                continue;
-            }
-
-            explicit_or_dynamic_overrides
-                .insert((entry.path.clone(), obs.source_set_name.clone()));
-
-            if obs.is_dynamic_or_conditional || obs.target_literal.is_none() {
-                // Conditional or dynamic observation suppresses conventional attribution
-                // and marks unresolved; NEVER emits a certain explicit registration.
-                unresolved_src_file_owners
-                    .insert((entry.path.clone(), obs.source_set_name.clone()));
-                continue;
-            }
-
-            if let Some(lit) = &obs.target_literal {
-                let key = (entry.path.clone(), lit.literal_sha256());
-                match declared_lookup.get(&key) {
-                    Some(targets) if !targets.is_empty() => {
-                        for target in targets {
-                            explicit_regs_by_path.entry(target.clone()).or_default().push(
-                                SourceSetRegistration {
-                                    owner_build_file: entry.path.clone(),
-                                    owner_module_id: owner_module_id.clone(),
-                                    source_set_name: obs.source_set_name.clone(),
-                                    origin: SourceSetRegistrationOrigin::ManifestSrcFile,
-                                },
-                            );
-                        }
-                    }
-                    _ => {
-                        // Unconditional literal whose resolution is missing/invalid/escaping/out-of-scope.
-                        unresolved_src_file_owners
-                            .insert((entry.path.clone(), obs.source_set_name.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    // Merge registrations synthesized by `gradle::resolve`.
-    // Imported `Conventional` entries are treated as candidates subject to the exact same
-    // override suppression rule as locally derived conventional registrations.
-    let mut imported_conventional_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>> =
-        BTreeMap::new();
-    for (target_path, regs) in &gradle.source_set_registrations {
-        for reg in regs {
-            match reg.origin {
-                SourceSetRegistrationOrigin::ManifestSrcFile => {
-                    explicit_or_dynamic_overrides
-                        .insert((reg.owner_build_file.clone(), reg.source_set_name.clone()));
-                    explicit_regs_by_path
-                        .entry(target_path.clone())
-                        .or_default()
-                        .push(reg.clone());
-                }
-                SourceSetRegistrationOrigin::Conventional => {
-                    imported_conventional_by_path
-                        .entry(target_path.clone())
-                        .or_default()
-                        .push(reg.clone());
-                }
-            }
-        }
-    }
-
-    for regs in explicit_regs_by_path.values_mut() {
-        regs.sort();
-        regs.dedup();
-    }
-
-    // 3. Include ALL `ParserKind::Xml` files (matching Phase A's contract so empty conditional
-    // nonstandard manifests remain discoverable regardless of XML contents).
-    let mut manifest_files: Vec<(&IntrinsicFile, &ManifestFileFacts)> = facts
-        .iter()
-        .copied()
-        .filter(|(file, _)| file.parser_kind == ParserKind::Xml)
-        .collect();
-    manifest_files.sort_by(|a, b| a.0.path.as_str().as_bytes().cmp(b.0.path.as_str().as_bytes()));
-
-    // 4. Resolve each manifest file.
-    for (file, mf) in manifest_files {
-        let manifest_id = match ManifestFileId::try_new(file.path.as_str()) {
-            Ok(id) => id,
-            Err(_) => continue,
-        };
-
-        let physical_module_dir =
-            find_physical_module_dir(&file.path, &build_dir_to_script, &dir_to_module);
-        let owner_build_file = physical_module_dir
-            .as_ref()
-            .and_then(|pd| build_dir_to_script.get(pd))
-            .cloned();
-        let source_directory = physical_module_dir
-            .as_ref()
-            .and_then(|pd| extract_source_directory(&file.path, pd));
-
-        let mut registered_source_sets = explicit_regs_by_path
-            .get(&file.path)
-            .cloned()
-            .unwrap_or_default();
-
-        let has_explicit_for_path = registered_source_sets
-            .iter()
-            .any(|r| r.origin == SourceSetRegistrationOrigin::ManifestSrcFile);
-
-        let has_override = match (&owner_build_file, &source_directory) {
-            (Some(bf), Some(sd)) => {
-                explicit_or_dynamic_overrides.contains(&(bf.clone(), sd.clone()))
-            }
-            _ => false,
-        };
-
-        let allow_conventional = match (&owner_build_file, &source_directory) {
-            (Some(_), Some(sd)) => {
-                !has_override
-                    && (KNOWN_CONVENTIONAL_SOURCE_SETS.contains(&sd.as_str())
-                        || !has_explicit_for_path)
-            }
-            _ => false,
-        };
-
-        if allow_conventional
-            && let (Some(bf), Some(sd)) = (&owner_build_file, &source_directory)
-        {
-            let owner_mod = lookup_owner_module(bf, &script_to_module, &dir_to_module);
-            registered_source_sets.push(SourceSetRegistration {
-                owner_build_file: bf.clone(),
-                owner_module_id: owner_mod,
-                source_set_name: sd.clone(),
-                origin: SourceSetRegistrationOrigin::Conventional,
-            });
-        }
-
-        if let Some(candidates) = imported_conventional_by_path.get(&file.path) {
-            for cand in candidates {
-                let overridden = explicit_or_dynamic_overrides
-                    .contains(&(cand.owner_build_file.clone(), cand.source_set_name.clone()));
-                let allowed = !overridden
-                    && (KNOWN_CONVENTIONAL_SOURCE_SETS.contains(&cand.source_set_name.as_str())
-                        || !has_explicit_for_path);
-                if allowed {
-                    registered_source_sets.push(cand.clone());
-                }
-            }
-        }
-
-        registered_source_sets.sort();
-        registered_source_sets.dedup();
-
-        // Scope BOTH physical-owner unresolved fallbacks strictly to actual registrations
-        // (or to the physical owner ONLY when no registrations exist).
-        let mut has_unresolved_source_set_config = registered_source_sets.iter().any(|r| {
-            unresolved_src_file_owners
-                .contains(&(r.owner_build_file.clone(), r.source_set_name.clone()))
-                || unresolved_src_file_build_files.contains(&r.owner_build_file)
+    fn push_diag(
+        &mut self,
+        path: RepoPath,
+        span: Span,
+        reason_code: ReasonCode,
+        severity: DiagnosticSeverity,
+        message_key: &str,
+        related_node_id: Option<NodeId>,
+    ) {
+        let id = self.next_diag_id(reason_code, &path);
+        self.diagnostics.push(Diagnostic {
+            id,
+            domain: DiagnosticScope::Manifest,
+            severity,
+            reason_code,
+            message_key: message_key.to_string(),
+            params: BTreeMap::new(),
+            location: DiagnosticLocation::Source { path, span },
+            related_node_id,
         });
-        if !has_unresolved_source_set_config
-            && registered_source_sets.is_empty()
-            && let Some(bf) = &owner_build_file
-        {
-            if unresolved_src_file_build_files.contains(bf) {
-                has_unresolved_source_set_config = true;
-            } else if let Some(sd) = &source_directory
-                && unresolved_src_file_owners.contains(&(bf.clone(), sd.clone()))
-            {
-                has_unresolved_source_set_config = true;
-            }
-        }
+    }
 
-        let (namespace, obs_bytes_est) = resolve_namespace_bounded(
-            &registered_source_sets,
-            owner_build_file.as_ref(),
-            source_directory.as_deref(),
-            mf.manifest_package.as_deref(),
-            &build_scripts,
-            MAX_GRAPH_EXPANSION_BYTES,
+    fn push_placeholder(
+        &mut self,
+        path: &RepoPath,
+        span: Span,
+        related: Option<&NodeId>,
+        field: &'static str,
+    ) {
+        let dedup_key = (
+            path.as_str().to_string(),
+            related.map(|r| r.as_str().to_string()),
+            field,
         );
-
-        let file_point = Span::point(1, 1).expect("1:1 is valid");
-
-        // Strictly independent per-file expansion budget check executed BEFORE emitting any
-        // node-referencing diagnostics, nodes, or projections (guarantees zero dangling FKs
-        // and zero filename-order-dependent eviction).
-        let ns_len = namespace
-            .resolution
-            .resolved_value()
-            .map_or(0, str::len)
-            .max(mf.manifest_package.as_ref().map_or(0, String::len));
-        let has_alias = mf
-            .components
-            .iter()
-            .any(|c| c.component_kind == ManifestComponentKind::ActivityAlias);
-        let est_file_expansion: usize = mf.components.iter().fold(obs_bytes_est, |acc, comp| {
-            let enc_name_est = comp.declared_name.len().saturating_mul(3);
-            let comp_id_est = manifest_id.as_str().len().saturating_mul(3)
-                + comp.component_kind.as_str().len()
-                + enc_name_est
-                + 16;
-            // `resolved_fqcn` + semantic JSON copy + optional qualified alias lookup key.
-            let fqcn_copies = if has_alias { 3usize } else { 2usize };
-            let fqcn_est = ns_len
-                .saturating_add(comp.declared_name.len())
-                .saturating_add(1)
-                .saturating_mul(fqcn_copies);
-            let comp_bytes = comp_id_est.saturating_mul(2) + comp.declared_name.len() + fqcn_est + 64;
-            // `ManifestIntentFilterId::new` percent-encodes an ALREADY encoded component ID (`%` -> `%25`).
-            let filter_id_est = comp_id_est.saturating_mul(3).saturating_add(16);
-            let filter_bytes = comp.intent_filters.len().saturating_mul(
-                filter_id_est
-                    .saturating_add(comp.declared_name.len())
-                    .saturating_add(32),
-            );
-            acc.saturating_add(comp_bytes).saturating_add(filter_bytes)
+        if !self.seen_placeholders.insert(dedup_key) {
+            return;
+        }
+        let id = self.next_diag_id(ReasonCode::PlaceholderUnresolved, path);
+        let mut params = BTreeMap::new();
+        params.insert(
+            "field".to_string(),
+            DiagnosticValue::String(field.to_string()),
+        );
+        self.diagnostics.push(Diagnostic {
+            id,
+            domain: DiagnosticScope::Manifest,
+            severity: DiagnosticSeverity::Warning,
+            reason_code: ReasonCode::PlaceholderUnresolved,
+            message_key: "manifest_placeholder_unresolved".to_string(),
+            params,
+            location: DiagnosticLocation::Source {
+                path: path.clone(),
+                span,
+            },
+            related_node_id: related.cloned(),
         });
-        if est_file_expansion > MAX_GRAPH_EXPANSION_BYTES {
-            push_manifest_diag(
-                &mut diagnostics,
-                &mut diag_ords,
-                file.path.clone(),
-                file_point,
-                ReasonCode::MalformedInput,
-                DiagnosticSeverity::Error,
-                "manifest_graph_expansion_limit_exceeded",
+    }
+
+    fn finalize_permissions(&mut self) {
+        let permissions = std::mem::take(&mut self.permissions);
+        for (perm_id, pending) in permissions {
+            let mut ev = pending.evidence;
+            ev.sort();
+            ev.dedup();
+            let declaration_kinds: Vec<&'static str> =
+                pending.declaration_kinds.into_iter().collect();
+            if let Ok(node) = NodeRecord::new_source_backed(
+                perm_id.as_node_id(),
+                DomainKind::Manifest,
+                "android-permission",
+                pending.label.as_str(),
+                pending.knowledge,
+                pending.reason_code,
                 None,
-                BTreeMap::new(),
-            );
-            continue;
-        }
-
-        if mf.manifest_package.as_deref().is_some_and(contains_placeholder) {
-            push_placeholder_diag(
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-                &file.path,
-                file_point,
-                Some(manifest_id.as_node_id()),
-                "manifest_package",
-            );
-        }
-
-        match &namespace.resolution {
-            NamespaceResolution::Conflict => {
-                push_manifest_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    file.path.clone(),
-                    file_point,
-                    ReasonCode::MalformedInput,
-                    DiagnosticSeverity::Warning,
-                    "manifest_namespace_conflict",
-                    Some(manifest_id.as_node_id()),
-                    BTreeMap::new(),
-                );
+                &PermissionNodeSemantic {
+                    name: pending.label.as_str(),
+                    is_placeholder: pending.is_placeholder,
+                    is_resource: pending.is_resource,
+                    declaration_kinds,
+                },
+                ev,
+            ) {
+                self.nodes.push(node);
             }
-            NamespaceResolution::AmbiguousMultiple => {
-                push_manifest_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    file.path.clone(),
-                    file_point,
-                    ReasonCode::AmbiguousBinding,
-                    DiagnosticSeverity::Warning,
-                    "manifest_namespace_ambiguous",
-                    Some(manifest_id.as_node_id()),
-                    BTreeMap::new(),
-                );
-            }
-            _ => {}
         }
+    }
 
-        // Emit `android.manifest` node with full semantic payload (excluding spans and secret values).
+    fn finish(mut self, input_digest: [u8; 32]) -> DomainOutput {
+        self.nodes
+            .sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+        self.edges
+            .sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+        self.diagnostics.sort();
+        self.diagnostics.dedup();
+        self.files
+            .sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
+        self.components
+            .sort_by(|a, b| a.node_id.as_str().cmp(b.node_id.as_str()));
+
+        let out = DomainOutput {
+            domain: DomainKind::Manifest,
+            input_digest,
+            nodes: self.nodes,
+            edges: self.edges,
+            diagnostics: self.diagnostics,
+            projections: DomainProjections::Manifest(ManifestProjections {
+                files: self.files,
+                components: self.components,
+            }),
+        };
+        debug_assert!(
+            out.validate().is_ok(),
+            "manifest DomainOutput failed validation: {:?}",
+            out.validate().err()
+        );
+        out
+    }
+}
+
+struct ManifestFileEmitter<'a> {
+    out: &'a mut ManifestOutput,
+    path: &'a RepoPath,
+    id: ManifestFileId,
+    directive_ordinal: usize,
+}
+
+impl<'a> ManifestFileEmitter<'a> {
+    fn new(out: &'a mut ManifestOutput, path: &'a RepoPath, id: ManifestFileId) -> Self {
+        Self {
+            out,
+            path,
+            id,
+            directive_ordinal: 0,
+        }
+    }
+
+    fn emit_placeholders(
+        &mut self,
+        span: Span,
+        related: Option<&NodeId>,
+        checks: &[(bool, &'static str)],
+    ) {
+        for &(present, field) in checks {
+            if present {
+                self.out.push_placeholder(self.path, span, related, field);
+            }
+        }
+    }
+
+    fn record_permission_attr(&mut self, span: Span, attr: &StringAttribute, decl_kind: &'static str) {
+        let (id_input, label, is_placeholder, is_resource, knowledge, reason_code) = match attr {
+            StringAttribute::Literal { value } if !value.is_empty() => (
+                value.clone(),
+                value.clone(),
+                false,
+                false,
+                Knowledge::Declared,
+                None,
+            ),
+            StringAttribute::Placeholder { raw } => {
+                self.out
+                    .push_placeholder(self.path, span, None, "permission_name");
+                (
+                    format!("{}#{raw}", self.path.as_str()),
+                    raw.clone(),
+                    true,
+                    false,
+                    Knowledge::Unresolved,
+                    Some(ReasonCode::PlaceholderUnresolved),
+                )
+            }
+            StringAttribute::Resource { raw } => (
+                format!("{}#{raw}", self.path.as_str()),
+                raw.clone(),
+                false,
+                true,
+                Knowledge::Unresolved,
+                Some(ReasonCode::UnresolvedSymbol),
+            ),
+            _ => return,
+        };
+
+        let Ok(perm_id) = PermissionId::try_new(&id_input) else {
+            return;
+        };
+        let ev = Evidence {
+            path: self.path.clone(),
+            span,
+            snippet_role: "permission".to_string(),
+        };
+        self.out
+            .permissions
+            .entry(perm_id)
+            .and_modify(|p| {
+                p.declaration_kinds.insert(decl_kind);
+                p.evidence.push(ev.clone());
+            })
+            .or_insert_with(|| {
+                let mut declaration_kinds = BTreeSet::new();
+                declaration_kinds.insert(decl_kind);
+                PendingPermission {
+                    label,
+                    declaration_kinds,
+                    is_placeholder,
+                    is_resource,
+                    knowledge,
+                    reason_code,
+                    evidence: vec![ev],
+                }
+            });
+    }
+
+    fn emit_merge_directive(
+        &mut self,
+        span: Span,
+        element_kind: &str,
+        element_name: Option<&str>,
+        merger: &MergerDirectives,
+    ) {
+        if !has_merger_directives(merger) {
+            return;
+        }
+        let directive = merger.node.as_db_str();
+        let dir_id = ManifestMergeDirectiveId::new(
+            &self.id,
+            element_kind,
+            directive,
+            self.directive_ordinal,
+        );
+        self.directive_ordinal += 1;
+        let label = match element_name {
+            Some(n) => format!("{element_kind}:{n}:{directive}"),
+            None => format!("{element_kind}:{directive}"),
+        };
         if let Ok(node) = NodeRecord::new_source_backed(
-            manifest_id.as_node_id(),
+            dir_id.as_node_id(),
             DomainKind::Manifest,
-            "android-manifest",
-            file.path.as_str(),
+            "android-merge-directive",
+            label,
             Knowledge::Declared,
             None,
             None,
-            &ManifestNodeSemantic {
-                path: file.path.as_str(),
-                physical_module_dir: physical_module_dir.as_ref().map(|p| p.as_str()),
-                source_directory: source_directory.as_deref(),
-                registered_source_sets: &registered_source_sets,
-                has_unresolved_source_set_config,
-                namespace: &namespace,
-                application: mf.application.as_ref(),
-                uses_permissions: &mf.uses_permissions,
-                top_level_directives: &mf.top_level_directives,
+            &MergeDirectiveNodeSemantic {
+                element_kind,
+                element_name,
+                merger,
             },
             vec![Evidence {
-                path: file.path.clone(),
-                span: file_point,
-                snippet_role: "manifest".to_string(),
+                path: self.path.clone(),
+                span,
+                snippet_role: "merge-directive".to_string(),
             }],
         ) {
-            nodes.push(node);
+            self.out.nodes.push(node);
         }
+    }
 
-        manifest_file_projections.push(ManifestFileProjection {
-            node_id: manifest_id.clone(),
-            path: file.path.clone(),
-            physical_module_dir,
-            source_directory,
-            registered_source_sets,
-            has_unresolved_source_set_config,
-            namespace: namespace.clone(),
-            application: mf.application.clone(),
-            uses_permissions: mf.uses_permissions.clone(),
-            top_level_directives: mf.top_level_directives.clone(),
-        });
+    fn emit_child_directive(&mut self, span: Span, cd: &ChildDirective) {
+        self.emit_merge_directive(span, cd.tag.as_str(), cd.name.as_deref(), &cd.merger);
+    }
 
-        let mut merge_dir_ord = 0usize;
+    fn check_merger(&mut self, merger: &MergerDirectives, span: Span, related: Option<&NodeId>) {
+        self.emit_placeholders(
+            span,
+            related,
+            &[
+                (
+                    merger.selector.as_deref().is_some_and(contains_placeholder),
+                    "merger_selector",
+                ),
+                (
+                    merger
+                        .replace
+                        .iter()
+                        .chain(merger.remove.iter())
+                        .chain(merger.strict.iter())
+                        .any(|r| contains_placeholder(&r.raw)),
+                    "merger_attr_ref",
+                ),
+            ],
+        );
+    }
 
-        // Emit `<uses-permission>` / `<uses-permission-sdk-23>` permission, placeholder & merger nodes.
+    fn check_application(&mut self, app: &ManifestApplication, span: Span, related: &NodeId) {
+        self.emit_placeholders(
+            span,
+            Some(related),
+            &[
+                (
+                    app.name.as_deref().is_some_and(contains_placeholder),
+                    "application_name",
+                ),
+                (
+                    matches!(app.enabled, BooleanDeclaration::Placeholder { .. }),
+                    "application_enabled",
+                ),
+                (
+                    matches!(app.allow_backup, BooleanDeclaration::Placeholder { .. }),
+                    "application_allow_backup",
+                ),
+                (
+                    matches!(app.permission, StringAttribute::Placeholder { .. }),
+                    "application_permission",
+                ),
+            ],
+        );
+        self.check_merger(&app.merger, span, Some(related));
+    }
+
+    fn check_component(&mut self, comp: &ManifestComponent, related: &NodeId) {
+        let span = comp.span;
+        self.emit_placeholders(
+            span,
+            Some(related),
+            &[
+                (contains_placeholder(&comp.declared_name), "component_name"),
+                (
+                    comp.target_activity
+                        .as_deref()
+                        .is_some_and(contains_placeholder),
+                    "target_activity",
+                ),
+                (
+                    matches!(comp.declared_exported, BooleanDeclaration::Placeholder { .. }),
+                    "exported",
+                ),
+                (
+                    matches!(comp.declared_enabled, BooleanDeclaration::Placeholder { .. }),
+                    "enabled",
+                ),
+                (
+                    matches!(comp.permission, StringAttribute::Placeholder { .. }),
+                    "permission",
+                ),
+                (
+                    matches!(comp.read_permission, StringAttribute::Placeholder { .. }),
+                    "read_permission",
+                ),
+                (
+                    matches!(comp.write_permission, StringAttribute::Placeholder { .. }),
+                    "write_permission",
+                ),
+                (
+                    comp.authorities.iter().any(|a| contains_placeholder(a)),
+                    "authorities",
+                ),
+                (
+                    matches!(
+                        comp.grant_uri_permissions,
+                        BooleanDeclaration::Placeholder { .. }
+                    ),
+                    "grant_uri_permissions",
+                ),
+            ],
+        );
+        self.check_merger(&comp.merger, span, Some(related));
+        for cd in &comp.child_directives {
+            self.emit_placeholders(
+                span,
+                Some(related),
+                &[(
+                    cd.name.as_deref().is_some_and(contains_placeholder),
+                    "child_directive_name",
+                )],
+            );
+            self.check_merger(&cd.merger, span, Some(related));
+        }
+        for f in &comp.intent_filters {
+            self.check_filter(f, span, related);
+        }
+    }
+
+    fn check_filter(&mut self, filter: &IntentFilter, span: Span, related: &NodeId) {
+        self.emit_placeholders(
+            span,
+            Some(related),
+            &[
+                (
+                    filter.actions.iter().any(|a| contains_placeholder(a)),
+                    "intent_filter_action",
+                ),
+                (
+                    filter.categories.iter().any(|c| contains_placeholder(c)),
+                    "intent_filter_category",
+                ),
+                (
+                    matches!(filter.auto_verify, BooleanDeclaration::Placeholder { .. }),
+                    "auto_verify",
+                ),
+                (
+                    matches!(filter.priority, StringAttribute::Placeholder { .. }),
+                    "priority",
+                ),
+                (
+                    matches!(filter.order, StringAttribute::Placeholder { .. }),
+                    "order",
+                ),
+                (
+                    filter.data.iter().any(data_has_placeholder),
+                    "intent_filter_data",
+                ),
+            ],
+        );
+        for group in &filter.relative_filter_groups {
+            if matches!(group.allow, BooleanDeclaration::Placeholder { .. })
+                || group.data.iter().any(data_has_placeholder)
+            {
+                self.out
+                    .push_placeholder(self.path, span, Some(related), "relative_filter_group");
+            }
+        }
+        self.check_merger(&filter.merger, span, Some(related));
+    }
+
+    fn emit_declarations(&mut self, mf: &ManifestFileFacts, file_point: Span) {
+        let manifest_node_id = self.id.as_node_id();
         for up in &mf.uses_permissions {
             let decl_kind = match up.tag.as_str() {
                 "uses-permission-sdk-23" => "uses-permission-sdk-23",
                 _ => "uses-permission",
             };
-            record_permission_attr(
-                &mut permissions_acc,
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-                &file.path,
+            self.record_permission_attr(file_point, &up.name, decl_kind);
+            self.emit_placeholders(
                 file_point,
-                &up.name,
-                decl_kind,
+                Some(&manifest_node_id),
+                &[
+                    (
+                        up.max_sdk_version.as_deref().is_some_and(contains_placeholder),
+                        "uses_permission_max_sdk",
+                    ),
+                    (
+                        up.uses_permission_flags
+                            .iter()
+                            .any(|f| contains_placeholder(f)),
+                        "uses_permission_flags",
+                    ),
+                ],
             );
-            if up.max_sdk_version.as_deref().is_some_and(contains_placeholder) {
-                push_placeholder_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    &mut seen_placeholders,
-                    &file.path,
-                    file_point,
-                    Some(manifest_id.as_node_id()),
-                    "uses_permission_max_sdk",
-                );
-            }
-            if up
-                .uses_permission_flags
-                .iter()
-                .any(|f| contains_placeholder(f))
-            {
-                push_placeholder_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    &mut seen_placeholders,
-                    &file.path,
-                    file_point,
-                    Some(manifest_id.as_node_id()),
-                    "uses_permission_flags",
-                );
-            }
-            check_merger_placeholders(
-                &up.merger,
-                &file.path,
-                file_point,
-                Some(manifest_id.as_node_id()),
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-            );
-            emit_merge_directive_node(
-                &mut nodes,
-                &manifest_id,
-                &file.path,
+            self.check_merger(&up.merger, file_point, Some(&manifest_node_id));
+            self.emit_merge_directive(
                 file_point,
                 &up.tag,
                 string_attr_display(&up.name),
                 &up.merger,
-                &mut merge_dir_ord,
             );
         }
 
-        // Emit `<permission>` / `<permission-group>` / top-level directives.
         for dir in &mf.top_level_directives {
             if (dir.tag == "permission" || dir.tag == "permission-group")
                 && let Some(name) = &dir.name
@@ -689,102 +667,42 @@ pub fn resolve_manifests(
                 } else {
                     "permission-group"
                 };
-                record_permission_attr(
-                    &mut permissions_acc,
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    &mut seen_placeholders,
-                    &file.path,
-                    file_point,
-                    &attr,
-                    decl_kind,
-                );
+                self.record_permission_attr(file_point, &attr, decl_kind);
             } else if dir.name.as_deref().is_some_and(contains_placeholder) {
-                push_placeholder_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    &mut seen_placeholders,
-                    &file.path,
+                self.out.push_placeholder(
+                    self.path,
                     file_point,
-                    Some(manifest_id.as_node_id()),
+                    Some(&manifest_node_id),
                     "directive_name",
                 );
             }
-            check_merger_placeholders(
-                &dir.merger,
-                &file.path,
-                file_point,
-                Some(manifest_id.as_node_id()),
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-            );
-            emit_merge_directive_node(
-                &mut nodes,
-                &manifest_id,
-                &file.path,
-                file_point,
-                &dir.tag,
-                dir.name.as_deref(),
-                &dir.merger,
-                &mut merge_dir_ord,
-            );
+            self.check_merger(&dir.merger, file_point, Some(&manifest_node_id));
+            self.emit_merge_directive(file_point, &dir.tag, dir.name.as_deref(), &dir.merger);
         }
 
-        // Emit `<application>` placeholder diagnostics and merger directives.
         if let Some(app) = &mf.application {
-            check_application_placeholders(
-                app,
-                &file.path,
-                file_point,
-                &manifest_id.as_node_id(),
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-            );
-            emit_merge_directive_node(
-                &mut nodes,
-                &manifest_id,
-                &file.path,
-                file_point,
-                "application",
-                app.name.as_deref(),
-                &app.merger,
-                &mut merge_dir_ord,
-            );
+            self.check_application(app, file_point, &manifest_node_id);
+            self.emit_merge_directive(file_point, "application", app.name.as_deref(), &app.merger);
             for cd in &app.child_directives {
-                if cd.name.as_deref().is_some_and(contains_placeholder) {
-                    push_placeholder_diag(
-                        &mut diagnostics,
-                        &mut diag_ords,
-                        &mut seen_placeholders,
-                        &file.path,
-                        file_point,
-                        Some(manifest_id.as_node_id()),
+                self.emit_placeholders(
+                    file_point,
+                    Some(&manifest_node_id),
+                    &[(
+                        cd.name.as_deref().is_some_and(contains_placeholder),
                         "child_directive_name",
-                    );
-                }
-                check_merger_placeholders(
-                    &cd.merger,
-                    &file.path,
-                    file_point,
-                    Some(manifest_id.as_node_id()),
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    &mut seen_placeholders,
+                    )],
                 );
-                emit_child_directive_node(
-                    &mut nodes,
-                    &manifest_id,
-                    &file.path,
-                    file_point,
-                    cd,
-                    &mut merge_dir_ord,
-                );
+                self.check_merger(&cd.merger, file_point, Some(&manifest_node_id));
+                self.emit_child_directive(file_point, cd);
             }
         }
+    }
 
-        // Count duplicate `(component_kind, declared_name)` siblings across the file.
+    fn emit_components(
+        &mut self,
+        mf: &ManifestFileFacts,
+        namespace: &NamespaceEvidence,
+    ) {
         let mut sibling_totals: BTreeMap<(ManifestComponentKind, &str), usize> = BTreeMap::new();
         for comp in &mf.components {
             *sibling_totals
@@ -804,23 +722,20 @@ pub fn resolve_manifests(
             let has_duplicate_sibling = sibling_totals.get(&key).copied().unwrap_or(0) > 1;
 
             let comp_id = ManifestComponentId::new(
-                &manifest_id,
+                &self.id,
                 comp.component_kind.as_str(),
                 &comp.declared_name,
                 sibling_ordinal,
             );
 
             if has_duplicate_sibling && sibling_ordinal == 0 {
-                push_manifest_diag(
-                    &mut diagnostics,
-                    &mut diag_ords,
-                    file.path.clone(),
+                self.out.push_diag(
+                    self.path.clone(),
                     comp.span,
                     ReasonCode::DuplicateDeclaration,
                     DiagnosticSeverity::Warning,
                     "manifest_duplicate_component",
                     Some(comp_id.as_node_id()),
-                    BTreeMap::new(),
                 );
             }
 
@@ -835,7 +750,7 @@ pub fn resolve_manifests(
                 None,
                 None,
                 &ComponentNodeSemantic {
-                    manifest_path: file.path.as_str(),
+                    manifest_path: self.path.as_str(),
                     component_kind: comp.component_kind.as_str(),
                     declared_name: comp.declared_name.as_str(),
                     resolved_fqcn: resolved_fqcn.as_deref(),
@@ -852,17 +767,17 @@ pub fn resolve_manifests(
                     child_directives: &comp.child_directives,
                 },
                 vec![Evidence {
-                    path: file.path.clone(),
+                    path: self.path.clone(),
                     span: comp.span,
                     snippet_role: "component".to_string(),
                 }],
             ) {
-                nodes.push(node);
+                self.out.nodes.push(node);
             }
 
             let declares_edge_id = EdgeId::new(
                 "declares-component",
-                &manifest_id.as_node_id(),
+                &self.id.as_node_id(),
                 &comp_id.as_node_id(),
                 "",
             );
@@ -870,7 +785,7 @@ pub fn resolve_manifests(
                 declares_edge_id,
                 DomainKind::Manifest,
                 "declares-component",
-                manifest_id.as_node_id(),
+                self.id.as_node_id(),
                 comp_id.as_node_id(),
                 Knowledge::Declared,
                 None,
@@ -879,12 +794,12 @@ pub fn resolve_manifests(
                     component_kind: comp.component_kind.as_str(),
                 },
                 vec![Evidence {
-                    path: file.path.clone(),
+                    path: self.path.clone(),
                     span: comp.span,
                     snippet_role: "declares-component".to_string(),
                 }],
             ) {
-                edges.push(edge);
+                self.out.edges.push(edge);
             }
 
             // Emit intent-filter nodes carrying the FULL `IntentFilter` semantic record
@@ -905,58 +820,36 @@ pub fn resolve_manifests(
                         filter,
                     },
                     vec![Evidence {
-                        path: file.path.clone(),
+                        path: self.path.clone(),
                         span: comp.span,
                         snippet_role: "intent-filter".to_string(),
                     }],
                 ) {
-                    nodes.push(node);
+                    self.out.nodes.push(node);
                 }
-                emit_merge_directive_node(
-                    &mut nodes,
-                    &manifest_id,
-                    &file.path,
+                self.emit_merge_directive(
                     comp.span,
                     "intent-filter",
                     Some(comp.declared_name.as_str()),
                     &filter.merger,
-                    &mut merge_dir_ord,
                 );
             }
 
-            emit_merge_directive_node(
-                &mut nodes,
-                &manifest_id,
-                &file.path,
+            self.emit_merge_directive(
                 comp.span,
                 comp.component_kind.as_str(),
                 Some(comp.declared_name.as_str()),
                 &comp.merger,
-                &mut merge_dir_ord,
             );
             for cd in &comp.child_directives {
-                emit_child_directive_node(
-                    &mut nodes,
-                    &manifest_id,
-                    &file.path,
-                    comp.span,
-                    cd,
-                    &mut merge_dir_ord,
-                );
+                self.emit_child_directive(comp.span, cd);
             }
 
-            check_component_placeholders(
-                comp,
-                &file.path,
-                &comp_id.as_node_id(),
-                &mut diagnostics,
-                &mut diag_ords,
-                &mut seen_placeholders,
-            );
+            self.check_component(comp, &comp_id.as_node_id());
 
-            manifest_component_projections.push(ManifestComponentProjection {
+            self.out.components.push(ManifestComponentProjection {
                 node_id: comp_id.clone(),
-                manifest_file_id: manifest_id.clone(),
+                manifest_file_id: self.id.clone(),
                 component: comp.clone(),
                 resolved_fqcn,
             });
@@ -969,62 +862,486 @@ pub fn resolve_manifests(
             });
         }
 
-        // 5. Emit `aliases-activity` edges using O(N) indexed uniqueness-before-ordering matching.
-        emit_alias_edges(&indexed_components, &namespace, &file.path, &mut edges);
+        emit_alias_edges(&indexed_components, namespace, self.path, &mut self.out.edges);
     }
+}
 
-    // 6. Emit deduplicated permission nodes preserving all distinct declaration kinds.
-    for (perm_id, pending) in permissions_acc {
-        let mut ev = pending.evidence;
-        ev.sort();
-        ev.dedup();
-        let declaration_kinds: Vec<&'static str> =
-            pending.declaration_kinds.into_iter().collect();
-        if let Ok(node) = NodeRecord::new_source_backed(
-            perm_id.as_node_id(),
-            DomainKind::Manifest,
-            "android-permission",
-            pending.label.as_str(),
-            pending.knowledge,
-            pending.reason_code,
-            None,
-            &PermissionNodeSemantic {
-                name: pending.label.as_str(),
-                is_placeholder: pending.is_placeholder,
-                is_resource: pending.is_resource,
-                declaration_kinds,
-            },
-            ev,
-        ) {
-            nodes.push(node);
+struct ResolutionIndex<'a> {
+    script_to_module: BTreeMap<RepoPath, ModuleId>,
+    dir_to_module: BTreeMap<RepoPath, ModuleId>,
+    build_dir_to_script: BTreeMap<RepoPath, RepoPath>,
+    build_scripts: BTreeMap<RepoPath, BuildScriptEntry<'a>>,
+    explicit_regs_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>>,
+    imported_conventional_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>>,
+    explicit_or_dynamic_overrides: BTreeSet<(RepoPath, String)>,
+    unresolved_src_file_owners: BTreeSet<(RepoPath, String)>,
+    unresolved_src_file_build_files: BTreeSet<RepoPath>,
+}
+
+impl<'a> ResolutionIndex<'a> {
+    fn build(
+        facts: &'a [(&'a IntrinsicFile, &'a ManifestFileFacts)],
+        inv: &RepoInventory,
+        gradle: &GradleContextFacts,
+    ) -> Self {
+        // Explicit `gradle.modules` `build_script` mappings ALWAYS take precedence over
+        // conventional `build.gradle.kts` / `build.gradle` discovery in the same directory.
+        let mut script_to_module: BTreeMap<RepoPath, ModuleId> = BTreeMap::new();
+        let mut dir_to_module: BTreeMap<RepoPath, ModuleId> = BTreeMap::new();
+        let mut explicit_module_dirs: BTreeSet<RepoPath> = BTreeSet::new();
+        let mut build_dir_to_script: BTreeMap<RepoPath, RepoPath> = BTreeMap::new();
+
+        for (mod_id, mctx) in &gradle.modules {
+            if let Some(bs) = &mctx.build_script {
+                script_to_module.insert(bs.clone(), mod_id.clone());
+            }
+            if let Some(pd) = &mctx.project_dir {
+                dir_to_module.insert(pd.clone(), mod_id.clone());
+                if let Some(bs) = &mctx.build_script {
+                    explicit_module_dirs.insert(pd.clone());
+                    build_dir_to_script.insert(pd.clone(), bs.clone());
+                }
+            }
+        }
+
+        // Pass 1: discover conventional scripts ONLY for directories without an explicit module script.
+        let candidates = facts
+            .iter()
+            .map(|(file, _)| (file.parser_kind, &file.path))
+            .chain(inv.files.iter().map(|df| (df.parser_kind, &df.path)));
+        for (parser_kind, path) in candidates {
+            if matches!(parser_kind, ParserKind::GradleKts | ParserKind::GradleGroovy)
+                && is_module_build_script(path)
+            {
+                let dir = path.parent().unwrap_or_else(RepoPath::root);
+                if !explicit_module_dirs.contains(&dir) {
+                    register_preferred_build_script(
+                        &mut build_dir_to_script,
+                        dir,
+                        path.clone(),
+                    );
+                }
+            }
+        }
+
+        // Pass 2: accept ONLY selected module build scripts or explicit Gradle-mapped scripts.
+        let selected_scripts: BTreeSet<RepoPath> = build_dir_to_script
+            .values()
+            .cloned()
+            .chain(script_to_module.keys().cloned())
+            .collect();
+
+        let mut build_scripts: BTreeMap<RepoPath, BuildScriptEntry<'a>> = BTreeMap::new();
+        for (file, mf) in facts {
+            if !matches!(
+                file.parser_kind,
+                ParserKind::GradleKts | ParserKind::GradleGroovy
+            ) || !selected_scripts.contains(&file.path)
+            {
+                continue;
+            }
+            build_scripts.insert(
+                file.path.clone(),
+                BuildScriptEntry::from_facts(
+                    &file.path,
+                    &mf.gradle_namespaces,
+                    &mf.gradle_src_files,
+                ),
+            );
+        }
+
+        // Index declared `manifest.srcFile(...)` resolutions strictly from `inv.declared_resolutions`.
+        let mut declared_lookup: BTreeMap<(RepoPath, [u8; 32]), Vec<RepoPath>> = BTreeMap::new();
+        for dr in &inv.declared_resolutions {
+            if dr.kind == DeclaredPathKind::ManifestSrcFile
+                && matches!(
+                    dr.outcome,
+                    DeclaredResolutionOutcome::Resolved(
+                        ResolutionOutcome::RegularFile | ResolutionOutcome::SymlinkInRepo
+                    )
+                )
+                && let Some(resolved) = &dr.resolved_path
+            {
+                declared_lookup
+                    .entry((dr.base.clone(), dr.literal_sha256))
+                    .or_default()
+                    .push(resolved.clone());
+            }
+        }
+
+        let mut explicit_regs_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>> =
+            BTreeMap::new();
+        let mut explicit_or_dynamic_overrides: BTreeSet<(RepoPath, String)> = BTreeSet::new();
+        let mut unresolved_src_file_owners: BTreeSet<(RepoPath, String)> = BTreeSet::new();
+        let mut unresolved_src_file_build_files: BTreeSet<RepoPath> = BTreeSet::new();
+
+        for entry in build_scripts.values() {
+            let owner_module_id =
+                lookup_owner_module(entry.path, &script_to_module, &dir_to_module);
+            for obs in entry.src_files {
+                if obs.source_set_name.is_empty() {
+                    unresolved_src_file_build_files.insert(entry.path.clone());
+                    continue;
+                }
+
+                explicit_or_dynamic_overrides
+                    .insert((entry.path.clone(), obs.source_set_name.clone()));
+
+                if obs.is_dynamic_or_conditional || obs.target_literal.is_none() {
+                    unresolved_src_file_owners
+                        .insert((entry.path.clone(), obs.source_set_name.clone()));
+                    continue;
+                }
+
+                if let Some(lit) = &obs.target_literal {
+                    let key = (entry.path.clone(), lit.literal_sha256());
+                    match declared_lookup.get(&key) {
+                        Some(targets) if !targets.is_empty() => {
+                            for target in targets {
+                                explicit_regs_by_path.entry(target.clone()).or_default().push(
+                                    SourceSetRegistration {
+                                        owner_build_file: entry.path.clone(),
+                                        owner_module_id: owner_module_id.clone(),
+                                        source_set_name: obs.source_set_name.clone(),
+                                        origin: SourceSetRegistrationOrigin::ManifestSrcFile,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {
+                            unresolved_src_file_owners
+                                .insert((entry.path.clone(), obs.source_set_name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Merge registrations synthesized by `gradle::resolve`.
+        // Imported `Conventional` entries are treated as candidates subject to the exact same
+        // override suppression rule as locally derived conventional registrations.
+        let mut imported_conventional_by_path: BTreeMap<RepoPath, Vec<SourceSetRegistration>> =
+            BTreeMap::new();
+        for (target_path, regs) in &gradle.source_set_registrations {
+            for reg in regs {
+                match reg.origin {
+                    SourceSetRegistrationOrigin::ManifestSrcFile => {
+                        explicit_or_dynamic_overrides
+                            .insert((reg.owner_build_file.clone(), reg.source_set_name.clone()));
+                        explicit_regs_by_path
+                            .entry(target_path.clone())
+                            .or_default()
+                            .push(reg.clone());
+                    }
+                    SourceSetRegistrationOrigin::Conventional => {
+                        imported_conventional_by_path
+                            .entry(target_path.clone())
+                            .or_default()
+                            .push(reg.clone());
+                    }
+                }
+            }
+        }
+
+        for regs in explicit_regs_by_path.values_mut() {
+            regs.sort();
+            regs.dedup();
+        }
+
+        Self {
+            script_to_module,
+            dir_to_module,
+            build_dir_to_script,
+            build_scripts,
+            explicit_regs_by_path,
+            imported_conventional_by_path,
+            explicit_or_dynamic_overrides,
+            unresolved_src_file_owners,
+            unresolved_src_file_build_files,
         }
     }
 
-    nodes.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
-    edges.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
-    diagnostics.sort();
-    diagnostics.dedup();
-    manifest_file_projections
-        .sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
-    manifest_component_projections.sort_by(|a, b| a.node_id.as_str().cmp(b.node_id.as_str()));
+    fn resolve_file_context(&self, file: &IntrinsicFile, mf: &ManifestFileFacts) -> FileContext {
+        let physical_module_dir =
+            find_physical_module_dir(&file.path, &self.build_dir_to_script, &self.dir_to_module);
+        let owner_build_file = physical_module_dir
+            .as_ref()
+            .and_then(|pd| self.build_dir_to_script.get(pd))
+            .cloned();
+        let source_directory = physical_module_dir
+            .as_ref()
+            .and_then(|pd| extract_source_directory(&file.path, pd));
 
-    let out = DomainOutput {
-        domain: DomainKind::Manifest,
-        input_digest,
-        nodes,
-        edges,
-        diagnostics,
-        projections: DomainProjections::Manifest(ManifestProjections {
-            files: manifest_file_projections,
-            components: manifest_component_projections,
-        }),
-    };
-    debug_assert!(
-        out.validate().is_ok(),
-        "manifest DomainOutput failed validation: {:?}",
-        out.validate().err()
-    );
-    out
+        let mut registered_source_sets = self
+            .explicit_regs_by_path
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default();
+
+        let has_explicit_for_path = registered_source_sets
+            .iter()
+            .any(|r| r.origin == SourceSetRegistrationOrigin::ManifestSrcFile);
+
+        let has_override = match (&owner_build_file, &source_directory) {
+            (Some(bf), Some(sd)) => self
+                .explicit_or_dynamic_overrides
+                .contains(&(bf.clone(), sd.clone())),
+            _ => false,
+        };
+
+        let allow_conventional = match (&owner_build_file, &source_directory) {
+            (Some(_), Some(sd)) => {
+                !has_override
+                    && (KNOWN_CONVENTIONAL_SOURCE_SETS.contains(&sd.as_str())
+                        || !has_explicit_for_path)
+            }
+            _ => false,
+        };
+
+        if allow_conventional
+            && let (Some(bf), Some(sd)) = (&owner_build_file, &source_directory)
+        {
+            let owner_mod = lookup_owner_module(bf, &self.script_to_module, &self.dir_to_module);
+            registered_source_sets.push(SourceSetRegistration {
+                owner_build_file: bf.clone(),
+                owner_module_id: owner_mod,
+                source_set_name: sd.clone(),
+                origin: SourceSetRegistrationOrigin::Conventional,
+            });
+        }
+
+        if let Some(candidates) = self.imported_conventional_by_path.get(&file.path) {
+            for cand in candidates {
+                let overridden = self
+                    .explicit_or_dynamic_overrides
+                    .contains(&(cand.owner_build_file.clone(), cand.source_set_name.clone()));
+                let allowed = !overridden
+                    && (KNOWN_CONVENTIONAL_SOURCE_SETS.contains(&cand.source_set_name.as_str())
+                        || !has_explicit_for_path);
+                if allowed {
+                    registered_source_sets.push(cand.clone());
+                }
+            }
+        }
+
+        registered_source_sets.sort();
+        registered_source_sets.dedup();
+
+        // Scope BOTH physical-owner unresolved fallbacks strictly to actual registrations
+        // (or to the physical owner ONLY when no registrations exist).
+        let mut has_unresolved_source_set_config = registered_source_sets.iter().any(|r| {
+            self.unresolved_src_file_owners
+                .contains(&(r.owner_build_file.clone(), r.source_set_name.clone()))
+                || self
+                    .unresolved_src_file_build_files
+                    .contains(&r.owner_build_file)
+        });
+        if !has_unresolved_source_set_config
+            && registered_source_sets.is_empty()
+            && let Some(bf) = &owner_build_file
+        {
+            if self.unresolved_src_file_build_files.contains(bf) {
+                has_unresolved_source_set_config = true;
+            } else if let Some(sd) = &source_directory
+                && self
+                    .unresolved_src_file_owners
+                    .contains(&(bf.clone(), sd.clone()))
+            {
+                has_unresolved_source_set_config = true;
+            }
+        }
+
+        let (namespace, obs_bytes_est) = resolve_namespace_bounded(
+            &registered_source_sets,
+            owner_build_file.as_ref(),
+            source_directory.as_deref(),
+            mf.manifest_package.as_deref(),
+            &self.build_scripts,
+            MAX_GRAPH_EXPANSION_BYTES,
+        );
+
+        FileContext {
+            physical_module_dir,
+            source_directory,
+            registered_source_sets,
+            has_unresolved_source_set_config,
+            namespace,
+            obs_bytes_est,
+        }
+    }
+}
+
+struct FileContext {
+    physical_module_dir: Option<RepoPath>,
+    source_directory: Option<String>,
+    registered_source_sets: Vec<SourceSetRegistration>,
+    has_unresolved_source_set_config: bool,
+    namespace: NamespaceEvidence,
+    obs_bytes_est: usize,
+}
+
+fn estimate_file_expansion(
+    manifest_id: &ManifestFileId,
+    mf: &ManifestFileFacts,
+    ctx: &FileContext,
+) -> usize {
+    let ns_len = ctx
+        .namespace
+        .resolution
+        .resolved_value()
+        .map_or(0, str::len)
+        .max(mf.manifest_package.as_ref().map_or(0, String::len));
+    let has_alias = mf
+        .components
+        .iter()
+        .any(|c| c.component_kind == ManifestComponentKind::ActivityAlias);
+    mf.components.iter().fold(ctx.obs_bytes_est, |acc, comp| {
+        let enc_name_est = comp.declared_name.len().saturating_mul(3);
+        let comp_id_est = manifest_id.as_str().len().saturating_mul(3)
+            + comp.component_kind.as_str().len()
+            + enc_name_est
+            + 16;
+        // `resolved_fqcn` + semantic JSON copy + optional qualified alias lookup key.
+        let fqcn_copies = if has_alias { 3usize } else { 2usize };
+        let fqcn_est = ns_len
+            .saturating_add(comp.declared_name.len())
+            .saturating_add(1)
+            .saturating_mul(fqcn_copies);
+        let comp_bytes = comp_id_est.saturating_mul(2) + comp.declared_name.len() + fqcn_est + 64;
+        // `ManifestIntentFilterId::new` percent-encodes an ALREADY encoded component ID (`%` -> `%25`).
+        let filter_id_est = comp_id_est.saturating_mul(3).saturating_add(16);
+        let filter_bytes = comp.intent_filters.len().saturating_mul(
+            filter_id_est
+                .saturating_add(comp.declared_name.len())
+                .saturating_add(32),
+        );
+        acc.saturating_add(comp_bytes).saturating_add(filter_bytes)
+    })
+}
+
+pub fn resolve_manifests(
+    input_digest: [u8; 32],
+    facts: &[(&IntrinsicFile, &ManifestFileFacts)],
+    inv: &RepoInventory,
+    gradle: &GradleContextFacts,
+    _opts: &ResolutionOptions,
+) -> DomainOutput {
+    let mut out = ManifestOutput::new();
+    let index = ResolutionIndex::build(facts, inv, gradle);
+
+    // Include ALL `ParserKind::Xml` files (matching Phase A's contract so empty conditional
+    // nonstandard manifests remain discoverable regardless of XML contents).
+    let mut manifest_files: Vec<(&IntrinsicFile, &ManifestFileFacts)> = facts
+        .iter()
+        .copied()
+        .filter(|(file, _)| file.parser_kind == ParserKind::Xml)
+        .collect();
+    manifest_files.sort_by(|a, b| a.0.path.as_str().as_bytes().cmp(b.0.path.as_str().as_bytes()));
+
+    let file_point = Span::point(1, 1).expect("1:1 is valid");
+
+    for (file, mf) in manifest_files {
+        let Ok(manifest_id) = ManifestFileId::try_new(file.path.as_str()) else {
+            continue;
+        };
+        let ctx = index.resolve_file_context(file, mf);
+
+        // Strictly independent per-file expansion budget check executed BEFORE emitting any
+        // node-referencing diagnostics, nodes, or projections (guarantees zero dangling FKs
+        // and zero filename-order-dependent eviction).
+        if estimate_file_expansion(&manifest_id, mf, &ctx) > MAX_GRAPH_EXPANSION_BYTES {
+            out.push_diag(
+                file.path.clone(),
+                file_point,
+                ReasonCode::MalformedInput,
+                DiagnosticSeverity::Error,
+                "manifest_graph_expansion_limit_exceeded",
+                None,
+            );
+            continue;
+        }
+
+        if mf.manifest_package.as_deref().is_some_and(contains_placeholder) {
+            out.push_placeholder(
+                &file.path,
+                file_point,
+                Some(&manifest_id.as_node_id()),
+                "manifest_package",
+            );
+        }
+
+        match &ctx.namespace.resolution {
+            NamespaceResolution::Conflict => {
+                out.push_diag(
+                    file.path.clone(),
+                    file_point,
+                    ReasonCode::MalformedInput,
+                    DiagnosticSeverity::Warning,
+                    "manifest_namespace_conflict",
+                    Some(manifest_id.as_node_id()),
+                );
+            }
+            NamespaceResolution::AmbiguousMultiple => {
+                out.push_diag(
+                    file.path.clone(),
+                    file_point,
+                    ReasonCode::AmbiguousBinding,
+                    DiagnosticSeverity::Warning,
+                    "manifest_namespace_ambiguous",
+                    Some(manifest_id.as_node_id()),
+                );
+            }
+            _ => {}
+        }
+
+        if let Ok(node) = NodeRecord::new_source_backed(
+            manifest_id.as_node_id(),
+            DomainKind::Manifest,
+            "android-manifest",
+            file.path.as_str(),
+            Knowledge::Declared,
+            None,
+            None,
+            &ManifestNodeSemantic {
+                path: file.path.as_str(),
+                physical_module_dir: ctx.physical_module_dir.as_ref().map(|p| p.as_str()),
+                source_directory: ctx.source_directory.as_deref(),
+                registered_source_sets: &ctx.registered_source_sets,
+                has_unresolved_source_set_config: ctx.has_unresolved_source_set_config,
+                namespace: &ctx.namespace,
+                application: mf.application.as_ref(),
+                uses_permissions: &mf.uses_permissions,
+                top_level_directives: &mf.top_level_directives,
+            },
+            vec![Evidence {
+                path: file.path.clone(),
+                span: file_point,
+                snippet_role: "manifest".to_string(),
+            }],
+        ) {
+            out.nodes.push(node);
+        }
+
+        out.files.push(ManifestFileProjection {
+            node_id: manifest_id.clone(),
+            path: file.path.clone(),
+            physical_module_dir: ctx.physical_module_dir,
+            source_directory: ctx.source_directory,
+            registered_source_sets: ctx.registered_source_sets,
+            has_unresolved_source_set_config: ctx.has_unresolved_source_set_config,
+            namespace: ctx.namespace.clone(),
+            application: mf.application.clone(),
+            uses_permissions: mf.uses_permissions.clone(),
+            top_level_directives: mf.top_level_directives.clone(),
+        });
+
+        let mut emitter = ManifestFileEmitter::new(&mut out, &file.path, manifest_id);
+        emitter.emit_declarations(mf, file_point);
+        emitter.emit_components(mf, &ctx.namespace);
+    }
+
+    out.finalize_permissions();
+    out.finish(input_digest)
 }
 
 fn is_module_build_script(path: &RepoPath) -> bool {
@@ -1450,84 +1767,6 @@ fn is_valid_non_symbolic_class_name(name: &str) -> bool {
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_permission_attr(
-    acc: &mut BTreeMap<PermissionId, PendingPermission>,
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-    path: &RepoPath,
-    span: Span,
-    attr: &StringAttribute,
-    decl_kind: &'static str,
-) {
-    let (id_input, label, is_placeholder, is_resource, knowledge, reason_code) = match attr {
-        StringAttribute::Literal { value } if !value.is_empty() => (
-            value.clone(),
-            value.clone(),
-            false,
-            false,
-            Knowledge::Declared,
-            None,
-        ),
-        StringAttribute::Placeholder { raw } => {
-            push_placeholder_diag(
-                diagnostics,
-                diag_ords,
-                seen_placeholders,
-                path,
-                span,
-                None,
-                "permission_name",
-            );
-            (
-                format!("{}#{raw}", path.as_str()),
-                raw.clone(),
-                true,
-                false,
-                Knowledge::Unresolved,
-                Some(ReasonCode::PlaceholderUnresolved),
-            )
-        }
-        StringAttribute::Resource { raw } => (
-            format!("{}#{raw}", path.as_str()),
-            raw.clone(),
-            false,
-            true,
-            Knowledge::Unresolved,
-            Some(ReasonCode::UnresolvedSymbol),
-        ),
-        _ => return,
-    };
-
-    let Ok(perm_id) = PermissionId::try_new(&id_input) else {
-        return;
-    };
-    let ev = Evidence {
-        path: path.clone(),
-        span,
-        snippet_role: "permission".to_string(),
-    };
-    acc.entry(perm_id)
-        .and_modify(|p| {
-            p.declaration_kinds.insert(decl_kind);
-            p.evidence.push(ev.clone());
-        })
-        .or_insert_with(|| {
-            let mut declaration_kinds = BTreeSet::new();
-            declaration_kinds.insert(decl_kind);
-            PendingPermission {
-                label,
-                declaration_kinds,
-                is_placeholder,
-                is_resource,
-                knowledge,
-                reason_code,
-                evidence: vec![ev],
-            }
-        });
-}
-
 fn string_attr_display(attr: &StringAttribute) -> Option<&str> {
     match attr {
         StringAttribute::Literal { value } => Some(value.as_str()),
@@ -1536,437 +1775,6 @@ fn string_attr_display(attr: &StringAttribute) -> Option<&str> {
         }
         StringAttribute::Absent | StringAttribute::Empty => None,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_merge_directive_node(
-    nodes: &mut Vec<NodeRecord>,
-    manifest_id: &ManifestFileId,
-    path: &RepoPath,
-    span: Span,
-    element_kind: &str,
-    element_name: Option<&str>,
-    merger: &MergerDirectives,
-    ord: &mut usize,
-) {
-    if !has_merger_directives(merger) {
-        return;
-    }
-    let directive = merger.node.as_db_str();
-    let dir_id = ManifestMergeDirectiveId::new(manifest_id, element_kind, directive, *ord);
-    *ord += 1;
-    let label = match element_name {
-        Some(n) => format!("{element_kind}:{n}:{directive}"),
-        None => format!("{element_kind}:{directive}"),
-    };
-    if let Ok(node) = NodeRecord::new_source_backed(
-        dir_id.as_node_id(),
-        DomainKind::Manifest,
-        "android-merge-directive",
-        label,
-        Knowledge::Declared,
-        None,
-        None,
-        &MergeDirectiveNodeSemantic {
-            element_kind,
-            element_name,
-            merger,
-        },
-        vec![Evidence {
-            path: path.clone(),
-            span,
-            snippet_role: "merge-directive".to_string(),
-        }],
-    ) {
-        nodes.push(node);
-    }
-}
-
-fn emit_child_directive_node(
-    nodes: &mut Vec<NodeRecord>,
-    manifest_id: &ManifestFileId,
-    path: &RepoPath,
-    span: Span,
-    cd: &ChildDirective,
-    ord: &mut usize,
-) {
-    emit_merge_directive_node(
-        nodes,
-        manifest_id,
-        path,
-        span,
-        cd.tag.as_str(),
-        cd.name.as_deref(),
-        &cd.merger,
-        ord,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_merger_placeholders(
-    merger: &MergerDirectives,
-    path: &RepoPath,
-    span: Span,
-    related: Option<NodeId>,
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-) {
-    if merger.selector.as_deref().is_some_and(contains_placeholder) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            related.clone(),
-            "merger_selector",
-        );
-    }
-    if merger
-        .replace
-        .iter()
-        .chain(merger.remove.iter())
-        .chain(merger.strict.iter())
-        .any(|r| contains_placeholder(&r.raw))
-    {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            related,
-            "merger_attr_ref",
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_application_placeholders(
-    app: &ManifestApplication,
-    path: &RepoPath,
-    span: Span,
-    related: &NodeId,
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-) {
-    if app.name.as_deref().is_some_and(contains_placeholder) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "application_name",
-        );
-    }
-    if matches!(app.enabled, BooleanDeclaration::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "application_enabled",
-        );
-    }
-    if matches!(app.allow_backup, BooleanDeclaration::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "application_allow_backup",
-        );
-    }
-    if matches!(app.permission, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "application_permission",
-        );
-    }
-    check_merger_placeholders(
-        &app.merger,
-        path,
-        span,
-        Some(related.clone()),
-        diagnostics,
-        diag_ords,
-        seen_placeholders,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_component_placeholders(
-    comp: &ManifestComponent,
-    path: &RepoPath,
-    related: &NodeId,
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-) {
-    let span = comp.span;
-    if contains_placeholder(&comp.declared_name) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "component_name",
-        );
-    }
-    if comp
-        .target_activity
-        .as_deref()
-        .is_some_and(contains_placeholder)
-    {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "target_activity",
-        );
-    }
-    if matches!(comp.declared_exported, BooleanDeclaration::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "exported",
-        );
-    }
-    if matches!(comp.declared_enabled, BooleanDeclaration::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "enabled",
-        );
-    }
-    if matches!(comp.permission, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "permission",
-        );
-    }
-    if matches!(comp.read_permission, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "read_permission",
-        );
-    }
-    if matches!(comp.write_permission, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "write_permission",
-        );
-    }
-    if comp.authorities.iter().any(|a| contains_placeholder(a)) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "authorities",
-        );
-    }
-    if matches!(
-        comp.grant_uri_permissions,
-        BooleanDeclaration::Placeholder { .. }
-    ) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "grant_uri_permissions",
-        );
-    }
-    check_merger_placeholders(
-        &comp.merger,
-        path,
-        span,
-        Some(related.clone()),
-        diagnostics,
-        diag_ords,
-        seen_placeholders,
-    );
-    for cd in &comp.child_directives {
-        if cd.name.as_deref().is_some_and(contains_placeholder) {
-            push_placeholder_diag(
-                diagnostics,
-                diag_ords,
-                seen_placeholders,
-                path,
-                span,
-                Some(related.clone()),
-                "child_directive_name",
-            );
-        }
-        check_merger_placeholders(
-            &cd.merger,
-            path,
-            span,
-            Some(related.clone()),
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-        );
-    }
-    for f in &comp.intent_filters {
-        check_filter_placeholders(
-            f,
-            path,
-            span,
-            related,
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_filter_placeholders(
-    filter: &IntentFilter,
-    path: &RepoPath,
-    span: Span,
-    related: &NodeId,
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-) {
-    if filter.actions.iter().any(|a| contains_placeholder(a)) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "intent_filter_action",
-        );
-    }
-    if filter.categories.iter().any(|c| contains_placeholder(c)) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "intent_filter_category",
-        );
-    }
-    if matches!(filter.auto_verify, BooleanDeclaration::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "auto_verify",
-        );
-    }
-    if matches!(filter.priority, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "priority",
-        );
-    }
-    if matches!(filter.order, StringAttribute::Placeholder { .. }) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "order",
-        );
-    }
-    if filter.data.iter().any(data_has_placeholder) {
-        push_placeholder_diag(
-            diagnostics,
-            diag_ords,
-            seen_placeholders,
-            path,
-            span,
-            Some(related.clone()),
-            "intent_filter_data",
-        );
-    }
-    for group in &filter.relative_filter_groups {
-        if matches!(group.allow, BooleanDeclaration::Placeholder { .. })
-            || group.data.iter().any(data_has_placeholder)
-        {
-            push_placeholder_diag(
-                diagnostics,
-                diag_ords,
-                seen_placeholders,
-                path,
-                span,
-                Some(related.clone()),
-                "relative_filter_group",
-            );
-        }
-    }
-    check_merger_placeholders(
-        &filter.merger,
-        path,
-        span,
-        Some(related.clone()),
-        diagnostics,
-        diag_ords,
-        seen_placeholders,
-    );
 }
 
 fn data_has_placeholder(d: &DataElement) -> bool {
@@ -1989,67 +1797,4 @@ fn data_has_placeholder(d: &DataElement) -> bool {
     .flatten()
     .any(contains_placeholder);
     known || d.extra.values().any(|v| contains_placeholder(v))
-}
-
-fn push_placeholder_diag(
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    seen_placeholders: &mut BTreeSet<(String, Option<String>, &'static str)>,
-    path: &RepoPath,
-    span: Span,
-    related: Option<NodeId>,
-    field: &'static str,
-) {
-    let dedup_key = (
-        path.as_str().to_string(),
-        related.as_ref().map(|r| r.as_str().to_string()),
-        field,
-    );
-    if !seen_placeholders.insert(dedup_key) {
-        return;
-    }
-    let mut params = BTreeMap::new();
-    params.insert(
-        "field".to_string(),
-        DiagnosticValue::String(field.to_string()),
-    );
-    push_manifest_diag(
-        diagnostics,
-        diag_ords,
-        path.clone(),
-        span,
-        ReasonCode::PlaceholderUnresolved,
-        DiagnosticSeverity::Warning,
-        "manifest_placeholder_unresolved",
-        related,
-        params,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_manifest_diag(
-    diagnostics: &mut Vec<Diagnostic>,
-    diag_ords: &mut BTreeMap<(ReasonCode, String), usize>,
-    path: RepoPath,
-    span: Span,
-    reason_code: ReasonCode,
-    severity: DiagnosticSeverity,
-    message_key: &str,
-    related_node_id: Option<NodeId>,
-    params: BTreeMap<String, DiagnosticValue>,
-) {
-    let ord_key = (reason_code, path.as_str().to_string());
-    let entry = diag_ords.entry(ord_key).or_insert(0);
-    let ordinal = *entry;
-    *entry += 1;
-    diagnostics.push(Diagnostic {
-        id: DiagnosticId::new("manifest", reason_code.as_str(), path.as_str(), ordinal),
-        domain: DiagnosticScope::Manifest,
-        severity,
-        reason_code,
-        message_key: message_key.to_string(),
-        params,
-        location: DiagnosticLocation::Source { path, span },
-        related_node_id,
-    });
 }
