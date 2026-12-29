@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `SettingsExtractor::emit_diag` (`crates/analysis/src/gradle/settings.rs`) to emit `DiagnosticScope::File` and `"file"`-namespace IDs inside `IntrinsicFile.file_diagnostics`, preventing `CorruptIndex` failures when indexing repositories with rejected dynamic `versionCatalogs` declarations (`EXTRACTOR_VERSION` bumped `5` → `6`).
 - Bound `.github/workflows/release.yml` `publish` job to `GH_REPO: ${{ github.repository }}` so checkout-free release publication has repository context.
 
 ### Changed

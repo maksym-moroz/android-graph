@@ -2658,10 +2658,17 @@ kotlin {
     assert!(!cat.libraries.contains_key("bad.ref"));
     assert!(!cat.libraries.contains_key("bad.num"));
 
-    // Assert invalid settings catalog declaration emitted a sanitized diagnostic!
+    // Assert invalid settings catalog declaration emitted a sanitized, file-scoped diagnostic!
     assert!(
         files[0].file_diagnostics.iter().any(|d| d.message_key == "invalid_or_dynamic_catalog_declaration"),
         "expected invalid_or_dynamic_catalog_declaration diagnostic for rejected catalog alias"
+    );
+    assert!(
+        files[0]
+            .file_diagnostics
+            .iter()
+            .all(|d| d.domain == crate::provenance::DiagnosticScope::File),
+        "settings file_diagnostics must use DiagnosticScope::File for safe index publication"
     );
 
     // Assert BOTH escaped receiver (line 5) AND dynamic getByName (line 9) independently!
