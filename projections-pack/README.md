@@ -17,6 +17,8 @@ No SQLite database, no `$HOME` access, and no implicit Gradle execution are used
 
 ## Setup
 
+For concrete Android repository configuration (`settings.gradle.kts`, Room `schemaDirectory`, Koin/Hilt, and `AndroidManifest.xml`), see [`../docs/ANDROID_SETUP.md`](../docs/ANDROID_SETUP.md). For full sample outputs on `android/nowinandroid`, see [`../examples/nowinandroid/README.md`](../examples/nowinandroid/README.md).
+
 1. Install the upstream [`githubnext/projections`](https://github.com/githubnext/projections) CLI (tested target: `0.13.0`) and ensure `android-graph` (with `projections-emit` wired) is installed on `PATH`.
 2. Copy the desired subdirectories from `projections-pack/` into `.projections/` in your Android repository.
    - If you install under `.github/projections/` instead of `.projections/`, update `"comparator"` in `android-room-schema/projection.json` and `android-manifest/projection.json` to `.github/projections/<id>/comparator.yaml`.

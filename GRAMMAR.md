@@ -177,6 +177,8 @@ Unresolved `android:exported` states (resource references, manifest placeholders
 
 ## 6. Adoption Guidance ("Two-Way Street")
 
+For copy-pasteable `settings.gradle.kts`, `build.gradle.kts`, Room, Koin 4 / Hilt, `AndroidManifest.xml`, and `.projections/` examples, see [`docs/ANDROID_SETUP.md`](./docs/ANDROID_SETUP.md).
+
 Static extraction works best when treated as a two-way street between the analyzer and the repository: keep the codebase inside the closed v1 grammar instead of expanding the analyzer to emulate arbitrary build scripts or runtime metaprogramming.
 
 Pair `android-graph` with lightweight architecture or lint rules (such as Konsist, Detekt, or custom Gradle checks) tailored to your team's conventions:
