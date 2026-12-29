@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hardened Kotlin DI extraction and resolution (`EXTRACTOR_VERSION` `7` → `8`, `RESOLVER_VERSION` `6` → `7`):
+  - Recognized fully qualified `org.koin.dsl.module` and `org.koin.dsl.lazyModule` declarations without requiring Koin imports while keeping the import gate on unqualified names.
+  - Enforced `is_source_set_visible` and deterministic ordering in Koin `includes()` and extension resolution, preventing `main` from resolving `test`/`debug` modules and marking ambiguous/unimported short-name matches as `Heuristic` (`AmbiguousBinding`).
+  - Tightened `parse_kclass_ref` to exact `Type::class` literals and flagged partial/mixed `KClass` lists, unknown `withOptions { ... }` calls (keeping `createdAtStart()` as a supported no-op), and dynamic `override = ...` expressions instead of silently truncating them.
+  - Separated Koin `koin_unresolved_include` and `koin_unresolved_extension` diagnostic IDs so simultaneous failures in one module are both preserved.
 - Propagated incomplete Gradle inventories, unknown configuration warnings, and malformed catalog diagnostics (`EXTRACTOR_VERSION` `6` → `7`, `RESOLVER_VERSION` `5` → `6`):
   - Detected computed `include`/`includeFlat` calls inside Kotlin/Groovy loops and receiver calls (e.g. `modules.forEach { include(it) }`, `for (m in modules) include(m)`) in `settings.gradle[.kts]` as dynamic inclusion sites.
   - Emitted `ReasonCode::UnknownConfiguration` warnings on dependencies with unknown configuration roles while preserving resolved local project connectivity.

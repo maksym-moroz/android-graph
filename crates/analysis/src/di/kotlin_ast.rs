@@ -559,19 +559,21 @@ pub fn split_value_arg<'a>(va: Node<'a>, source: &'a str) -> (Option<&'a str>, O
     }
 }
 
-/// Extracts `Foo` from `Foo::class` or `Foo::class.java`.
+/// Extracts `Foo` from an exact `Foo::class` literal (rejects trailing suffixes like `.java`).
 pub fn parse_kclass_ref(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let rhs = trimmed
-        .split_once("::class")
-        .map(|(lhs, _)| lhs.trim())?;
-    let cleaned = clean_type_text(rhs);
+    let trimmed = raw.trim().trim_end_matches(',').trim();
+    let lhs = trimmed.strip_suffix("::class")?.trim();
+    let cleaned = clean_type_text(lhs);
     if cleaned.is_empty() { None } else { Some(cleaned) }
 }
 
-/// Extracts class references from `components = [A::class, B::class]` or bare `A::class`.
-pub fn parse_kclass_list_arg(raw: &str) -> Vec<String> {
+/// Extracts class references from `components = [A::class, B::class]` or bare `A::class`,
+/// returning `(parsed_refs, has_unsupported)` when any non-empty element cannot be parsed.
+pub fn parse_kclass_list_arg_checked(raw: &str) -> (Vec<String>, bool) {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
     let val = if let Some((_k, v)) = trimmed.split_once('=') {
         v.trim()
     } else {
@@ -589,10 +591,23 @@ pub fn parse_kclass_list_arg(raw: &str) -> Vec<String> {
                 .and_then(|s| s.strip_suffix(')'))
         })
         .unwrap_or(val);
-    crate::di::types::split_top_level_commas(inner)
-        .into_iter()
-        .filter_map(parse_kclass_ref)
-        .collect()
+    let mut out = Vec::new();
+    let mut has_unsupported = false;
+    for part in crate::di::types::split_top_level_commas(inner) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(k) = parse_kclass_ref(p) {
+            out.push(k);
+        } else {
+            has_unsupported = true;
+        }
+    }
+    if out.is_empty() && !inner.trim().is_empty() {
+        has_unsupported = true;
+    }
+    (out, has_unsupported)
 }
 
 /// Extracts generic type parameter names from `type_parameters` child (e.g. `<T, U : Any>` -> `["T", "U"]`).

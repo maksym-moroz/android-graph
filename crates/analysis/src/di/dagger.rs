@@ -7,7 +7,7 @@ use tree_sitter::Node;
 use crate::di::kotlin_ast::{
     annotation_short_name, children_of_kind, clean_type_text, extract_annotations,
     extract_type_param_names, first_child_of_kind, function_return_type, has_modifier,
-    parse_kclass_list_arg, property_declared_type, property_name,
+    parse_kclass_list_arg_checked, property_declared_type, property_name,
 };
 use crate::di::types::{
     META_BINDING_HEURISTIC_TYPE, META_BINDING_TYPE_PARAMS, META_BINDING_UNRESOLVED_ANN,
@@ -559,12 +559,13 @@ fn process_class_decl<'tree>(
     }
 
     if is_module {
-        let (installed_in, replaces, is_test_install_in) = parse_install_in(ctx, &anns);
+        let (installed_in, replaces, is_test_install_in, install_in_unsupported) =
+            parse_install_in(ctx, &anns);
         if is_test_install_in {
             out.meta_annotations
                 .push(make_meta(META_MODULE_TEST_INSTALL_IN, vec![symbol.clone()], decl_span));
         }
-        if syntax.intersects_error(node.start_byte(), node.end_byte()) {
+        if install_in_unsupported || syntax.intersects_error(node.start_byte(), node.end_byte()) {
             out.meta_annotations
                 .push(make_meta(META_SYNTAX_ERROR, vec![symbol.clone()], decl_span));
         }
@@ -732,13 +733,14 @@ fn process_object_decl<'tree>(
         out.raw_annotations.extend(anns.clone());
     }
     if anns.iter().any(|a| ctx.is_framework_ann(a, "Module")) {
-        let (installed_in, replaces, is_test_install_in) = parse_install_in(ctx, &anns);
+        let (installed_in, replaces, is_test_install_in, install_in_unsupported) =
+            parse_install_in(ctx, &anns);
         let decl_span = crate::di::kotlin_ast::union_leading_span(&anns, node_span(syntax, node));
         if is_test_install_in {
             out.meta_annotations
                 .push(make_meta(META_MODULE_TEST_INSTALL_IN, vec![symbol.clone()], decl_span));
         }
-        if syntax.intersects_error(node.start_byte(), node.end_byte()) {
+        if install_in_unsupported || syntax.intersects_error(node.start_byte(), node.end_byte()) {
             out.meta_annotations
                 .push(make_meta(META_SYNTAX_ERROR, vec![symbol.clone()], decl_span));
         }
@@ -773,14 +775,17 @@ fn process_object_decl<'tree>(
 fn parse_install_in(
     ctx: &FileDaggerContext<'_>,
     anns: &[DiRawAnnotation],
-) -> (Vec<String>, Vec<String>, bool) {
+) -> (Vec<String>, Vec<String>, bool, bool) {
     let mut installed_in = Vec::new();
     let mut replaces = Vec::new();
     let mut is_test_install_in = false;
+    let mut has_unsupported = false;
     for ann in anns {
         if ctx.is_framework_ann(ann, "InstallIn") {
             for arg in &ann.args {
-                installed_in.extend(parse_kclass_list_arg(arg));
+                let (parsed, bad) = parse_kclass_list_arg_checked(arg);
+                installed_in.extend(parsed);
+                has_unsupported |= bad;
             }
         } else if ctx.is_framework_ann(ann, "TestInstallIn") {
             is_test_install_in = true;
@@ -788,17 +793,27 @@ fn parse_install_in(
                 let trimmed = arg.trim();
                 if let Some((k, _)) = trimmed.split_once('=') {
                     match k.trim() {
-                        "components" => installed_in.extend(parse_kclass_list_arg(trimmed)),
-                        "replaces" => replaces.extend(parse_kclass_list_arg(trimmed)),
+                        "components" => {
+                            let (parsed, bad) = parse_kclass_list_arg_checked(trimmed);
+                            installed_in.extend(parsed);
+                            has_unsupported |= bad;
+                        }
+                        "replaces" => {
+                            let (parsed, bad) = parse_kclass_list_arg_checked(trimmed);
+                            replaces.extend(parsed);
+                            has_unsupported |= bad;
+                        }
                         _ => {}
                     }
                 } else {
-                    installed_in.extend(parse_kclass_list_arg(trimmed));
+                    let (parsed, bad) = parse_kclass_list_arg_checked(trimmed);
+                    installed_in.extend(parsed);
+                    has_unsupported |= bad;
                 }
             }
         }
     }
-    (installed_in, replaces, is_test_install_in)
+    (installed_in, replaces, is_test_install_in, has_unsupported)
 }
 
 #[allow(clippy::too_many_arguments)]

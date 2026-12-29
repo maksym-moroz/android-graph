@@ -709,7 +709,7 @@ pub fn resolve(
                         ReasonCode::UnresolvedSymbol,
                         DiagnosticSeverity::Warning,
                         "koin_unresolved_include",
-                        &format!("{}:{}", intrinsic.path.as_str(), m.symbol),
+                        &format!("{}:{}:include", intrinsic.path.as_str(), m.symbol),
                         inc_idx,
                         DiagnosticLocation::Source {
                             path: intrinsic.path.clone(),
@@ -737,7 +737,7 @@ pub fn resolve(
                         ReasonCode::UnresolvedSymbol,
                         DiagnosticSeverity::Info,
                         "koin_unresolved_extension",
-                        &format!("{}:{}", intrinsic.path.as_str(), m.symbol),
+                        &format!("{}:{}:extension", intrinsic.path.as_str(), m.symbol),
                         ext_idx,
                         DiagnosticLocation::Source {
                             path: intrinsic.path.clone(),
@@ -3166,11 +3166,15 @@ fn resolve_koin_module_target(
     if let Some(cands) = short_map.get(cleaned) {
         let same_mod: Vec<_> = cands
             .iter()
-            .filter(|(_, m, _)| m == owner_mod && owner_mod.is_some())
+            .filter(|(_, m, ss)| {
+                m == owner_mod && owner_mod.is_some() && is_source_set_visible(ss, owner_ss)
+            })
             .cloned()
             .collect();
-        if !same_mod.is_empty() {
-            return pick_best_module_candidate(&same_mod, owner_mod, owner_ss);
+        if !same_mod.is_empty()
+            && let Some((id, _, _)) = pick_best_module_candidate(&same_mod, owner_mod, owner_ss)
+        {
+            return Some((id, Knowledge::Heuristic, Some(ReasonCode::AmbiguousBinding)));
         }
     }
     None
@@ -3205,7 +3209,11 @@ fn resolve_koin_extension_targets(
     let mut matched = Vec::new();
     for fq in &fq_candidates {
         if let Some(cands) = sym.koin_extensions_by_symbol.get(fq) {
-            let same_mod: Vec<DiModuleId> = cands
+            let visible: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, ss)| !is_test_source_set(ss) || is_test_source_set(owner_ss))
+                .collect();
+            let same_mod: Vec<DiModuleId> = visible
                 .iter()
                 .filter(|(_, m, _)| m == owner_mod && owner_mod.is_some())
                 .map(|(id, _, _)| id.clone())
@@ -3213,7 +3221,7 @@ fn resolve_koin_extension_targets(
             if !same_mod.is_empty() {
                 matched.extend(same_mod);
             } else {
-                let same_ss: Vec<DiModuleId> = cands
+                let same_ss: Vec<DiModuleId> = visible
                     .iter()
                     .filter(|(_, _, ss)| ss == owner_ss)
                     .map(|(id, _, _)| id.clone())
@@ -3221,7 +3229,7 @@ fn resolve_koin_extension_targets(
                 if !same_ss.is_empty() {
                     matched.extend(same_ss);
                 } else {
-                    matched.extend(cands.iter().map(|(id, _, _)| id.clone()));
+                    matched.extend(visible.iter().map(|(id, _, _)| id.clone()));
                 }
             }
         }
@@ -3236,29 +3244,44 @@ fn pick_best_module_candidate(
     owner_mod: &Option<ModuleId>,
     owner_ss: &str,
 ) -> Option<(DiModuleId, Knowledge, Option<ReasonCode>)> {
-    if cands.len() == 1 {
-        return Some((cands[0].0.clone(), Knowledge::Derived, None));
-    }
-    if let Some((id, _, _)) = cands
+    let mut visible: Vec<_> = cands
         .iter()
-        .find(|(_, m, ss)| m == owner_mod && ss == owner_ss)
-    {
-        return Some((id.clone(), Knowledge::Derived, None));
+        .filter(|(_, _, ss)| is_source_set_visible(ss, owner_ss))
+        .collect();
+    visible.sort_by(|a, b| a.0.cmp(&b.0));
+    if visible.is_empty() {
+        return None;
     }
-    if let Some((id, _, _)) = cands.iter().find(|(_, _, ss)| ss == owner_ss) {
+    if visible.len() == 1 {
+        return Some((visible[0].0.clone(), Knowledge::Derived, None));
+    }
+    let same_mod_ss: Vec<_> = visible
+        .iter()
+        .copied()
+        .filter(|(_, m, ss)| m == owner_mod && ss == owner_ss)
+        .collect();
+    if same_mod_ss.len() == 1 {
+        return Some((same_mod_ss[0].0.clone(), Knowledge::Derived, None));
+    }
+    if !same_mod_ss.is_empty() {
+        return Some((
+            same_mod_ss[0].0.clone(),
+            Knowledge::Heuristic,
+            Some(ReasonCode::AmbiguousBinding),
+        ));
+    }
+    if let Some((id, _, _)) = visible.iter().find(|(_, _, ss)| ss == owner_ss) {
         return Some((
             id.clone(),
             Knowledge::Heuristic,
             Some(ReasonCode::AmbiguousBinding),
         ));
     }
-    cands.first().map(|(id, _, _)| {
-        (
-            id.clone(),
-            Knowledge::Heuristic,
-            Some(ReasonCode::AmbiguousBinding),
-        )
-    })
+    Some((
+        visible[0].0.clone(),
+        Knowledge::Heuristic,
+        Some(ReasonCode::AmbiguousBinding),
+    ))
 }
 
 /// Resolves the aggregate map key type for a Dagger `@IntoMap` binding.
