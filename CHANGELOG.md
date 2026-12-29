@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Fixed
 
 - Bound `.github/workflows/release.yml` publication to `GH_REPO`, verified tag/version match, and bundled `projections-pack/` in release tarballs.
@@ -21,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Trimmed verbose regression test boilerplate and aligned `README.md`, `SECURITY.md`, `GRAMMAR.md`, `projections-pack/README.md`, `docs/ANDROID_SETUP.md`, `CONTRIBUTING.md`, ADRs `0002`/`0003`, and MCP server instructions with current behavior.
+- Simplified internal analyzer and store architecture across Gradle, Manifest, DI, and Store query modules (eliminated parameter threading, split large query/resolver/test modules, unified `Diagnostic::file`, centralized cursor parameter hashing, and removed parallel DI certainty state).
+- Tightened crate and module visibility (`store` public modules narrowed to `{diff, index, query}`; `analysis::syntax`, `analysis::gradle::classify`, internal `analysis::room` submodules, Phase A `extract_file` inputs/outputs, `LineIndex`, and `android-graph` binary modules narrowed to crate-private).
+
+### Removed
+
+- Removed unshipped `store::index::export_static_snapshot` API, test-only `#[cfg(test)]` production seams (`to_project_relative`, `query_permits`, `resolve_logical_for_test`), test-only library helpers (`resolve_dao_dto_accesses`, `compute_canonical_digest`, `install_schema_atomic`, `LineIndex::line_count`, `LineIndex::bom_len`), and dead public/internal methods (`NodeRecord::new_global_unresolved`, `RoomColumnId::for_view`, `KoinScope::koin_scope_kind_str`, `OrdersState::orders_slice`, `Knowledge::mcp_confidence`, `SafeFsReader::{canonical_root, declared_scope}`).
 
 ## [0.1.0] - 2026-12-29
 
@@ -43,5 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/maksym-moroz/android-graph/releases/tag/v0.1.0
