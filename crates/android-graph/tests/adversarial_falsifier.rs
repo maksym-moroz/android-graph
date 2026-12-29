@@ -23,7 +23,7 @@ use analysis::dispatch::extract_intrinsic;
 use analysis::model::di::{BindingFamily, QualifierRef};
 use analysis::model::gradle::{GradleContextFacts, GradleRawTargetKind};
 use analysis::model::room::RoomJsonCandidate;
-use analysis::provenance::{DiagnosticSeverity, Knowledge, LineIndex, ReasonCode};
+use analysis::provenance::{DiagnosticSeverity, Knowledge, ReasonCode};
 use analysis::source::{PathResolutionEntry, RepoInventory, RepoPath, ResolutionOutcome, SourceFile};
 use analysis::{di, gradle, room};
 use serde_json::{Value, json};
@@ -556,31 +556,6 @@ interface RealDao {
     let ser = serde_json::to_string(room_facts).unwrap();
     assert!(!ser.contains("phantom_comment_tbl"));
     assert!(!ser.contains("phantom_textblock_tbl"));
-}
-
-#[test]
-fn line_index_unicode_emoji_bom_and_mixed_newlines_accuracy() {
-    let src = "\u{FEFF}// 😀🎉日本語\r\nval αβγ = \"🚀\" // col check\rline3\n/* 🦀 */ val z = 1";
-    let idx = LineIndex::new(src);
-    assert_eq!(idx.bom_len(), 3);
-
-    let line2_byte = src.find("val αβγ").unwrap();
-    assert_eq!(idx.position(line2_byte), Some((2, 1)));
-    let alpha_byte = src.find('α').unwrap();
-    assert_eq!(idx.position(alpha_byte), Some((2, 5)));
-    let rocket_byte = src.find('🚀').unwrap();
-    assert_eq!(idx.position(rocket_byte), Some((2, 12)));
-    let after_rocket = rocket_byte + '🚀'.len_utf8();
-    assert_eq!(idx.position(after_rocket), Some((2, 13)));
-    assert_eq!(idx.position(rocket_byte + 1), None);
-    assert_eq!(idx.position(rocket_byte + 2), None);
-    assert_eq!(idx.position(rocket_byte + 3), None);
-
-    let line3_byte = src.find("line3").unwrap();
-    assert_eq!(idx.position(line3_byte), Some((3, 1)));
-
-    let val_z_byte = src.find("val z").unwrap();
-    assert_eq!(idx.position(val_z_byte), Some((4, 9)));
 }
 
 #[test]

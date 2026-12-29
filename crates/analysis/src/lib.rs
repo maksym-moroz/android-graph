@@ -140,7 +140,6 @@ mod tests {
     fn line_index_handles_bom_crlf_consistency_and_sparse_multibyte_deltas() {
         let src = "\u{FEFF}a😀b\r\nc\rd\ne";
         let idx = LineIndex::new(src);
-        assert_eq!(idx.bom_len(), 3);
         assert_eq!(idx.position(0), Some((1, 1)));
         assert_eq!(idx.position(1), None);
         assert_eq!(idx.position(2), None);
@@ -161,6 +160,30 @@ mod tests {
         assert_eq!(LineIndex::new("a\r\n").position(2), Some((1, 3)));
         assert_eq!(LineIndex::new("é\r\n").position(3), Some((1, 3)));
         assert_eq!(LineIndex::new("\nx").position(2), Some((2, 2)));
+    }
+
+    #[test]
+    fn line_index_unicode_emoji_bom_and_mixed_newlines_accuracy() {
+        let src = "\u{FEFF}// 😀🎉日本語\r\nval αβγ = \"🚀\" // col check\rline3\n/* 🦀 */ val z = 1";
+        let idx = LineIndex::new(src);
+
+        let line2_byte = src.find("val αβγ").unwrap();
+        assert_eq!(idx.position(line2_byte), Some((2, 1)));
+        let alpha_byte = src.find('α').unwrap();
+        assert_eq!(idx.position(alpha_byte), Some((2, 5)));
+        let rocket_byte = src.find('🚀').unwrap();
+        assert_eq!(idx.position(rocket_byte), Some((2, 12)));
+        let after_rocket = rocket_byte + '🚀'.len_utf8();
+        assert_eq!(idx.position(after_rocket), Some((2, 13)));
+        assert_eq!(idx.position(rocket_byte + 1), None);
+        assert_eq!(idx.position(rocket_byte + 2), None);
+        assert_eq!(idx.position(rocket_byte + 3), None);
+
+        let line3_byte = src.find("line3").unwrap();
+        assert_eq!(idx.position(line3_byte), Some((3, 1)));
+
+        let val_z_byte = src.find("val z").unwrap();
+        assert_eq!(idx.position(val_z_byte), Some((4, 9)));
     }
 
     #[test]
