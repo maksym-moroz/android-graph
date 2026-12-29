@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use analysis::contracts::{DomainKind, IntrinsicFile, ParseStatus, ResolutionOptions};
+use analysis::contracts::{DomainKind, ParseStatus, ResolutionOptions};
 use analysis::dispatch::extract_intrinsic;
 use analysis::id::{RoomHistoryId, RoomSchemaVersionId};
 use analysis::model::gradle::GradleContextFacts;
@@ -200,18 +200,25 @@ fn assert_complete_delivery(label: &str, json: &Value) {
     }
 }
 
+struct ReceiptExpect<'a> {
+    write_gen: u64,
+    noop: bool,
+    reparsed: u64,
+    removed: u64,
+    domains: &'a [&'a str],
+}
+
+impl<'a> ReceiptExpect<'a> {
+    const fn changed(write_gen: u64, reparsed: u64, removed: u64, domains: &'a [&'a str]) -> Self {
+        Self { write_gen, noop: false, reparsed, removed, domains }
+    }
+    const fn noop(write_gen: u64) -> Self {
+        Self { write_gen, noop: true, reparsed: 0, removed: 0, domains: &[] }
+    }
+}
+
 /// Checks an `index --format json` receipt strictly against expected incremental counters.
-#[allow(clippy::too_many_arguments)]
-fn assert_receipt(
-    step: &str,
-    receipt: &Value,
-    expected_db_id: &str,
-    expected_gen: u64,
-    expected_noop: bool,
-    expected_reparsed: u64,
-    expected_removed: u64,
-    expected_domains: &[&str],
-) {
+fn assert_receipt(step: &str, receipt: &Value, expected_db_id: &str, exp: ReceiptExpect<'_>) {
     assert_eq!(
         receipt["identity"]["db_instance_id"].as_str(),
         Some(expected_db_id),
@@ -219,24 +226,12 @@ fn assert_receipt(
     );
     assert_eq!(
         receipt["identity"]["write_generation"].as_u64(),
-        Some(expected_gen),
+        Some(exp.write_gen),
         "[{step}] unexpected write_generation: {receipt}"
     );
-    assert_eq!(
-        receipt["was_noop"].as_bool(),
-        Some(expected_noop),
-        "[{step}] unexpected was_noop: {receipt}"
-    );
-    assert_eq!(
-        receipt["reparsed_files"].as_u64(),
-        Some(expected_reparsed),
-        "[{step}] unexpected reparsed_files: {receipt}"
-    );
-    assert_eq!(
-        receipt["removed_files"].as_u64(),
-        Some(expected_removed),
-        "[{step}] unexpected removed_files: {receipt}"
-    );
+    assert_eq!(receipt["was_noop"].as_bool(), Some(exp.noop), "[{step}] unexpected was_noop: {receipt}");
+    assert_eq!(receipt["reparsed_files"].as_u64(), Some(exp.reparsed), "[{step}] unexpected reparsed_files: {receipt}");
+    assert_eq!(receipt["removed_files"].as_u64(), Some(exp.removed), "[{step}] unexpected removed_files: {receipt}");
     let mut actual_doms: Vec<&str> = receipt["domains_recomputed"]
         .as_array()
         .expect("domains_recomputed array")
@@ -244,12 +239,9 @@ fn assert_receipt(
         .map(|v| v.as_str().unwrap())
         .collect();
     actual_doms.sort();
-    let mut exp_doms: Vec<&str> = expected_domains.to_vec();
+    let mut exp_doms: Vec<&str> = exp.domains.to_vec();
     exp_doms.sort();
-    assert_eq!(
-        actual_doms, exp_doms,
-        "[{step}] unexpected domains_recomputed: {receipt}"
-    );
+    assert_eq!(actual_doms, exp_doms, "[{step}] unexpected domains_recomputed: {receipt}");
 }
 
 // ============================================================================
@@ -259,17 +251,17 @@ fn assert_receipt(
 /// Pure in-memory extraction + Phase B resolution helper with synthetic empty symlink/declared
 /// resolution tables (targeted at projection fields omitted from CLI DTOs; NOT a substitute for
 /// full binary discovery/TOCTOU tests).
+struct InMemoryResolved {
+    gradle_out: analysis::contracts::DomainOutput,
+    gradle_ctx: GradleContextFacts,
+    manifest_out: analysis::contracts::DomainOutput,
+    di_out: analysis::contracts::DomainOutput,
+}
+
 fn extract_and_resolve_repo_in_memory(
     repo: &Path,
     files_rel: &[(&str, analysis::contracts::ParserKind)],
-) -> (
-    RepoInventory,
-    Vec<IntrinsicFile>,
-    analysis::contracts::DomainOutput,
-    GradleContextFacts,
-    analysis::contracts::DomainOutput,
-    analysis::contracts::DomainOutput,
-) {
+) -> InMemoryResolved {
     let mut discovered = Vec::new();
     let mut intrinsic_files = Vec::new();
     for &(rel, pk) in files_rel {
@@ -321,7 +313,7 @@ fn extract_and_resolve_repo_in_memory(
     let di_out = di::resolve([3u8; 32], &di_pairs, &inv, &gradle_ctx, &opts);
     di_out.validate().expect("di output valid");
 
-    (inv, intrinsic_files, gradle_out, gradle_ctx, manifest_out, di_out)
+    InMemoryResolved { gradle_out, gradle_ctx, manifest_out, di_out }
 }
 
 // ============================================================================
@@ -910,122 +902,47 @@ val appKoinModule = module {
 }
 "#;
 
-const GOLDEN_FILES_FOR_IN_MEMORY: &[(&str, analysis::contracts::ParserKind)] = &[
-    ("settings.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("gradle/libs.versions.toml", analysis::contracts::ParserKind::Toml),
-    ("composite-kit/settings.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("composite-kit/kit-logger/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("core/model/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("core/data/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("feature/cart/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("feature/fixtures-consumer/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("feature/runtime-consumer/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("feature/compile-consumer/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("modules/legacy-groovy/build.gradle", analysis::contracts::ParserKind::GradleGroovy),
-    ("app/build.gradle.kts", analysis::contracts::ParserKind::GradleKts),
-    ("app/src/main/AndroidManifest.xml", analysis::contracts::ParserKind::Xml),
-    ("app/src/debug/AndroidManifest.xml", analysis::contracts::ParserKind::Xml),
-    ("feature/cart/src/main/AndroidManifest.xml", analysis::contracts::ParserKind::Xml),
-    ("core/data/src/main/kotlin/com/golden/di/Contracts.kt", analysis::contracts::ParserKind::Kotlin),
-    ("feature/cart/src/main/kotlin/com/golden/di/CartBindingsModule.kt", analysis::contracts::ParserKind::Kotlin),
-    ("feature/cart/src/test/kotlin/com/golden/di/FakeCartModule.kt", analysis::contracts::ParserKind::Kotlin),
-    ("app/src/main/kotlin/com/golden/koin/KoinModules.kt", analysis::contracts::ParserKind::Kotlin),
-];
+fn golden_seed_entries() -> Vec<(&'static str, &'static str, Option<analysis::contracts::ParserKind>)> {
+    use analysis::contracts::ParserKind as PK;
+    vec![
+        ("settings.gradle.kts", GOLDEN_SETTINGS_KTS, Some(PK::GradleKts)),
+        ("gradle/libs.versions.toml", GOLDEN_VERSION_CATALOG, Some(PK::Toml)),
+        ("composite-kit/settings.gradle.kts", GOLDEN_COMPOSITE_SETTINGS, Some(PK::GradleKts)),
+        ("composite-kit/kit-logger/build.gradle.kts", GOLDEN_COMPOSITE_LOGGER_BUILD, Some(PK::GradleKts)),
+        ("core/model/build.gradle.kts", GOLDEN_CORE_MODEL_BUILD, Some(PK::GradleKts)),
+        ("core/data/build.gradle.kts", GOLDEN_CORE_DATA_BUILD, Some(PK::GradleKts)),
+        ("feature/cart/build.gradle.kts", GOLDEN_FEATURE_CART_BUILD, Some(PK::GradleKts)),
+        ("feature/fixtures-consumer/build.gradle.kts", GOLDEN_FIXTURES_CONSUMER_BUILD, Some(PK::GradleKts)),
+        ("feature/runtime-consumer/build.gradle.kts", GOLDEN_RUNTIME_CONSUMER_BUILD, Some(PK::GradleKts)),
+        ("feature/compile-consumer/build.gradle.kts", GOLDEN_COMPILE_CONSUMER_BUILD, Some(PK::GradleKts)),
+        ("modules/legacy-groovy/build.gradle", GOLDEN_LEGACY_GROOVY_BUILD, Some(PK::GradleGroovy)),
+        ("app/build.gradle.kts", GOLDEN_APP_BUILD, Some(PK::GradleKts)),
+        // Room exported schemas + Kotlin sources (excluded from in-memory subset, matching prior behavior).
+        ("core/data/schemas/com.golden.data.GoldenDatabase/1.json", GOLDEN_ROOM_V1, None),
+        ("core/data/schemas/com.golden.data.GoldenDatabase/2.json", GOLDEN_ROOM_V2, None),
+        ("core/data/schemas/com.golden.data.GoldenDatabase/3.json", GOLDEN_ROOM_V3, None),
+        ("core/data/src/main/kotlin/com/golden/data/GoldenDatabase.kt", GOLDEN_ROOM_KT, None),
+        ("app/src/main/AndroidManifest.xml", GOLDEN_APP_MAIN_MANIFEST, Some(PK::Xml)),
+        ("app/src/debug/AndroidManifest.xml", GOLDEN_APP_DEBUG_MANIFEST, Some(PK::Xml)),
+        ("feature/cart/src/main/AndroidManifest.xml", GOLDEN_FEATURE_CART_MANIFEST, Some(PK::Xml)),
+        ("core/data/src/main/kotlin/com/golden/di/Contracts.kt", GOLDEN_DI_CONTRACTS_KT, Some(PK::Kotlin)),
+        ("feature/cart/src/main/kotlin/com/golden/di/CartBindingsModule.kt", GOLDEN_DI_HILT_MODULE_KT, Some(PK::Kotlin)),
+        ("feature/cart/src/test/kotlin/com/golden/di/FakeCartModule.kt", GOLDEN_DI_HILT_TEST_MODULE_KT, Some(PK::Kotlin)),
+        ("app/src/main/kotlin/com/golden/koin/KoinModules.kt", GOLDEN_DI_KOIN_KT, Some(PK::Kotlin)),
+    ]
+}
 
 fn seed_golden_monorepo(root: &Path) {
-    write_file(root, "settings.gradle.kts", GOLDEN_SETTINGS_KTS);
-    write_file(root, "gradle/libs.versions.toml", GOLDEN_VERSION_CATALOG);
-    write_file(root, "composite-kit/settings.gradle.kts", GOLDEN_COMPOSITE_SETTINGS);
-    write_file(
-        root,
-        "composite-kit/kit-logger/build.gradle.kts",
-        GOLDEN_COMPOSITE_LOGGER_BUILD,
-    );
-    write_file(root, "core/model/build.gradle.kts", GOLDEN_CORE_MODEL_BUILD);
-    write_file(root, "core/data/build.gradle.kts", GOLDEN_CORE_DATA_BUILD);
-    write_file(root, "feature/cart/build.gradle.kts", GOLDEN_FEATURE_CART_BUILD);
-    write_file(
-        root,
-        "feature/fixtures-consumer/build.gradle.kts",
-        GOLDEN_FIXTURES_CONSUMER_BUILD,
-    );
-    write_file(
-        root,
-        "feature/runtime-consumer/build.gradle.kts",
-        GOLDEN_RUNTIME_CONSUMER_BUILD,
-    );
-    write_file(
-        root,
-        "feature/compile-consumer/build.gradle.kts",
-        GOLDEN_COMPILE_CONSUMER_BUILD,
-    );
-    write_file(
-        root,
-        "modules/legacy-groovy/build.gradle",
-        GOLDEN_LEGACY_GROOVY_BUILD,
-    );
-    write_file(root, "app/build.gradle.kts", GOLDEN_APP_BUILD);
+    for (rel, content, _) in golden_seed_entries() {
+        write_file(root, rel, content);
+    }
+}
 
-    // Room exported schemas + Kotlin sources
-    write_file(
-        root,
-        "core/data/schemas/com.golden.data.GoldenDatabase/1.json",
-        GOLDEN_ROOM_V1,
-    );
-    write_file(
-        root,
-        "core/data/schemas/com.golden.data.GoldenDatabase/2.json",
-        GOLDEN_ROOM_V2,
-    );
-    write_file(
-        root,
-        "core/data/schemas/com.golden.data.GoldenDatabase/3.json",
-        GOLDEN_ROOM_V3,
-    );
-    write_file(
-        root,
-        "core/data/src/main/kotlin/com/golden/data/GoldenDatabase.kt",
-        GOLDEN_ROOM_KT,
-    );
-
-    // Manifests across multiple source sets
-    write_file(
-        root,
-        "app/src/main/AndroidManifest.xml",
-        GOLDEN_APP_MAIN_MANIFEST,
-    );
-    write_file(
-        root,
-        "app/src/debug/AndroidManifest.xml",
-        GOLDEN_APP_DEBUG_MANIFEST,
-    );
-    write_file(
-        root,
-        "feature/cart/src/main/AndroidManifest.xml",
-        GOLDEN_FEATURE_CART_MANIFEST,
-    );
-
-    // DI: Hilt/Dagger + Koin
-    write_file(
-        root,
-        "core/data/src/main/kotlin/com/golden/di/Contracts.kt",
-        GOLDEN_DI_CONTRACTS_KT,
-    );
-    write_file(
-        root,
-        "feature/cart/src/main/kotlin/com/golden/di/CartBindingsModule.kt",
-        GOLDEN_DI_HILT_MODULE_KT,
-    );
-    write_file(
-        root,
-        "feature/cart/src/test/kotlin/com/golden/di/FakeCartModule.kt",
-        GOLDEN_DI_HILT_TEST_MODULE_KT,
-    );
-    write_file(
-        root,
-        "app/src/main/kotlin/com/golden/koin/KoinModules.kt",
-        GOLDEN_DI_KOIN_KT,
-    );
+fn golden_in_memory_files() -> Vec<(&'static str, analysis::contracts::ParserKind)> {
+    golden_seed_entries()
+        .into_iter()
+        .filter_map(|(rel, _, pk)| pk.map(|k| (rel, k)))
+        .collect()
 }
 
 fn seed_and_index_golden(tag: &str) -> (TempDir, PathBuf, PathBuf, Value) {
@@ -1041,128 +958,33 @@ fn seed_and_index_golden(tag: &str) -> (TempDir, PathBuf, PathBuf, Value) {
     (dir, repo, db, idx)
 }
 
+fn run_query_json(repo: &str, db: &str, sub_args: &[&str]) -> Value {
+    let mut args = vec!["query", "--repo", repo, "--db", db, "--format", "json"];
+    args.extend_from_slice(sub_args);
+    run_cli_json(&args)
+}
+
 fn query_suite_normalized(repo: &Path, db: &Path) -> BTreeMap<String, Value> {
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
     let mut out = BTreeMap::new();
-
-    for (name, args) in [
-        (
-            "status",
-            vec!["query", "--repo", r, "--db", d, "--format", "json", "status"],
-        ),
-        (
-            "blast_abi",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "blast-radius",
-                ":core:model",
-                "--section",
-                "compile-abi",
-                "--include-tests",
-            ],
-        ),
-        (
-            "di_cart",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "di",
-                "CartRepository",
-                "--include-tests",
-            ],
-        ),
-        (
-            "di_koin",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "di",
-                "TokenStore",
-                "--family",
-                "koin",
-            ],
-        ),
-        (
-            "room_diff",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "room-diff",
-                "--export-root",
-                "core/data/schemas",
-                "--from-version",
-                "1",
-                "--to-version",
-                "3",
-            ],
-        ),
-        (
-            "manifest_components",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "manifest",
-                "--view",
-                "components",
-            ],
-        ),
-        (
-            "manifest_filters",
-            vec![
-                "query",
-                "--repo",
-                r,
-                "--db",
-                d,
-                "--format",
-                "json",
-                "manifest",
-                "--view",
-                "intent-filters",
-            ],
-        ),
-        (
-            "trace",
-            vec![
-                "query", "--repo", r, "--db", d, "--format", "json", "trace", ":app", ":core:model",
-            ],
-        ),
+    for (name, sub_args) in [
+        ("status", &["status"][..]),
+        ("blast_abi", &["blast-radius", ":core:model", "--section", "compile-abi", "--include-tests"][..]),
+        ("di_cart", &["di", "CartRepository", "--include-tests"][..]),
+        ("di_koin", &["di", "TokenStore", "--family", "koin"][..]),
+        ("room_diff", &["room-diff", "--export-root", "core/data/schemas", "--from-version", "1", "--to-version", "3"][..]),
+        ("manifest_components", &["manifest", "--view", "components"][..]),
+        ("manifest_filters", &["manifest", "--view", "intent-filters"][..]),
+        ("trace", &["trace", ":app", ":core:model"][..]),
     ] {
-        let mut val = run_cli_json(&args);
+        let mut val = run_query_json(r, d, sub_args);
         if !matches!(name, "status" | "room_diff") {
             assert_complete_delivery(name, &val);
         }
         normalize_query_volatile(&mut val);
         out.insert(name.to_string(), val);
     }
-
     out
 }
 
@@ -1185,7 +1007,7 @@ fn assert_incremental_matches_clean(step: &str, dir: &Path, repo: &Path, inc_db:
     );
     let clean_digest = digest_hex(&clean_idx);
 
-    let inc_status = run_cli_json(&["query", "--repo", r, "--db", inc, "--format", "json", "status"]);
+    let inc_status = run_query_json(r, inc, &["status"]);
     assert_eq!(
         inc_status["meta"]["identity"]["canonical_digest"],
         clean_idx["identity"]["canonical_digest"],
@@ -1274,9 +1096,7 @@ fn golden_gradle_and_blast_radius_and_status() {
     assert_eq!(idx["node_counts_by_domain"]["di"].as_u64(), Some(50));
 
     // Status (JSON + text) with and without --verify.
-    let status = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "status", "--verify",
-    ]);
+    let status = run_query_json(r, d, &["status", "--verify"]);
     assert_eq!(status["status"], Value::String("ok".to_string()));
     assert_eq!(
         status["meta"]["root_project_name"],
@@ -1305,20 +1125,11 @@ fn golden_gradle_and_blast_radius_and_status() {
     );
 
     // Blast radius compile-abi on :core:model: check exact module_id, depth, component_kind, bucket, knowledge.
-    let blast_abi = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "blast-radius",
+    let blast_abi = run_query_json(r, d, &["blast-radius",
         ":core:model",
         "--section",
         "compile-abi",
-        "--include-tests",
-    ]);
+        "--include-tests"]);
     assert_complete_delivery("blast_abi", &blast_abi);
     let mut abi_tuples: Vec<(String, String, String, u64, String)> = blast_abi["items"]
         .as_array()
@@ -1378,20 +1189,11 @@ fn golden_gradle_and_blast_radius_and_status() {
     );
 
     // Uniquely reachable testFixtures consumer MUST appear in `test-fixtures` section!
-    let blast_tf = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "blast-radius",
+    let blast_tf = run_query_json(r, d, &["blast-radius",
         ":core:model",
         "--section",
         "test-fixtures",
-        "--include-tests",
-    ]);
+        "--include-tests"]);
     let tf_mods: Vec<&str> = blast_tf["items"]
         .as_array()
         .unwrap()
@@ -1405,19 +1207,10 @@ fn golden_gradle_and_blast_radius_and_status() {
     );
 
     // Uniquely reachable runtimeOnly consumer MUST appear in `runtime` section!
-    let blast_rt = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "blast-radius",
+    let blast_rt = run_query_json(r, d, &["blast-radius",
         ":core:model",
         "--section",
-        "runtime",
-    ]);
+        "runtime"]);
     let mut rt_mods: Vec<&str> = blast_rt["items"]
         .as_array()
         .unwrap()
@@ -1438,19 +1231,10 @@ fn golden_gradle_and_blast_radius_and_status() {
     );
 
     // Dynamic unresolved expression in :core:data must report exact reason histogram.
-    let blast_unresolved = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "blast-radius",
+    let blast_unresolved = run_query_json(r, d, &["blast-radius",
         ":core:data",
         "--section",
-        "unresolved",
-    ]);
+        "unresolved"]);
     assert_eq!(
         blast_unresolved["summary"]["unresolved_cone"],
         serde_json::json!({
@@ -1464,8 +1248,8 @@ fn golden_gradle_and_blast_radius_and_status() {
     // In-memory Gradle context & projection verification:
     // composite substitution target, included build, projectDir override, Groovy DSL edge,
     // and requested version!
-    let (_, _, gradle_out, gradle_ctx, _, _) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let InMemoryResolved { gradle_out, gradle_ctx, .. } =
+        extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files());
     assert_eq!(gradle_ctx.root_project_name.as_deref(), Some("GoldenShop"));
 
     let substitutions: Vec<_> = gradle_ctx
@@ -1541,8 +1325,8 @@ fn golden_gradle_and_blast_radius_and_status() {
 #[ignore = "DEFERRED (v2 external-Maven-coord scope per MASTER_SPEC §4 & p1-gradle-extractor.md): ordinary external Maven dependency nodes are out of graph/v0 v1 scope"]
 fn golden_external_dependency_resolved() {
     let (_dir, repo, _db, _idx) = seed_and_index_golden("ext-pub");
-    let (_, _, gradle_out, gradle_ctx, _, _) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let InMemoryResolved { gradle_out, gradle_ctx, .. } =
+        extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files());
     let core_model = gradle_ctx
         .modules
         .values()
@@ -1569,9 +1353,7 @@ fn golden_trace_module_two_hops() {
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
 
-    let trace_mod = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "trace", ":app", ":core:model",
-    ]);
+    let trace_mod = run_query_json(r, d, &["trace", ":app", ":core:model"]);
     assert_eq!(trace_mod["found"], Value::Bool(true), "trace={trace_mod}");
     assert_eq!(trace_mod["shortest_length"].as_u64(), Some(2));
     let hops = trace_mod["hops"].as_array().unwrap();
@@ -1588,20 +1370,11 @@ fn golden_trace_external_bundle_member() {
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
 
-    let trace_ext = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "trace",
+    let trace_ext = run_query_json(r, d, &["trace",
         ":core:data",
         "org.slf4j:slf4j-api",
         "--to-kind",
-        "external",
-    ]);
+        "external"]);
     assert_eq!(trace_ext["found"], Value::Bool(true), "trace={trace_ext}");
 }
 
@@ -1616,22 +1389,13 @@ fn golden_room_multi_version_diff_and_spec_attribution() {
     let d = db.to_str().unwrap();
 
     let extract_tuples = |from_v: &str, to_v: &str, db_path: &str| -> (Vec<(String, String, String, bool)>, Value) {
-        let rep = run_cli_json(&[
-            "query",
-            "--repo",
-            r,
-            "--db",
-            db_path,
-            "--format",
-            "json",
-            "room-diff",
+        let rep = run_query_json(r, db_path, &["room-diff",
             "--export-root",
             "core/data/schemas",
             "--from-version",
             from_v,
             "--to-version",
-            to_v,
-        ]);
+            to_v]);
         let mut tuples: Vec<_> = rep["report"]["structural_changes"]
             .as_array()
             .expect("structural_changes array")
@@ -1739,22 +1503,13 @@ fn golden_room_multi_version_diff_and_spec_attribution() {
     );
 
     // Verify v1 -> v3 reports skipped intermediate version 2.
-    let v1_v3_json = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "room-diff",
+    let v1_v3_json = run_query_json(r, d, &["room-diff",
         "--export-root",
         "core/data/schemas",
         "--from-version",
         "1",
         "--to-version",
-        "3",
-    ]);
+        "3"]);
     assert_eq!(v1_v3_json["skipped_versions_total"].as_u64(), Some(1));
     assert_eq!(v1_v3_json["skipped_versions_preview"], serde_json::json!([2]));
     let room_text = run_cli_text(&[
@@ -1825,18 +1580,9 @@ fn golden_manifest_source_sets_and_filters() {
     let d = db.to_str().unwrap();
 
     // Complete exact component inventory checking declared_name AND resolved_fqcn SEPARATELY.
-    let manifest_all = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "manifest",
+    let manifest_all = run_query_json(r, d, &["manifest",
         "--view",
-        "components",
-    ]);
+        "components"]);
     assert_complete_delivery("manifest_all", &manifest_all);
     let mut comp_tuples: Vec<(String, String, Option<String>, String, String, u64)> =
         manifest_all["items"]
@@ -1919,19 +1665,10 @@ fn golden_manifest_source_sets_and_filters() {
     );
 
     // Positive exact exported set.
-    let manifest_exported = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "manifest",
+    let manifest_exported = run_query_json(r, d, &["manifest",
         "--view",
         "components",
-        "--exported-only",
-    ]);
+        "--exported-only"]);
     let mut exported_names: Vec<&str> = manifest_exported["items"]
         .as_array()
         .unwrap()
@@ -2037,8 +1774,8 @@ fn golden_manifest_source_sets_and_filters() {
 
     // In-memory Manifest projection checks: `tools:node="remove"`, `${applicationId}` placeholder,
     // custom permission vs uses-permission.
-    let (_, _, _, _, manifest_out, _) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let InMemoryResolved { manifest_out, .. } =
+        extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files());
     let analysis::contracts::DomainProjections::Manifest(mp) = &manifest_out.projections else {
         panic!("expected Manifest projections");
     };
@@ -2084,9 +1821,7 @@ fn golden_di_hilt_and_koin() {
     let d = db.to_str().unwrap();
 
     // Production CartRepository: exact @Binds registration + excluded_test_count == 1.
-    let di_cart_prod = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "CartRepository",
-    ]);
+    let di_cart_prod = run_query_json(r, d, &["di", "CartRepository"]);
     assert_complete_delivery("di_cart_prod", &di_cart_prod);
     assert_eq!(di_cart_prod["distinct_match_count"].as_u64(), Some(1));
     assert_eq!(di_cart_prod["excluded_test_count"].as_u64(), Some(1));
@@ -2110,18 +1845,9 @@ fn golden_di_hilt_and_koin() {
     );
 
     // With --include-tests: exact prod + fake test registration.
-    let di_cart_all = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_cart_all = run_query_json(r, d, &["di",
         "CartRepository",
-        "--include-tests",
-    ]);
+        "--include-tests"]);
     assert_eq!(di_cart_all["distinct_match_count"].as_u64(), Some(2));
     assert_eq!(di_cart_all["excluded_test_count"].as_u64(), Some(0));
     let mut all_tuples: Vec<_> = di_cart_all["items"]
@@ -2158,9 +1884,7 @@ fn golden_di_hilt_and_koin() {
     );
 
     // javax.inject.Inject-only constructor (without dagger.* import).
-    let di_analytics = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "AnalyticsClient",
-    ]);
+    let di_analytics = run_query_json(r, d, &["di", "AnalyticsClient"]);
     assert_eq!(di_analytics["distinct_match_count"].as_u64(), Some(1));
     assert_eq!(
         di_item_tuple(&di_analytics["items"][0]),
@@ -2178,13 +1902,9 @@ fn golden_di_hilt_and_koin() {
 
     // @HiltViewModel negative invariant: CheckoutViewModel emits ZERO ordinary producer bindings,
     // while CartViewModel emits an ordinary inject_constructor binding.
-    let di_cart_vm = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "CartViewModel",
-    ]);
+    let di_cart_vm = run_query_json(r, d, &["di", "CartViewModel"]);
     assert_eq!(di_cart_vm["distinct_match_count"].as_u64(), Some(1));
-    let di_checkout_vm = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "CheckoutViewModel",
-    ]);
+    let di_checkout_vm = run_query_json(r, d, &["di", "CheckoutViewModel"]);
     assert_eq!(
         di_checkout_vm["distinct_match_count"].as_u64(),
         Some(0),
@@ -2193,55 +1913,28 @@ fn golden_di_hilt_and_koin() {
     assert_eq!(di_checkout_vm["lookup_outcome"], Value::String("missing".into()));
 
     // Custom @Qualifier: matches exact qualifier, returns missing for wrong qualifier.
-    let di_qualified = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_qualified = run_query_json(r, d, &["di",
         "String",
         "--qualifier",
-        "com.golden.di.IoDispatcher",
-    ]);
+        "com.golden.di.IoDispatcher"]);
     assert_eq!(di_qualified["distinct_match_count"].as_u64(), Some(1));
     assert_eq!(
         di_qualified["items"][0]["qualifier_key"],
         Value::String("known:com.golden.di.IoDispatcher:0:".into())
     );
-    let di_wrong_qual = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_wrong_qual = run_query_json(r, d, &["di",
         "String",
         "--qualifier",
-        "com.golden.di.DoesNotExist",
-    ]);
+        "com.golden.di.DoesNotExist"]);
     assert_eq!(di_wrong_qual["distinct_match_count"].as_u64(), Some(0));
     assert_eq!(di_wrong_qual["lookup_outcome"], Value::String("missing".into()));
 
     // Koin: TokenStore MUST distinguish `named("secure")` (from `fun Module.tokenStoreExtensions()`
     // + `withOptions { bind<TokenStore>() }`) from unqualified `binds arrayOf(...)`!
-    let di_token = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_token = run_query_json(r, d, &["di",
         "TokenStore",
         "--family",
-        "koin",
-    ]);
+        "koin"]);
     let mut token_quals: Vec<String> = di_token["items"]
         .as_array()
         .unwrap()
@@ -2254,37 +1947,19 @@ fn golden_di_hilt_and_koin() {
         vec!["absent".to_string(), "known:Named:1:secure".to_string()],
         "expected both baseKoinModule (absent) and tokenStoreExtensions .withOptions (known:Named:1:secure): {di_token}"
     );
-    let di_session_reader = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_session_reader = run_query_json(r, d, &["di",
         "SessionReader",
         "--family",
-        "koin",
-    ]);
+        "koin"]);
     assert_eq!(di_session_reader["distinct_match_count"].as_u64(), Some(1));
     assert_eq!(
         di_item_tuple(&di_session_reader["items"][0]).0,
         "koin"
     );
-    let di_koin_client = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
+    let di_koin_client = run_query_json(r, d, &["di",
         "KoinSessionClient",
         "--family",
-        "koin",
-    ]);
+        "koin"]);
     assert_eq!(di_koin_client["distinct_match_count"].as_u64(), Some(0));
     assert_eq!(di_koin_client["possible_match_count"].as_u64(), Some(1));
     assert_eq!(
@@ -2304,8 +1979,8 @@ fn golden_di_hilt_and_koin() {
 #[test]
 fn golden_di_multibinding_projections() {
     let (_dir, repo, _db, _idx) = seed_and_index_golden("di-mb-proj");
-    let (_, _, _, _, _, di_out) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let InMemoryResolved { di_out, .. } =
+        extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files());
     let analysis::contracts::DomainProjections::Di(dp) = &di_out.projections else {
         panic!("expected DI projections");
     };
@@ -2391,17 +2066,8 @@ fn golden_di_set_exact_fqn_lookup() {
     let (_dir, repo, db, _idx) = seed_and_index_golden("di-set-fqn");
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
-    let resp = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
-        "kotlin.collections.Set",
-    ]);
+    let resp = run_query_json(r, d, &["di",
+        "kotlin.collections.Set"]);
     assert_eq!(resp["distinct_match_count"].as_u64(), Some(1), "{resp}");
     assert_eq!(
         resp["items"][0]["declared_type"],
@@ -2414,9 +2080,7 @@ fn golden_di_set_simple_name_lookup() {
     let (_dir, repo, db, _idx) = seed_and_index_golden("di-set-simple");
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
-    let resp = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "Set",
-    ]);
+    let resp = run_query_json(r, d, &["di", "Set"]);
     assert_eq!(resp["distinct_match_count"].as_u64(), Some(1), "{resp}");
     assert_eq!(
         resp["items"][0]["declared_type"],
@@ -2429,17 +2093,8 @@ fn golden_di_map_exact_fqn_lookup() {
     let (_dir, repo, db, _idx) = seed_and_index_golden("di-map-fqn");
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
-    let resp = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "di",
-        "kotlin.collections.Map",
-    ]);
+    let resp = run_query_json(r, d, &["di",
+        "kotlin.collections.Map"]);
     assert_eq!(resp["distinct_match_count"].as_u64(), Some(1), "{resp}");
     assert_eq!(
         resp["items"][0]["declared_type"],
@@ -2452,9 +2107,7 @@ fn golden_di_map_simple_name_lookup() {
     let (_dir, repo, db, _idx) = seed_and_index_golden("di-map-simple");
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
-    let resp = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "di", "Map",
-    ]);
+    let resp = run_query_json(r, d, &["di", "Map"]);
     assert_eq!(resp["distinct_match_count"].as_u64(), Some(1), "{resp}");
     assert_eq!(
         resp["items"][0]["declared_type"],
@@ -2618,9 +2271,7 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
     let d = db.to_str().unwrap();
 
     // Capture exact baseline component_id of `.InternalCheckoutActivity`.
-    let base_manifest = run_cli_json(&[
-        "query", "--repo", r, "--db", d, "--format", "json", "manifest", "--view", "components",
-    ]);
+    let base_manifest = run_query_json(r, d, &["manifest", "--view", "components"]);
     let expected_comp_id = base_manifest["items"]
         .as_array()
         .unwrap()
@@ -2641,7 +2292,7 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
         ),
     );
     let s1 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("manifest_toggle", &s1, &db_id, 2, false, 1, 0, &["manifest"]);
+    assert_receipt("manifest_toggle", &s1, &db_id, ReceiptExpect::changed(2, 1, 0, &["manifest"]));
     assert_incremental_matches_clean("iso_manifest", dir.path(), &repo, &db);
 
     let mod_snap = dir.path().join("after_manifest.db");
@@ -2666,19 +2317,10 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
     assert!(mod_entry.head_hash.is_some());
     assert_ne!(mod_entry.base_hash, mod_entry.head_hash);
 
-    let exported = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "manifest",
+    let exported = run_query_json(r, d, &["manifest",
         "--view",
         "components",
-        "--exported-only",
-    ]);
+        "--exported-only"]);
     assert!(
         exported["items"]
             .as_array()
@@ -2697,25 +2339,16 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
         &room_v3_with_session,
     );
     let s2 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("room_json_edit", &s2, &db_id, 3, false, 1, 0, &["room"]);
+    assert_receipt("room_json_edit", &s2, &db_id, ReceiptExpect::changed(3, 1, 0, &["room"]));
     assert_incremental_matches_clean("iso_room", dir.path(), &repo, &db);
 
-    let v2_v3 = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        d,
-        "--format",
-        "json",
-        "room-diff",
+    let v2_v3 = run_query_json(r, d, &["room-diff",
         "--export-root",
         "core/data/schemas",
         "--from-version",
         "2",
         "--to-version",
-        "3",
-    ]);
+        "3"]);
     let changes: Vec<(&str, &str)> = v2_v3["report"]["structural_changes"]
         .as_array()
         .unwrap()
@@ -2756,8 +2389,7 @@ fn incremental_catalog_substituted_version_change() {
     export_static_snapshot(&db, &v1_snap).expect("export v1");
 
     // Capture baseline substituted dependency edge & version (1.0.0).
-    let (_, _, g_before, _, _, _) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let g_before = extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files()).gradle_out;
     let analysis::contracts::DomainProjections::Gradle(gp_before) = &g_before.projections else {
         panic!("expected Gradle projections");
     };
@@ -2785,22 +2417,12 @@ fn incremental_catalog_substituted_version_change() {
         ),
     );
     let s1 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt(
-        "catalog_sub_ver",
-        &s1,
-        &db_id,
-        2,
-        false,
-        1,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
+    assert_receipt("catalog_sub_ver", &s1, &db_id, ReceiptExpect::changed(2, 1, 0, &["gradle", "room", "manifest", "di"]));
     assert_incremental_matches_clean("cat_sub_ver", dir.path(), &repo, &db);
 
     // Verify resolved projection ACTUALLY updated to CatalogEntry { version: Some("1.1.0") }
     // while keeping the same dependency edge ID!
-    let (_, _, g_after, _, _, _) =
-        extract_and_resolve_repo_in_memory(&repo, GOLDEN_FILES_FOR_IN_MEMORY);
+    let g_after = extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files()).gradle_out;
     let analysis::contracts::DomainProjections::Gradle(gp_after) = &g_after.projections else {
         panic!("expected Gradle projections");
     };
@@ -2831,7 +2453,7 @@ fn incremental_catalog_substituted_version_change() {
 
     // Repeat is true no-op.
     let s_noop = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("catalog_sub_noop", &s_noop, &db_id, 2, true, 0, 0, &[]);
+    assert_receipt("catalog_sub_noop", &s_noop, &db_id, ReceiptExpect::noop(2));
 }
 
 // ============================================================================
@@ -2873,7 +2495,7 @@ fn incremental_git_metadata_only_publication() {
     let s0 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
     let db_id = s0["identity"]["db_instance_id"].as_str().unwrap().to_string();
     let base_digest = digest_hex(&s0);
-    let st0 = run_cli_json(&["query", "--repo", r, "--db", d, "--format", "json", "status"]);
+    let st0 = run_query_json(r, d, &["status"]);
     assert_eq!(st0["meta"]["git_commit"].as_str(), Some(commit1.as_str()));
     assert_eq!(st0["meta"]["git_dirty"], Value::Bool(false));
     let base_manifest_digest = st0["meta"]["input_manifest_digest"].clone();
@@ -2881,9 +2503,9 @@ fn incremental_git_metadata_only_publication() {
     // Add unindexed README.md -> dirty=true, gen +1, 0 reparsed, 0 domains recomputed, same canonical digest!
     write_file(&repo, "README.md", "# GoldenShop\n");
     let s1 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("git_dirty", &s1, &db_id, 2, false, 0, 0, &[]);
+    assert_receipt("git_dirty", &s1, &db_id, ReceiptExpect::changed(2, 0, 0, &[]));
     assert_eq!(digest_hex(&s1), base_digest);
-    let st1 = run_cli_json(&["query", "--repo", r, "--db", d, "--format", "json", "status"]);
+    let st1 = run_query_json(r, d, &["status"]);
     assert_eq!(st1["meta"]["git_dirty"], Value::Bool(true));
     assert_eq!(st1["meta"]["input_manifest_digest"], base_manifest_digest);
 
@@ -2893,9 +2515,9 @@ fn incremental_git_metadata_only_publication() {
     let commit2 = git(&["rev-parse", "HEAD"]);
     assert_ne!(commit1, commit2);
     let s2 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("git_clean_commit2", &s2, &db_id, 3, false, 0, 0, &[]);
+    assert_receipt("git_clean_commit2", &s2, &db_id, ReceiptExpect::changed(3, 0, 0, &[]));
     assert_eq!(digest_hex(&s2), base_digest);
-    let st2 = run_cli_json(&["query", "--repo", r, "--db", d, "--format", "json", "status"]);
+    let st2 = run_query_json(r, d, &["status"]);
     assert_eq!(st2["meta"]["git_commit"].as_str(), Some(commit2.as_str()));
     assert_eq!(st2["meta"]["git_dirty"], Value::Bool(false));
 
@@ -2904,34 +2526,58 @@ fn incremental_git_metadata_only_publication() {
     let commit3 = git(&["rev-parse", "HEAD"]);
     assert_ne!(commit2, commit3);
     let s3 = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("git_empty_commit", &s3, &db_id, 4, false, 0, 0, &[]);
+    assert_receipt("git_empty_commit", &s3, &db_id, ReceiptExpect::changed(4, 0, 0, &[]));
     assert_eq!(digest_hex(&s3), base_digest);
-    let st3 = run_cli_json(&["query", "--repo", r, "--db", d, "--format", "json", "status"]);
+    let st3 = run_query_json(r, d, &["status"]);
     assert_eq!(st3["meta"]["git_commit"].as_str(), Some(commit3.as_str()));
     assert_eq!(st3["meta"]["git_dirty"], Value::Bool(false));
     assert_eq!(st3["meta"]["input_manifest_digest"], base_manifest_digest);
 
     // Repeat unchanged -> true no-op!
     let s_noop = run_cli_json(&["index", "--repo", r, "--db", d, "--format", "json"]);
-    assert_receipt("git_noop", &s_noop, &db_id, 4, true, 0, 0, &[]);
+    assert_receipt("git_noop", &s_noop, &db_id, ReceiptExpect::noop(4));
 }
 
 // ============================================================================
 // TEST 9: Hardened Incremental-vs-Clean Equivalence Mutation Matrix
 // ============================================================================
 
+struct MatrixCtx<'a> {
+    dir: &'a Path,
+    repo: &'a Path,
+    inc_db: &'a Path,
+    db_id: String,
+    write_gen: u64,
+}
+
+impl<'a> MatrixCtx<'a> {
+    fn r(&self) -> &'a str { self.repo.to_str().unwrap() }
+    fn inc(&self) -> &'a str { self.inc_db.to_str().unwrap() }
+    fn reindex_changed(&mut self, step: &str, reparsed: u64, removed: u64, domains: &[&str]) -> Value {
+        self.write_gen += 1;
+        let out = run_cli_json(&["index", "--repo", self.r(), "--db", self.inc(), "--format", "json"]);
+        assert_receipt(step, &out, &self.db_id, ReceiptExpect::changed(self.write_gen, reparsed, removed, domains));
+        out
+    }
+    fn reindex_noop(&self, step: &str) -> Value {
+        let out = run_cli_json(&["index", "--repo", self.r(), "--db", self.inc(), "--format", "json"]);
+        assert_receipt(step, &out, &self.db_id, ReceiptExpect::noop(self.write_gen));
+        out
+    }
+    fn check_clean(&self, step: &str) {
+        assert_incremental_matches_clean(step, self.dir, self.repo, self.inc_db);
+    }
+}
+
 #[test]
 fn incremental_vs_clean_full_equivalence_mutation_matrix() {
     let dir = TempDir::new("matrix");
     let repo = dir.path().join("repo");
     let inc_db = dir.path().join("inc.db");
-    let ok_snap_db = dir.path().join("ok_snap.db");
-    let partial_snap_db = dir.path().join("partial_snap.db");
     let v1_db = dir.path().join("v1.db");
     let v2_db = dir.path().join("v2.db");
 
     seed_golden_monorepo(&repo);
-    // Two distinct directories with identical file bytes for identical-byte symlink retarget.
     let identical_target_src =
         "package com.golden.di\nimport javax.inject.Inject\nclass SymlinkLeaf @Inject constructor()\n";
     write_file(&repo, "core/data/src/sym_a/SymlinkLeaf.kt", identical_target_src);
@@ -2939,126 +2585,66 @@ fn incremental_vs_clean_full_equivalence_mutation_matrix() {
     #[cfg(unix)]
     let symlink_path = repo.join("core/data/src/main/kotlin/com/golden/di/LinkedLeaf.kt");
     #[cfg(unix)]
-    create_symlink(
-        &symlink_path,
-        Path::new("../../../../../sym_a/SymlinkLeaf.kt"),
-    );
+    create_symlink(&symlink_path, Path::new("../../../../../sym_a/SymlinkLeaf.kt"));
 
     let r = repo.to_str().unwrap();
     let inc = inc_db.to_str().unwrap();
-
-    // Step 0: Baseline index (gen 1).
     let s0 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
     let db_id = s0["identity"]["db_instance_id"].as_str().unwrap().to_string();
-    let mut expected_gen = 1u64;
+    let mut ctx = MatrixCtx { dir: dir.path(), repo: &repo, inc_db: &inc_db, db_id, write_gen: 1 };
     assert_receipt(
         "step0_baseline",
         &s0,
-        &db_id,
-        expected_gen,
-        false,
-        s0["total_files"].as_u64().unwrap(),
-        0,
-        &["gradle", "room", "manifest", "di"],
+        &ctx.db_id,
+        ReceiptExpect::changed(1, s0["total_files"].as_u64().unwrap(), 0, &["gradle", "room", "manifest", "di"]),
     );
-    assert_incremental_matches_clean("step0_baseline", dir.path(), &repo, &inc_db);
+    ctx.check_clean("step0_baseline");
     export_static_snapshot(&inc_db, &v1_db).expect("export v1 snapshot");
 
-    // Step 1: True no-op re-index.
-    let s1 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt("step1_noop", &s1, &db_id, expected_gen, true, 0, 0, &[]);
+    let s1 = ctx.reindex_noop("step1_noop");
     assert_eq!(digest_hex(&s1), digest_hex(&s0));
-    assert_incremental_matches_clean("step1_noop", dir.path(), &repo, &inc_db);
+    ctx.check_clean("step1_noop");
 
-    // Step 2: Pure whitespace/comment edits shifting spans in .kt, .gradle.kts, AndroidManifest.xml.
-    //         canonical_digest MUST change (provenance shifted), while semantic diff MUST be EMPTY!
-    let snap_before_shift = dir.path().join("before_shift.db");
-    export_static_snapshot(&inc_db, &snap_before_shift).expect("export before_shift");
-    let before_cart = run_cli_json(&[
-        "query", "--repo", r, "--db", inc, "--format", "json", "di", "CartRepository",
-    ]);
+    matrix_span_shift(&mut ctx, &s1);
+    matrix_add_module_and_catalog(&mut ctx);
+    let s6 = matrix_delete_and_move(&mut ctx);
+    matrix_parse_error_and_recovery(&mut ctx, &s6);
+    #[cfg(unix)]
+    matrix_symlink_retarget(&mut ctx, &symlink_path);
+    matrix_room_build_dir(&mut ctx);
+    matrix_final_diff_assertions(&ctx, &v1_db, &v2_db);
+}
+
+fn matrix_span_shift(ctx: &mut MatrixCtx<'_>, s1: &Value) {
+    let (dir, repo, inc_db) = (ctx.dir, ctx.repo, ctx.inc_db);
+    let (r, inc) = (ctx.r(), ctx.inc());
+    let snap_before_shift = dir.join("before_shift.db");
+    export_static_snapshot(inc_db, &snap_before_shift).expect("export before_shift");
+    let before_cart = run_query_json(r, inc, &["di", "CartRepository"]);
     let before_line = before_cart["items"][0]["span"]["line"].as_u64().unwrap();
 
-    write_file(
-        &repo,
-        "feature/cart/src/main/kotlin/com/golden/di/CartBindingsModule.kt",
-        &format!("// line shift 1\n// line shift 2\n  \n{GOLDEN_DI_HILT_MODULE_KT}"),
-    );
-    write_file(
-        &repo,
-        "app/build.gradle.kts",
-        &format!("// gradle comment shift\n\n{GOLDEN_APP_BUILD}"),
-    );
-    write_file(
-        &repo,
-        "app/src/main/AndroidManifest.xml",
-        &GOLDEN_APP_MAIN_MANIFEST.replace(
-            "<application",
-            "<!-- manifest shift line 1 -->\n    <!-- manifest shift line 2 -->\n    <application",
-        ),
-    );
-    expected_gen += 1;
-    let s2 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step2_span_shift",
-        &s2,
-        &db_id,
-        expected_gen,
-        false,
-        3,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_ne!(digest_hex(&s2), digest_hex(&s1), "span shifts MUST change canonical_digest");
-    let after_cart = run_cli_json(&[
-        "query", "--repo", r, "--db", inc, "--format", "json", "di", "CartRepository",
-    ]);
-    assert_eq!(
-        after_cart["items"][0]["span"]["line"].as_u64().unwrap(),
-        before_line + 3,
-        "expected CartRepository span line to shift by exactly +3"
-    );
-    let snap_after_shift = dir.path().join("after_shift.db");
-    export_static_snapshot(&inc_db, &snap_after_shift).expect("export after_shift");
-    let shift_diff =
-        diff_snapshots(&snap_before_shift, &snap_after_shift, &SnapshotDiffOptions::default())
-            .unwrap();
-    assert!(
-        shift_diff.entries.is_empty(),
-        "pure whitespace/comment span shift must NOT produce semantic diff entries: {:#?}",
-        shift_diff.entries
-    );
-    assert_incremental_matches_clean("step2_span_shift", dir.path(), &repo, &inc_db);
+    write_file(repo, "feature/cart/src/main/kotlin/com/golden/di/CartBindingsModule.kt", &format!("// line shift 1\n// line shift 2\n  \n{GOLDEN_DI_HILT_MODULE_KT}"));
+    write_file(repo, "app/build.gradle.kts", &format!("// gradle comment shift\n\n{GOLDEN_APP_BUILD}"));
+    write_file(repo, "app/src/main/AndroidManifest.xml", &GOLDEN_APP_MAIN_MANIFEST.replace("<application", "<!-- manifest shift line 1 -->\n    <!-- manifest shift line 2 -->\n    <application"));
+    let s2 = ctx.reindex_changed("step2_span_shift", 3, 0, &["gradle", "room", "manifest", "di"]);
+    assert_ne!(digest_hex(&s2), digest_hex(s1), "span shifts MUST change canonical_digest");
+    let after_cart = run_query_json(r, inc, &["di", "CartRepository"]);
+    assert_eq!(after_cart["items"][0]["span"]["line"].as_u64().unwrap(), before_line + 3, "expected CartRepository span line to shift by exactly +3");
+    let snap_after_shift = dir.join("after_shift.db");
+    export_static_snapshot(inc_db, &snap_after_shift).expect("export after_shift");
+    let shift_diff = diff_snapshots(&snap_before_shift, &snap_after_shift, &SnapshotDiffOptions::default()).unwrap();
+    assert!(shift_diff.entries.is_empty(), "pure whitespace/comment span shift must NOT produce semantic diff entries: {:#?}", shift_diff.entries);
+    ctx.check_clean("step2_span_shift");
+}
 
-    // Step 3: Add a new Gradle module in settings.gradle.kts + build.gradle.kts.
-    write_file(
-        &repo,
-        "settings.gradle.kts",
-        &GOLDEN_SETTINGS_KTS.replace(
-            "include(\":legacy:groovy\")",
-            "include(\":legacy:groovy\")\ninclude(\":core:analytics\")",
-        ),
-    );
-    write_file(
-        &repo,
-        "core/analytics/build.gradle.kts",
-        "plugins { id(\"com.android.library\") }\ndependencies { implementation(projects.core.model) }\n",
-    );
-    expected_gen += 1;
-    let s3 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step3_add_module",
-        &s3,
-        &db_id,
-        expected_gen,
-        false,
-        2,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step3_add_gradle_module", dir.path(), &repo, &inc_db);
+fn matrix_add_module_and_catalog(ctx: &mut MatrixCtx<'_>) {
+    let repo = ctx.repo;
+    let inc_db = ctx.inc_db;
+    write_file(repo, "settings.gradle.kts", &GOLDEN_SETTINGS_KTS.replace("include(\":legacy:groovy\")", "include(\":legacy:groovy\")\ninclude(\":core:analytics\")"));
+    write_file(repo, "core/analytics/build.gradle.kts", "plugins { id(\"com.android.library\") }\ndependencies { implementation(projects.core.model) }\n");
+    ctx.reindex_changed("step3_add_module", 2, 0, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step3_add_gradle_module");
 
-    // Step 4: Edit gradle/libs.versions.toml (coroutines + moshi-core bundle addition).
     let updated_catalog = r#"[versions]
 coroutines = "1.9.1"
 junit = "4.13.2"
@@ -3075,482 +2661,153 @@ kit-logger-ext = { module = "com.golden:kit-logger", version = "1.0.0" }
 [bundles]
 async-core = ["kotlinx-coroutines-core", "slf4j-api", "moshi-core"]
 "#;
-    write_file(&repo, "gradle/libs.versions.toml", updated_catalog);
-    expected_gen += 1;
-    let s4 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step4_catalog_edit",
-        &s4,
-        &db_id,
-        expected_gen,
-        false,
-        1,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step4_edit_version_catalog", dir.path(), &repo, &inc_db);
+    write_file(repo, "gradle/libs.versions.toml", updated_catalog);
+    ctx.reindex_changed("step4_catalog_edit", 1, 0, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step4_edit_version_catalog");
 
-    // Verify extracted TOML catalog facts in read_plan_snapshot actually updated!
-    let root = canonical_root_str(&repo);
-    let cat_plan = read_plan_snapshot(&inc_db, &root).unwrap().unwrap();
+    let root = canonical_root_str(repo);
+    let cat_plan = read_plan_snapshot(inc_db, &root).unwrap().unwrap();
     let cat_rp = RepoPath::new_non_empty("gradle/libs.versions.toml").unwrap();
-    let cat_facts = cat_plan.cached_files[&cat_rp]
-        .facts
-        .gradle
-        .as_ref()
-        .expect("gradle facts")
-        .catalog
-        .as_ref()
-        .expect("catalog facts");
+    let cat_facts = cat_plan.cached_files[&cat_rp].facts.gradle.as_ref().expect("gradle facts").catalog.as_ref().expect("catalog facts");
     assert_eq!(cat_facts.versions.get("coroutines").map(String::as_str), Some("1.9.1"));
-    let moshi = cat_facts
-        .libraries
-        .get("moshi.core")
-        .expect("moshi.core library");
-    assert_eq!(moshi.group.as_deref(), Some("com.squareup.moshi"));
-    assert_eq!(moshi.artifact.as_deref(), Some("moshi"));
-    assert_eq!(moshi.version.as_deref(), Some("1.15.1"));
-    assert_eq!(
-        cat_facts.bundles.get("async.core"),
-        Some(&vec![
-            "kotlinx.coroutines.core".to_string(),
-            "slf4j.api".to_string(),
-            "moshi.core".to_string(),
-        ])
-    );
-    let slf4j = cat_facts
-        .libraries
-        .get("slf4j.api")
-        .expect("slf4j.api library");
-    assert_eq!(slf4j.version, None);
-    assert_eq!(slf4j.version_ref, None);
+    let moshi = cat_facts.libraries.get("moshi.core").expect("moshi.core library");
+    assert_eq!((moshi.group.as_deref(), moshi.artifact.as_deref(), moshi.version.as_deref()), (Some("com.squareup.moshi"), Some("moshi"), Some("1.15.1")));
+    assert_eq!(cat_facts.bundles.get("async.core"), Some(&vec!["kotlinx.coroutines.core".to_string(), "slf4j.api".to_string(), "moshi.core".to_string()]));
+    let slf4j = cat_facts.libraries.get("slf4j.api").expect("slf4j.api library");
+    assert_eq!((slf4j.version.as_deref(), slf4j.version_ref.as_deref()), (None, None));
+}
 
-    // Step 5: Delete Kotlin DI test file + Room schema 2.json + debug AndroidManifest.xml.
-    let baseline_cart_prod = run_cli_json(&[
-        "query", "--repo", r, "--db", inc, "--format", "json", "di", "CartRepository",
-    ]);
+fn matrix_delete_and_move(ctx: &mut MatrixCtx<'_>) -> Value {
+    let (r, inc) = (ctx.r(), ctx.inc());
+    let repo = ctx.repo;
+    let baseline_cart_prod = run_query_json(r, inc, &["di", "CartRepository"]);
     assert_eq!(baseline_cart_prod["distinct_match_count"].as_u64(), Some(1));
     let expected_surviving_cart = di_item_tuple(&baseline_cart_prod["items"][0]);
 
-    remove_file(
-        &repo,
-        "feature/cart/src/test/kotlin/com/golden/di/FakeCartModule.kt",
-    );
-    remove_file(
-        &repo,
-        "core/data/schemas/com.golden.data.GoldenDatabase/2.json",
-    );
-    remove_file(&repo, "app/src/debug/AndroidManifest.xml");
-    expected_gen += 1;
-    let s5 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step5_delete_multi_domain",
-        &s5,
-        &db_id,
-        expected_gen,
-        false,
-        0,
-        3,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step5_delete_multi_domain", dir.path(), &repo, &inc_db);
+    remove_file(repo, "feature/cart/src/test/kotlin/com/golden/di/FakeCartModule.kt");
+    remove_file(repo, "core/data/schemas/com.golden.data.GoldenDatabase/2.json");
+    remove_file(repo, "app/src/debug/AndroidManifest.xml");
+    ctx.reindex_changed("step5_delete_multi_domain", 0, 3, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step5_delete_multi_domain");
 
-    // Verify deleted declarations actually vanished AND surviving production CartRepository matches baseline!
-    let di_after_del = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        inc,
-        "--format",
-        "json",
-        "di",
-        "CartRepository",
-        "--include-tests",
-    ]);
+    let di_after_del = run_query_json(r, inc, &["di", "CartRepository", "--include-tests"]);
     assert_eq!(di_after_del["distinct_match_count"].as_u64(), Some(1));
-    assert_eq!(
-        di_item_tuple(&di_after_del["items"][0]),
-        expected_surviving_cart
-    );
-    let manifest_after_del = run_cli_json(&[
-        "query", "--repo", r, "--db", inc, "--format", "json", "manifest", "--view", "components",
-    ]);
-    assert!(
-        !manifest_after_del["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["declared_name"] == ".DebugOverlayActivity"),
-        "deleted debug manifest component still present"
-    );
+    assert_eq!(di_item_tuple(&di_after_del["items"][0]), expected_surviving_cart);
+    let manifest_after_del = run_query_json(r, inc, &["manifest", "--view", "components"]);
+    assert!(!manifest_after_del["items"].as_array().unwrap().iter().any(|i| i["declared_name"] == ".DebugOverlayActivity"), "deleted debug manifest component still present");
+    ctx.reindex_noop("step5_noop");
 
-    // True no-op after deletion.
-    let s5_noop = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt("step5_noop", &s5_noop, &db_id, expected_gen, true, 0, 0, &[]);
-
-    // Step 6: Cross-module file relocation (same package `com.golden.koin`).
-    let before_koin = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        inc,
-        "--format",
-        "json",
-        "di",
-        "KoinSessionClient",
-        "--family",
-        "koin",
-    ]);
+    let before_koin = run_query_json(r, inc, &["di", "KoinSessionClient", "--family", "koin"]);
     assert_eq!(before_koin["possible_match_count"].as_u64(), Some(1));
-    assert_eq!(
-        before_koin["items"][0]["path"],
-        Value::String("app/src/main/kotlin/com/golden/koin/KoinModules.kt".into())
-    );
-    assert_eq!(
-        before_koin["items"][0]["purpose"],
-        Value::String("unknown".into())
-    );
+    assert_eq!(before_koin["items"][0]["path"], Value::String("app/src/main/kotlin/com/golden/koin/KoinModules.kt".into()));
+    assert_eq!(before_koin["items"][0]["purpose"], Value::String("unknown".into()));
 
-    let koin_content = fs::read_to_string(repo.join("app/src/main/kotlin/com/golden/koin/KoinModules.kt"))
-        .expect("read KoinModules.kt");
-    remove_file(&repo, "app/src/main/kotlin/com/golden/koin/KoinModules.kt");
-    write_file(
-        &repo,
-        "core/data/src/main/kotlin/com/golden/data/koin/MovedKoinModules.kt",
-        &koin_content,
-    );
-    expected_gen += 1;
-    let s6 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step6_cross_module_move",
-        &s6,
-        &db_id,
-        expected_gen,
-        false,
-        1,
-        1,
-        &["gradle", "room", "manifest", "di"],
-    );
-    let moved_koin = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        inc,
-        "--format",
-        "json",
-        "di",
-        "KoinSessionClient",
-        "--family",
-        "koin",
-    ]);
-    assert_eq!(moved_koin["distinct_match_count"].as_u64(), Some(0));
-    assert_eq!(moved_koin["possible_match_count"].as_u64(), Some(1));
-    assert_eq!(
-        moved_koin["items"][0]["purpose"],
-        Value::String("production".into())
-    );
-    assert_eq!(
-        moved_koin["items"][0]["path"],
-        Value::String("core/data/src/main/kotlin/com/golden/data/koin/MovedKoinModules.kt".into())
-    );
-    assert_incremental_matches_clean("step6_cross_module_move", dir.path(), &repo, &inc_db);
+    let koin_content = fs::read_to_string(repo.join("app/src/main/kotlin/com/golden/koin/KoinModules.kt")).expect("read KoinModules.kt");
+    remove_file(repo, "app/src/main/kotlin/com/golden/koin/KoinModules.kt");
+    write_file(repo, "core/data/src/main/kotlin/com/golden/data/koin/MovedKoinModules.kt", &koin_content);
+    let s6 = ctx.reindex_changed("step6_cross_module_move", 1, 1, &["gradle", "room", "manifest", "di"]);
+    let moved_koin = run_query_json(r, inc, &["di", "KoinSessionClient", "--family", "koin"]);
+    assert_eq!((moved_koin["distinct_match_count"].as_u64(), moved_koin["possible_match_count"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(moved_koin["items"][0]["purpose"], Value::String("production".into()));
+    assert_eq!(moved_koin["items"][0]["path"], Value::String("core/data/src/main/kotlin/com/golden/data/koin/MovedKoinModules.kt".into()));
+    ctx.check_clean("step6_cross_module_move");
+    s6
+}
 
-    // Step 7: Syntax error regression (Ok -> Partial) and exact recovery to s6 (Partial -> Ok).
-    let before_analytics = run_cli_json(&[
-        "query", "--repo", r, "--db", inc, "--format", "json", "di", "AnalyticsClient",
-    ]);
-    let expected_analytics_reg_id = before_analytics["items"][0]["reg_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    export_static_snapshot(&inc_db, &ok_snap_db).expect("export ok_snap");
-    let orig_contracts =
-        fs::read_to_string(repo.join("core/data/src/main/kotlin/com/golden/di/Contracts.kt"))
-            .expect("read Contracts.kt");
-    write_file(
-        &repo,
-        "core/data/src/main/kotlin/com/golden/di/Contracts.kt",
-        "package com.golden.di\nclass Broken {{{ @@@\n",
-    );
-    expected_gen += 1;
-    let s7_bad = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step7a_parse_regression",
-        &s7_bad,
-        &db_id,
-        expected_gen,
-        false,
-        1,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step7a_parse_regression", dir.path(), &repo, &inc_db);
+fn matrix_parse_error_and_recovery(ctx: &mut MatrixCtx<'_>, s6: &Value) {
+    let (dir, repo, inc_db) = (ctx.dir, ctx.repo, ctx.inc_db);
+    let (r, inc) = (ctx.r(), ctx.inc());
+    let root = canonical_root_str(repo);
+    let ok_snap_db = dir.join("ok_snap.db");
+    let partial_snap_db = dir.join("partial_snap.db");
+    let before_analytics = run_query_json(r, inc, &["di", "AnalyticsClient"]);
+    let expected_analytics_reg_id = before_analytics["items"][0]["reg_id"].as_str().unwrap().to_string();
+    export_static_snapshot(inc_db, &ok_snap_db).expect("export ok_snap");
+    let orig_contracts = fs::read_to_string(repo.join("core/data/src/main/kotlin/com/golden/di/Contracts.kt")).expect("read Contracts.kt");
+    write_file(repo, "core/data/src/main/kotlin/com/golden/di/Contracts.kt", "package com.golden.di\nclass Broken {{{ @@@\n");
+    ctx.reindex_changed("step7a_parse_regression", 1, 0, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step7a_parse_regression");
 
-    let contracts_rp =
-        RepoPath::new_non_empty("core/data/src/main/kotlin/com/golden/di/Contracts.kt").unwrap();
-    let bad_plan = read_plan_snapshot(&inc_db, &root).unwrap().unwrap();
-    assert_eq!(
-        bad_plan.cached_files[&contracts_rp].parse_status,
-        ParseStatus::Partial
-    );
+    let contracts_rp = RepoPath::new_non_empty("core/data/src/main/kotlin/com/golden/di/Contracts.kt").unwrap();
+    let bad_plan = read_plan_snapshot(inc_db, &root).unwrap().unwrap();
+    assert_eq!(bad_plan.cached_files[&contracts_rp].parse_status, ParseStatus::Partial);
 
-    export_static_snapshot(&inc_db, &partial_snap_db).expect("export partial_snap");
-    let reg_diff =
-        diff_snapshots(&ok_snap_db, &partial_snap_db, &SnapshotDiffOptions::default()).unwrap();
-    let analytics_reg_entry = reg_diff
-        .entries
-        .iter()
-        .find(|e| e.id == expected_analytics_reg_id)
-        .expect("exact AnalyticsClient registration entry in Ok->Partial diff");
-    assert_eq!(
-        analytics_reg_entry.change,
-        SnapshotDiffKind::UnknownDueToCoverageRegression
-    );
-    assert_eq!(analytics_reg_entry.domain, Some(DomainKind::Di));
+    export_static_snapshot(inc_db, &partial_snap_db).expect("export partial_snap");
+    let reg_diff = diff_snapshots(&ok_snap_db, &partial_snap_db, &SnapshotDiffOptions::default()).unwrap();
+    let analytics_reg_entry = reg_diff.entries.iter().find(|e| e.id == expected_analytics_reg_id).expect("exact AnalyticsClient registration entry in Ok->Partial diff");
+    assert_eq!((analytics_reg_entry.change, analytics_reg_entry.domain), (SnapshotDiffKind::UnknownDueToCoverageRegression, Some(DomainKind::Di)));
 
-    write_file(
-        &repo,
-        "core/data/src/main/kotlin/com/golden/di/Contracts.kt",
-        &orig_contracts,
-    );
-    expected_gen += 1;
-    let s7_ok = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step7b_parse_recovery",
-        &s7_ok,
-        &db_id,
-        expected_gen,
-        false,
-        1,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_eq!(
-        digest_hex(&s7_ok),
-        digest_hex(&s6),
-        "recovered snapshot canonical_digest MUST equal pre-error s6"
-    );
-    let recovered_diff =
-        diff_snapshots(&ok_snap_db, &inc_db, &SnapshotDiffOptions::default()).unwrap();
-    assert!(
-        recovered_diff.entries.is_empty(),
-        "recovered snapshot drifted from pre-error snapshot: {:#?}",
-        recovered_diff.entries
-    );
-    assert_incremental_matches_clean("step7b_parse_recovery", dir.path(), &repo, &inc_db);
+    write_file(repo, "core/data/src/main/kotlin/com/golden/di/Contracts.kt", &orig_contracts);
+    let s7_ok = ctx.reindex_changed("step7b_parse_recovery", 1, 0, &["gradle", "room", "manifest", "di"]);
+    assert_eq!(digest_hex(&s7_ok), digest_hex(s6), "recovered snapshot canonical_digest MUST equal pre-error s6");
+    let recovered_diff = diff_snapshots(&ok_snap_db, inc_db, &SnapshotDiffOptions::default()).unwrap();
+    assert!(recovered_diff.entries.is_empty(), "recovered snapshot drifted from pre-error snapshot: {:#?}", recovered_diff.entries);
+    ctx.check_clean("step7b_parse_recovery");
+    ctx.reindex_noop("step7_noop");
+}
 
-    // True no-op after recovery.
-    let s7_noop = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt("step7_noop", &s7_noop, &db_id, expected_gen, true, 0, 0, &[]);
+#[cfg(unix)]
+fn matrix_symlink_retarget(ctx: &mut MatrixCtx<'_>, symlink_path: &Path) {
+    let (r, inc) = (ctx.r(), ctx.inc());
+    let root = canonical_root_str(ctx.repo);
+    let before_sym_status = run_query_json(r, inc, &["status"]);
+    let before_sym_manifest = before_sym_status["meta"]["input_manifest_digest"].clone();
+    let before_sym_plan = read_plan_snapshot(ctx.inc_db, &root).unwrap().unwrap();
 
-    // Step 8: Retarget contained symlink to different file with IDENTICAL bytes (topology change).
-    #[cfg(unix)]
-    {
-        let before_sym_status =
-            run_cli_json(&["query", "--repo", r, "--db", inc, "--format", "json", "status"]);
-        let before_sym_manifest = before_sym_status["meta"]["input_manifest_digest"].clone();
-        let before_sym_plan = read_plan_snapshot(&inc_db, &root).unwrap().unwrap();
-
-        create_symlink(
-            &symlink_path,
-            Path::new("../../../../../sym_b/SymlinkLeaf.kt"),
-        );
-        expected_gen += 1;
-        let s8 = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-        assert_receipt(
-            "step8_symlink_retarget",
-            &s8,
-            &db_id,
-            expected_gen,
-            false,
-            0,
-            0,
-            &["gradle", "room", "manifest", "di"],
-        );
-        let after_sym_status =
-            run_cli_json(&["query", "--repo", r, "--db", inc, "--format", "json", "status"]);
-        assert_ne!(
-            after_sym_status["meta"]["input_manifest_digest"],
-            before_sym_manifest,
-            "identical-byte symlink retarget MUST change input_manifest_digest"
-        );
-        let after_sym_plan = read_plan_snapshot(&inc_db, &root).unwrap().unwrap();
-        assert_eq!(
-            after_sym_plan.identity.canonical_digest,
-            before_sym_plan.identity.canonical_digest,
-            "identical-byte symlink retarget must preserve canonical_digest"
-        );
-        assert_eq!(after_sym_plan.cached_files, before_sym_plan.cached_files);
-        for dom in [
-            DomainKind::Gradle,
-            DomainKind::Room,
-            DomainKind::Manifest,
-            DomainKind::Di,
-        ] {
-            assert_ne!(
-                after_sym_plan.domain_digests.get(&dom),
-                before_sym_plan.domain_digests.get(&dom),
-                "expected domain_digest for {dom:?} to change on symlink retarget"
-            );
-        }
-        assert_incremental_matches_clean("step8_symlink_retarget", dir.path(), &repo, &inc_db);
-
-        // True no-op after symlink retarget.
-        let s8_noop = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-        assert_receipt("step8_noop", &s8_noop, &db_id, expected_gen, true, 0, 0, &[]);
+    create_symlink(symlink_path, Path::new("../../../../../sym_b/SymlinkLeaf.kt"));
+    ctx.reindex_changed("step8_symlink_retarget", 0, 0, &["gradle", "room", "manifest", "di"]);
+    let after_sym_status = run_query_json(r, inc, &["status"]);
+    assert_ne!(after_sym_status["meta"]["input_manifest_digest"], before_sym_manifest, "identical-byte symlink retarget MUST change input_manifest_digest");
+    let after_sym_plan = read_plan_snapshot(ctx.inc_db, &root).unwrap().unwrap();
+    assert_eq!(after_sym_plan.identity.canonical_digest, before_sym_plan.identity.canonical_digest, "identical-byte symlink retarget must preserve canonical_digest");
+    assert_eq!(after_sym_plan.cached_files, before_sym_plan.cached_files);
+    for dom in [DomainKind::Gradle, DomainKind::Room, DomainKind::Manifest, DomainKind::Di] {
+        assert_ne!(after_sym_plan.domain_digests.get(&dom), before_sym_plan.domain_digests.get(&dom), "expected domain_digest for {dom:?} to change on symlink retarget");
     }
+    ctx.check_clean("step8_symlink_retarget");
+    ctx.reindex_noop("step8_noop");
+}
 
-    // Step 9: Add and remove explicit `room { schemaDirectory(...) }` under `build/`.
-    let build_schema_path =
-        "core/data/build/generated-schemas/com.golden.data.GoldenDatabase/4.json";
-    let room_v4 = GOLDEN_ROOM_V3
-        .replace("\"version\": 3", "\"version\": 4")
-        .replace("golden_h3", "golden_h4");
-    write_file(&repo, build_schema_path, &room_v4);
-    write_file(
-        &repo,
-        "core/data/build.gradle.kts",
-        &format!(
-            "{GOLDEN_CORE_DATA_BUILD}\nroom {{\n    schemaDirectory(\"$projectDir/build/generated-schemas\")\n}}\n"
-        ),
-    );
-    expected_gen += 1;
-    let s9_add = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step9a_add_room_build_dir",
-        &s9_add,
-        &db_id,
-        expected_gen,
-        false,
-        2,
-        0,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step9a_add_room_build_dir", dir.path(), &repo, &inc_db);
+fn matrix_room_build_dir(ctx: &mut MatrixCtx<'_>) {
+    let (r, inc) = (ctx.r(), ctx.inc());
+    let build_schema_path = "core/data/build/generated-schemas/com.golden.data.GoldenDatabase/4.json";
+    let room_v4 = GOLDEN_ROOM_V3.replace("\"version\": 3", "\"version\": 4").replace("golden_h3", "golden_h4");
+    write_file(ctx.repo, build_schema_path, &room_v4);
+    write_file(ctx.repo, "core/data/build.gradle.kts", &format!("{GOLDEN_CORE_DATA_BUILD}\nroom {{\n    schemaDirectory(\"$projectDir/build/generated-schemas\")\n}}\n"));
+    ctx.reindex_changed("step9a_add_room_build_dir", 2, 0, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step9a_add_room_build_dir");
 
-    // Assert v4 is actually published as a queryable Room history under `core/data/build/generated-schemas`!
-    let v4_single = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        inc,
-        "--format",
-        "json",
-        "room-diff",
-        "--export-root",
-        "core/data/build/generated-schemas",
-    ]);
+    let v4_single = run_query_json(r, inc, &["room-diff", "--export-root", "core/data/build/generated-schemas"]);
     assert_eq!(v4_single["single_version"].as_u64(), Some(4), "{v4_single}");
-    assert_eq!(
-        v4_single["export_root"],
-        Value::String("core/data/build/generated-schemas".into())
-    );
+    assert_eq!(v4_single["export_root"], Value::String("core/data/build/generated-schemas".into()));
 
-    // Remove the explicit `room { schemaDirectory(...) }` block while file remains under build/.
-    write_file(&repo, "core/data/build.gradle.kts", GOLDEN_CORE_DATA_BUILD);
-    expected_gen += 1;
-    let s9_rem = run_cli_json(&["index", "--repo", r, "--db", inc, "--format", "json"]);
-    assert_receipt(
-        "step9b_remove_room_build_dir",
-        &s9_rem,
-        &db_id,
-        expected_gen,
-        false,
-        1,
-        1,
-        &["gradle", "room", "manifest", "di"],
-    );
-    assert_incremental_matches_clean("step9b_remove_room_build_dir", dir.path(), &repo, &inc_db);
-    let removed_v4_json = run_cli_json(&[
-        "query",
-        "--repo",
-        r,
-        "--db",
-        inc,
-        "--format",
-        "json",
-        "room-diff",
-        "--export-root",
-        "core/data/build/generated-schemas",
-    ]);
-    assert_eq!(
-        removed_v4_json["mode"],
-        Value::String("no_exports".into()),
-        "expected removed build/ schema history to report mode=no_exports: {removed_v4_json}"
-    );
+    write_file(ctx.repo, "core/data/build.gradle.kts", GOLDEN_CORE_DATA_BUILD);
+    ctx.reindex_changed("step9b_remove_room_build_dir", 1, 1, &["gradle", "room", "manifest", "di"]);
+    ctx.check_clean("step9b_remove_room_build_dir");
+    let removed_v4_json = run_query_json(r, inc, &["room-diff", "--export-root", "core/data/build/generated-schemas"]);
+    assert_eq!(removed_v4_json["mode"], Value::String("no_exports".into()), "expected removed build/ schema history to report mode=no_exports: {removed_v4_json}");
+}
 
-    // Save v2 snapshot & check QueryEngine direct invariants across all 4 domains.
-    export_static_snapshot(&inc_db, &v2_db).expect("export v2 snapshot");
-    let qe = QueryEngine::open(&v2_db, &root, false).expect("open QueryEngine");
-    let qe_status = qe
-        .graph_status(&GraphStatusRequest {
-            verify: false,
-            include_top_unresolved: true,
-            unresolved_limit: 20,
-        })
-        .expect("graph_status");
-    let mut dom_set = BTreeSet::new();
-    for (dom, cnt) in &qe_status.node_counts_by_domain {
-        if *cnt > 0 {
-            dom_set.insert(*dom);
-        }
-    }
-    assert_eq!(
-        dom_set,
-        BTreeSet::from([
-            DomainKind::Gradle,
-            DomainKind::Room,
-            DomainKind::Manifest,
-            DomainKind::Di,
-        ])
-    );
+fn matrix_final_diff_assertions(ctx: &MatrixCtx<'_>, v1_db: &Path, v2_db: &Path) {
+    let root = canonical_root_str(ctx.repo);
+    export_static_snapshot(ctx.inc_db, v2_db).expect("export v2 snapshot");
+    let qe = QueryEngine::open(v2_db, &root, false).expect("open QueryEngine");
+    let qe_status = qe.graph_status(&GraphStatusRequest { verify: false, include_top_unresolved: true, unresolved_limit: 20 }).expect("graph_status");
+    let dom_set: BTreeSet<_> = qe_status.node_counts_by_domain.iter().filter(|(_, cnt)| **cnt > 0).map(|(dom, _)| *dom).collect();
+    assert_eq!(dom_set, BTreeSet::from([DomainKind::Gradle, DomainKind::Room, DomainKind::Manifest, DomainKind::Di]));
 
-    // Step 10: Run `diff --base-db v1.db --head-db v2.db` in text, json, markdown.
-    let v1 = v1_db.to_str().unwrap();
-    let v2 = v2_db.to_str().unwrap();
+    let (v1, v2) = (v1_db.to_str().unwrap(), v2_db.to_str().unwrap());
     let diff_json = run_cli_json(&["diff", "--base-db", v1, "--head-db", v2, "--format", "json"]);
     let entries = diff_json["entries"].as_array().expect("diff entries");
-
     let room_history = RoomHistoryId::new("core/data/schemas", "com.golden.data.GoldenDatabase");
     let deleted_room_v2 = RoomSchemaVersionId::new(&room_history, 2);
-    let room_v2_entry = entries
-        .iter()
-        .find(|e| e["id"].as_str() == Some(deleted_room_v2.as_str()))
-        .expect("exact deleted RoomSchemaVersionId v2 entry");
-    assert_eq!(
-        room_v2_entry["change"],
-        Value::String("UNKNOWN_DUE_TO_COVERAGE_REGRESSION".into())
-    );
-    assert_eq!(room_v2_entry["domain"], Value::String("room".into()));
-
-    assert!(
-        entries.iter().any(|e| {
-            e["change"] == "ADDED"
-                && e["id"] == "gradle.module:gradle.build%3A%253A/%3Acore%3Aanalytics"
-        }),
-        "expected :core:analytics ADDED in v1->v2 diff"
-    );
-    assert!(
-        entries.iter().any(|e| {
-            e["change"] == "REMOVED"
-                && e["domain"] == "manifest"
-                && e["id"].as_str().is_some_and(|id| id.contains("DebugOverlayActivity"))
-        }),
-        "expected DebugOverlayActivity REMOVED in v1->v2 diff"
-    );
+    let room_v2_entry = entries.iter().find(|e| e["id"].as_str() == Some(deleted_room_v2.as_str())).expect("exact deleted RoomSchemaVersionId v2 entry");
+    assert_eq!((&room_v2_entry["change"], &room_v2_entry["domain"]), (&Value::String("UNKNOWN_DUE_TO_COVERAGE_REGRESSION".into()), &Value::String("room".into())));
+    assert!(entries.iter().any(|e| e["change"] == "ADDED" && e["id"] == "gradle.module:gradle.build%3A%253A/%3Acore%3Aanalytics"), "expected :core:analytics ADDED in v1->v2 diff");
+    assert!(entries.iter().any(|e| e["change"] == "REMOVED" && e["domain"] == "manifest" && e["id"].as_str().is_some_and(|id| id.contains("DebugOverlayActivity"))), "expected DebugOverlayActivity REMOVED in v1->v2 diff");
 
     let diff_text = run_cli_text(&["diff", "--base-db", v1, "--head-db", v2, "--format", "text"]);
-    assert!(diff_text.contains("ADDED"), "{diff_text}");
-    assert!(diff_text.contains("REMOVED"), "{diff_text}");
-
-    let diff_md = run_cli_text(&[
-        "diff", "--base-db", v1, "--head-db", v2, "--format", "markdown",
-    ]);
-    assert!(diff_md.contains("|"), "{diff_md}");
-    assert!(diff_md.contains("ADDED"), "{diff_md}");
-    assert!(diff_md.contains("REMOVED"), "{diff_md}");
+    assert!(diff_text.contains("ADDED") && diff_text.contains("REMOVED"), "{diff_text}");
+    let diff_md = run_cli_text(&["diff", "--base-db", v1, "--head-db", v2, "--format", "markdown"]);
+    assert!(diff_md.contains("|") && diff_md.contains("ADDED") && diff_md.contains("REMOVED"), "{diff_md}");
 }
