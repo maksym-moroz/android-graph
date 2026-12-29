@@ -17,14 +17,12 @@ use crate::gradle::ast_util::{
 };
 use crate::gradle::build_kts::{is_known_config_callee, safe_target_expr_label};
 use crate::gradle::settings::{decompose_groovy_call_with_receiver, groovy_string_literal};
-use crate::id::DiagnosticId;
 use crate::model::gradle::{
     GradleBuildFileFacts, GradleDependencySite, GradlePluginApplySite, GradleProjectRelationSite,
     GradleRawTargetKind, Guard, GuardBranch, ModifierKind, ProjectRelationKind, TargetRequest,
 };
 use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, LineIndex, ReasonCode,
-    Span,
+    Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span,
 };
 use crate::source::{DeclaredLiteral, DeclaredPathKind, DeclaredPathRef, RepoPath};
 use crate::syntax::ParsedSyntax;
@@ -87,21 +85,15 @@ impl<'a> GroovyBuildExtractor<'a> {
         key: &str,
         span: Span,
     ) {
-        let id = DiagnosticId::new("file", reason.as_str(), self.path.as_str(), self.diag_ord);
-        self.diag_ord += 1;
-        self.diagnostics.push(Diagnostic {
-            id,
-            domain: DiagnosticScope::File,
+        self.diagnostics.push(Diagnostic::file(
+            self.path,
+            reason,
             severity,
-            reason_code: reason,
-            message_key: key.to_string(),
-            params: BTreeMap::new(),
-            location: DiagnosticLocation::Source {
-                path: self.path.clone(),
-                span,
-            },
-            related_node_id: None,
-        });
+            key,
+            span,
+            self.diag_ord,
+        ));
+        self.diag_ord += 1;
     }
 
     fn walk_top_level(

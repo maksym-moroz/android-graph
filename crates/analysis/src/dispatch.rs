@@ -1,16 +1,11 @@
 //! Single shared pure Phase A intrinsic dispatcher with one `tree-sitter` parse per file.
 
-use std::collections::BTreeMap;
-
 use crate::contracts::{
     AnalysisError, EXTRACTOR_VERSION, ExtractionInput, ExtractionOutput, IntrinsicFile,
     ParseStatus, ParsedFileFacts, ParserKind, SyntaxInput, compute_facts_hash,
 };
-use crate::id::DiagnosticId;
 use crate::model::room::{RoomFileFacts, RoomJsonCandidate};
-use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, ReasonCode, Span,
-};
+use crate::provenance::{Diagnostic, DiagnosticSeverity, ReasonCode, Span};
 use crate::source::SourceFile;
 use crate::syntax::{grammar_for, parse_source};
 use crate::{di, gradle, manifest, room};
@@ -51,7 +46,7 @@ pub fn extract_intrinsic(
     let text = match source.decode_utf8() {
         Ok(t) => t,
         Err(_) => {
-            let mut file_diagnostics = vec![make_file_diagnostic(
+            let mut file_diagnostics = vec![Diagnostic::file(
                 source.path,
                 ReasonCode::SourceDecodeError,
                 DiagnosticSeverity::Error,
@@ -97,7 +92,7 @@ pub fn extract_intrinsic(
                     parse_status = ParseStatus::Partial;
                     let mut ord = 0usize;
                     for &span in parsed.error_spans() {
-                        file_diagnostics.push(make_file_diagnostic(
+                        file_diagnostics.push(Diagnostic::file(
                             source.path,
                             ReasonCode::MalformedInput,
                             DiagnosticSeverity::Warning,
@@ -108,7 +103,7 @@ pub fn extract_intrinsic(
                         ord += 1;
                     }
                     for &span in parsed.missing_spans() {
-                        file_diagnostics.push(make_file_diagnostic(
+                        file_diagnostics.push(Diagnostic::file(
                             source.path,
                             ReasonCode::MalformedInput,
                             DiagnosticSeverity::Warning,
@@ -123,7 +118,7 @@ pub fn extract_intrinsic(
             }
             None => {
                 parse_status = ParseStatus::Error;
-                file_diagnostics.push(make_file_diagnostic(
+                file_diagnostics.push(Diagnostic::file(
                     source.path,
                     ReasonCode::MalformedInput,
                     DiagnosticSeverity::Error,
@@ -213,27 +208,4 @@ pub fn extract_intrinsic(
         facts,
         file_diagnostics,
     })
-}
-
-fn make_file_diagnostic(
-    path: &crate::source::RepoPath,
-    reason_code: ReasonCode,
-    severity: DiagnosticSeverity,
-    message_key: &str,
-    span: Span,
-    ordinal: usize,
-) -> Diagnostic {
-    Diagnostic {
-        id: DiagnosticId::new("file", reason_code.as_str(), path.as_str(), ordinal),
-        domain: DiagnosticScope::File,
-        severity,
-        reason_code,
-        message_key: message_key.to_string(),
-        params: BTreeMap::new(),
-        location: DiagnosticLocation::Source {
-            path: path.clone(),
-            span,
-        },
-        related_node_id: None,
-    }
 }

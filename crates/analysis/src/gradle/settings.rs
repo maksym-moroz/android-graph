@@ -11,15 +11,11 @@ use crate::gradle::ast_util::{
     node_text, parse_raw_quoted_string, redact_when_guard_ast, semantic_named_children,
     strict_ident_chain, unwrap_kotlin_expr,
 };
-use crate::id::DiagnosticId;
 use crate::model::gradle::{
     BuildRole, GradleBuildInclusionSite, GradleCatalogDeclSite, GradleIncludeSite,
     GradleSettingsFacts, GradleSubstitutionSite, Guard, GuardBranch,
 };
-use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, LineIndex, ReasonCode,
-    Span,
-};
+use crate::provenance::{Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span};
 use crate::source::{DeclaredLiteral, DeclaredPathKind, DeclaredPathRef, RepoPath};
 use crate::syntax::ParsedSyntax;
 
@@ -111,26 +107,15 @@ struct SettingsExtractor<'a> {
 
 impl<'a> SettingsExtractor<'a> {
     fn emit_diag(&mut self, reason: ReasonCode, key: &str, span: Span) {
-        let id = DiagnosticId::new(
-            "file",
-            reason.as_str(),
-            self.path.as_str(),
+        self.diagnostics.push(Diagnostic::file(
+            self.path,
+            reason,
+            DiagnosticSeverity::Warning,
+            key,
+            span,
             self.diag_ord,
-        );
+        ));
         self.diag_ord += 1;
-        self.diagnostics.push(Diagnostic {
-            id,
-            domain: DiagnosticScope::File,
-            severity: DiagnosticSeverity::Warning,
-            reason_code: reason,
-            message_key: key.to_string(),
-            params: std::collections::BTreeMap::new(),
-            location: DiagnosticLocation::Source {
-                path: self.path.clone(),
-                span,
-            },
-            related_node_id: None,
-        });
     }
     fn walk_kotlin_statements(
         &mut self,

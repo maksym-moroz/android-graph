@@ -20,15 +20,13 @@ use crate::gradle::settings::{
     callee_node_simple_name, decompose_kotlin_call, is_kotlin_bare, is_kotlin_bare_or_receiver,
     kotlin_named_value_args, kotlin_value_args, split_kotlin_nav,
 };
-use crate::id::DiagnosticId;
 use crate::model::gradle::{
     GradleBuildFileFacts, GradleDependencySite, GradlePluginApplySite, GradlePluginSourceFacts,
     GradleProjectRelationSite, GradleRawTargetKind, Guard, GuardBranch, ModifierKind,
     ProjectRelationKind, TargetRequest,
 };
 use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, LineIndex, ReasonCode,
-    Span,
+    Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span,
 };
 use crate::source::{DeclaredLiteral, DeclaredPathKind, DeclaredPathRef, RepoPath};
 use crate::syntax::ParsedSyntax;
@@ -224,21 +222,15 @@ impl<'a> KtsBuildExtractor<'a> {
         key: &str,
         span: Span,
     ) {
-        let id = DiagnosticId::new("file", reason.as_str(), self.path.as_str(), self.diag_ord);
-        self.diag_ord += 1;
-        self.diagnostics.push(Diagnostic {
-            id,
-            domain: DiagnosticScope::File,
+        self.diagnostics.push(Diagnostic::file(
+            self.path,
+            reason,
             severity,
-            reason_code: reason,
-            message_key: key.to_string(),
-            params: BTreeMap::new(),
-            location: DiagnosticLocation::Source {
-                path: self.path.clone(),
-                span,
-            },
-            related_node_id: None,
-        });
+            key,
+            span,
+            self.diag_ord,
+        ));
+        self.diag_ord += 1;
     }
 
     fn walk_top_level(&mut self, container: Node<'_>, guards: &[Guard], owner_err: bool) {
