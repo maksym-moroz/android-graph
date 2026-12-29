@@ -5,17 +5,13 @@ use std::collections::BTreeMap;
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::contracts::{ExtractionOutput, ParseStatus};
-use crate::id::DiagnosticId;
 use crate::model::manifest::{
     BooleanDeclaration, ChildDirective, DataElement, IntentFilter, ManifestApplication,
     ManifestComponent, ManifestComponentKind, ManifestFileFacts, ManifestUsesPermission,
     MergerAttributeRef, MergerDirectives, MergerNodeAction, ParentRemovalDirective,
     StringAttribute, UriRelativeFilterGroup,
 };
-use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, LineIndex, ReasonCode,
-    Span,
-};
+use crate::provenance::{Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span};
 use crate::source::RepoPath;
 
 pub const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
@@ -1156,7 +1152,7 @@ fn error_output(
     ExtractionOutput {
         facts: empty_facts(),
         parse_status: ParseStatus::Error,
-        diagnostics: vec![make_file_diag(
+        diagnostics: vec![Diagnostic::file(
             path,
             reason_code,
             DiagnosticSeverity::Error,
@@ -1176,7 +1172,7 @@ fn push_diag(
     message_key: &str,
     span: Span,
 ) {
-    diagnostics.push(make_file_diag(
+    diagnostics.push(Diagnostic::file(
         path,
         reason_code,
         severity,
@@ -1185,27 +1181,4 @@ fn push_diag(
         *ord,
     ));
     *ord += 1;
-}
-
-fn make_file_diag(
-    path: &RepoPath,
-    reason_code: ReasonCode,
-    severity: DiagnosticSeverity,
-    message_key: &str,
-    span: Span,
-    ordinal: usize,
-) -> Diagnostic {
-    Diagnostic {
-        id: DiagnosticId::new("file", reason_code.as_str(), path.as_str(), ordinal),
-        domain: DiagnosticScope::File,
-        severity,
-        reason_code,
-        message_key: message_key.to_string(),
-        params: BTreeMap::new(),
-        location: DiagnosticLocation::Source {
-            path: path.clone(),
-            span,
-        },
-        related_node_id: None,
-    }
 }

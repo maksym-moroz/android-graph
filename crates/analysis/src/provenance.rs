@@ -525,3 +525,28 @@ pub struct Diagnostic {
     pub location: DiagnosticLocation,
     pub related_node_id: Option<NodeId>,
 }
+
+impl Diagnostic {
+    pub(crate) fn file(
+        path: &RepoPath,
+        reason: ReasonCode,
+        severity: DiagnosticSeverity,
+        key: &str,
+        span: Span,
+        ordinal: usize,
+    ) -> Self {
+        Self {
+            id: DiagnosticId::new("file", reason.as_str(), path.as_str(), ordinal),
+            domain: DiagnosticScope::File,
+            severity,
+            reason_code: reason,
+            message_key: key.to_string(),
+            params: BTreeMap::new(),
+            location: DiagnosticLocation::Source {
+                path: path.clone(),
+                span,
+            },
+            related_node_id: None,
+        }
+    }
+}

@@ -11,12 +11,8 @@ use crate::gradle::ast_util::{
     is_valid_catalog_alias_key, is_valid_external_version, is_valid_gradle_plugin_id,
     is_valid_maven_module_coord, parse_validated_external_coord,
 };
-use crate::id::DiagnosticId;
 use crate::model::gradle::{GradleCatalogEntry, GradleCatalogFacts};
-use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, LineIndex, ReasonCode,
-    Span,
-};
+use crate::provenance::{Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span};
 use crate::source::RepoPath;
 
 /// Normalizes a Gradle version catalog alias key (`-`, `_`, `.` -> `.`).
@@ -54,12 +50,12 @@ pub fn extract_catalog(path: &RepoPath, source: &str) -> ExtractionOutput<Gradle
                 .span()
                 .and_then(|s| line_index.span(s.start, s.end))
                 .unwrap_or_else(|| Span::point(1, 1).expect("1:1 is valid"));
-            diagnostics.push(make_diag(
+            diagnostics.push(Diagnostic::file(
                 path,
-                span,
-                DiagnosticSeverity::Error,
                 ReasonCode::MalformedInput,
+                DiagnosticSeverity::Error,
                 "catalog_toml_parse_error",
+                span,
                 diag_ord,
             ));
             return ExtractionOutput {
@@ -75,12 +71,12 @@ pub fn extract_catalog(path: &RepoPath, source: &str) -> ExtractionOutput<Gradle
         if *status == ParseStatus::Ok {
             *status = ParseStatus::Partial;
         }
-        diagnostics.push(make_diag(
+        diagnostics.push(Diagnostic::file(
             path,
-            span,
-            DiagnosticSeverity::Warning,
             reason,
+            DiagnosticSeverity::Warning,
             key,
+            span,
             diag_ord,
         ));
         diag_ord += 1;
@@ -250,29 +246,6 @@ fn span_for(map: &BTreeMap<(String, String), Span>, section: &str, key: &str) ->
     map.get(&(section.to_string(), key.to_string()))
         .copied()
         .unwrap_or_else(|| Span::point(1, 1).expect("1:1 is valid"))
-}
-
-fn make_diag(
-    path: &RepoPath,
-    span: Span,
-    severity: DiagnosticSeverity,
-    reason: ReasonCode,
-    key: &str,
-    ord: usize,
-) -> Diagnostic {
-    Diagnostic {
-        id: DiagnosticId::new("file", reason.as_str(), path.as_str(), ord),
-        domain: DiagnosticScope::File,
-        severity,
-        reason_code: reason,
-        message_key: key.to_string(),
-        params: BTreeMap::new(),
-        location: DiagnosticLocation::Source {
-            path: path.clone(),
-            span,
-        },
-        related_node_id: None,
-    }
 }
 
 fn parse_library_entry(val: &toml::Value, span: Span) -> Option<GradleCatalogEntry> {
