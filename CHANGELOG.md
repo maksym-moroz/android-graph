@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
 ### Added
 
 - Four compiler-free static extractors (`crates/analysis`) under the closed v1 grammar documented in [`GRAMMAR.md`](./GRAMMAR.md):
@@ -26,4 +28,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/commits/main
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/maksym-moroz/android-graph/releases/tag/v0.1.0
