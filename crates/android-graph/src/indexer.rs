@@ -1345,64 +1345,22 @@ object AppModule {
     #[test]
     fn settings_dynamic_catalog_diagnostic_publishes_and_replays_cleanly() {
         let dir = temp_dir("settings_file_diag");
-        let repo = dir.join("repo");
-        let db = dir.join("graph.db");
-
+        let (repo, db) = (dir.join("repo"), dir.join("graph.db"));
         write_file(
             &repo,
             "settings.gradle.kts",
-            r#"
-rootProject.name = "DiagDemo"
-include(":app")
-dependencyResolutionManagement {
-    versionCatalogs {
-        create("/private/host/catalogsecret") {
-            from(files("gradle/shared.versions.toml"))
-        }
-    }
-}
-"#,
+            "include(\":app\")\ndependencyResolutionManagement { versionCatalogs { create(\"/private/secret\") { from(files(\"gradle/s.versions.toml\")) } } }\n",
         );
         write_file(&repo, "app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
-
-        let s1 = run_index(&IndexOptions {
-            repo_root: repo.clone(),
-            db_path: Some(db.clone()),
-            full: false,
-        })
-        .unwrap();
-        assert!(!s1.was_noop);
-        assert_eq!(s1.identity.write_generation, 1);
-
-        let canonical_root = std::fs::canonicalize(&repo)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let snap = read_plan_snapshot(&db, &canonical_root)
-            .unwrap()
-            .expect("expected published baseline snapshot");
-        let settings_path = RepoPath::new_non_empty("settings.gradle.kts").unwrap();
-        let settings_file = snap
-            .cached_files
-            .get(&settings_path)
-            .expect("expected settings.gradle.kts in cached_files");
-        let diag = settings_file
-            .file_diagnostics
-            .iter()
-            .find(|d| d.message_key == "invalid_or_dynamic_catalog_declaration")
-            .expect("expected invalid_or_dynamic_catalog_declaration diagnostic");
-        assert_eq!(diag.domain, analysis::provenance::DiagnosticScope::File);
-
-        let s_noop = run_index(&IndexOptions {
-            repo_root: repo,
-            db_path: Some(db),
-            full: false,
-        })
-        .unwrap();
-        assert!(s_noop.was_noop);
-        assert_eq!(s_noop.identity.write_generation, 1);
-        assert_eq!(s_noop.reparsed_files, 0);
-
+        let s1 = run_index(&IndexOptions { repo_root: repo.clone(), db_path: Some(db.clone()), full: false }).unwrap();
+        assert!(!s1.was_noop && s1.identity.write_generation == 1);
+        let root = std::fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        let snap = read_plan_snapshot(&db, &root).unwrap().unwrap();
+        let sf = snap.cached_files.get(&RepoPath::new_non_empty("settings.gradle.kts").unwrap()).unwrap();
+        let d = sf.file_diagnostics.iter().find(|d| d.message_key == "invalid_or_dynamic_catalog_declaration").unwrap();
+        assert_eq!(d.domain, analysis::provenance::DiagnosticScope::File);
+        let s2 = run_index(&IndexOptions { repo_root: repo, db_path: Some(db), full: false }).unwrap();
+        assert!(s2.was_noop && s2.identity.write_generation == 1 && s2.reparsed_files == 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

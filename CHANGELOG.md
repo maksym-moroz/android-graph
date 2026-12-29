@@ -9,44 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Failed loud in `android-manifest` on `manifest_duplicate_application`, forwarded non-fatal XML warnings and `UNRESOLVED_SOURCE_SET_CONFIG` into `metadata.unresolved`, and added a SHA-256-verified `githubnext/projections v0.13.0` E2E step to `CI/check-and-test`.
-- Enforced Room ownership, corrupt-export detection, and strict version selectors (`EXTRACTOR_VERSION` `8` → `9`, `RESOLVER_VERSION` `8` → `9`):
-  - Removed the single-history `db_id == None` fallback for attributing `auto_migration_evidence` in `crates/analysis/src/room/resolve.rs` and `crates/store/src/lower.rs`.
-  - Recognized conventional `schemas/<db.fqn>/` numeric JSON histories via `is_conventional_room_history_dir` so corrupt Room exports are rejected even without explicit Gradle `room_schema_dirs` configuration.
-  - Forwarded `MissingRoomSchema` and `ConflictingRoomExport` diagnostics into `android-room-schema` `metadata.unresolved` without duplicating `NON_NUMERIC_IN_HISTORY_DIR`, and failed loud when `inputs.version` is pinned against zero histories.
-  - Validated Room foreign-key `onDelete`/`onUpdate` actions case-insensitively against SQLite's closed action set and JSON-encoded column lists in unknown-field endpoint keys so comma-bearing identifiers cannot collide.
-  - Emitted file-scoped `UnsupportedExpression` warnings for unsupported `@AutoMigration` arguments (`from`, `to`, `spec`) in Kotlin/Java sources.
-  - Rejected non-positive (`< 1`) `from_version`/`to_version` selectors in both CLI `query room-diff` and `store::query::load_room_diff_inputs` while keeping `from > to` valid.
-- Derived Gradle and DI graph identities strictly from normalized semantics (`RESOLVER_VERSION` `7` → `8`):
-  - Removed source coordinates from Gradle convention-plugin `chain_sig` so moving plugin applications keeps declaration and edge IDs stable.
-  - Removed expanded-target index `t_ord` from Gradle dependency `EdgeId` discriminators so reordering catalog bundle members preserves edge IDs.
-  - Included `(configuration, target_request)` in Gradle unresolved dependency target occurrence IDs so swapping differently configured references to a missing module preserves both target and edge IDs.
-  - Computed DI `req_role` after Dagger wrapper and `Map<K, Provider<V>>` normalization so provider-map requests receive distinct `provider` IDs instead of colliding with `direct`.
-- Hardened Kotlin DI extraction and resolution (`EXTRACTOR_VERSION` `7` → `8`, `RESOLVER_VERSION` `6` → `7`):
-  - Recognized fully qualified `org.koin.dsl.module` and `org.koin.dsl.lazyModule` declarations without requiring Koin imports while keeping the import gate on unqualified names.
-  - Enforced `is_source_set_visible` and deterministic ordering in Koin `includes()` and extension resolution, preventing `main` from resolving `test`/`debug` modules and marking ambiguous/unimported short-name matches as `Heuristic` (`AmbiguousBinding`).
-  - Tightened `parse_kclass_ref` to exact `Type::class` literals and flagged partial/mixed `KClass` lists, unknown `withOptions { ... }` calls (keeping `createdAtStart()` as a supported no-op), and dynamic `override = ...` expressions instead of silently truncating them.
-  - Separated Koin `koin_unresolved_include` and `koin_unresolved_extension` diagnostic IDs so simultaneous failures in one module are both preserved.
-- Propagated incomplete Gradle inventories, unknown configuration warnings, and malformed catalog diagnostics (`EXTRACTOR_VERSION` `6` → `7`, `RESOLVER_VERSION` `5` → `6`):
-  - Detected computed `include`/`includeFlat` calls inside Kotlin/Groovy loops and receiver calls (e.g. `modules.forEach { include(it) }`, `for (m in modules) include(m)`) in `settings.gradle[.kts]` as dynamic inclusion sites.
-  - Emitted `ReasonCode::UnknownConfiguration` warnings on dependencies with unknown configuration roles while preserving resolved local project connectivity.
-  - Included all intrinsic Gradle `Warning`/`Error` file diagnostics in `projections-emit --extractor modules` completeness checks so strict mode fails loud on incomplete DSL or catalog coverage.
-  - Diagnosed Kotlin/Groovy dependency helper lambdas with project refs, `afterEvaluate { dependencies { ... } }`, Groovy dynamic `add(expr, ...)`, and Groovy dynamic `apply plugin: expr`; switched bare unknown dependency calls to `ReasonCode::UnsupportedDsl`.
-  - Reported present non-table TOML catalog sections (`versions`, `libraries`, `plugins`, `bundles`) as `MalformedInput` (`ParseStatus::Partial`) and missing `version.ref` entries as `MissingCatalogEntry`.
-- Hardened SQLite initialization, corruption detection, and CLI/freshness boundaries:
-  - Replaced `NOT LIKE 'sqlite_%'` with literal `NOT GLOB 'sqlite_*'` in `crates/store/src/schema.rs` so unrelated `sqliteX` tables are not treated as empty DBs, and added `CHECK(domain != 'file' OR file_id IS NOT NULL)` to the `diagnostics` table DDL.
-  - Rejected root-valued `settings_path` and `IntrinsicFile.path` in `validate_plan` (`crates/store/src/index.rs`).
-  - Failed loud with `CorruptIndex` on malformed Gradle applicability JSON, out-of-range evidence `end_line`/`end_col`, duplicate or gapped Room primary-key positions, unknown `nodes`/`edges`/`diagnostics` domains, and unknown `files.parse_status` values; mapped filesystem inspection errors in `QueryEngine::open` to `IndexInaccessible`.
-  - Added `CursorKind::NonNullMarker` accepting only `Int(0)` for non-null keyset leading marker slots.
-  - Reported newly discovered oversized (`> 64 MiB`) eligible files as `FreshnessState::Stale` during full verification instead of `Unknown`.
-  - Rejected whitespace-only positional targets in CLI `blast-radius` and `trace` (matching MCP validation).
-- Fixed `SettingsExtractor::emit_diag` (`crates/analysis/src/gradle/settings.rs`) to emit `DiagnosticScope::File` and `"file"`-namespace IDs inside `IntrinsicFile.file_diagnostics`, preventing `CorruptIndex` failures when indexing repositories with rejected dynamic `versionCatalogs` declarations (`EXTRACTOR_VERSION` bumped `5` → `6`).
-- Bound `.github/workflows/release.yml` `publish` job to `GH_REPO: ${{ github.repository }}` so checkout-free release publication has repository context.
+- Bound `.github/workflows/release.yml` publication to `GH_REPO`, verified tag/version match, and bundled `projections-pack/` in release tarballs.
+- Fixed `SettingsExtractor` file-scoped diagnostics so repos with dynamic `versionCatalogs` publish cleanly.
+- Hardened SQLite initialization (`NOT GLOB 'sqlite_*'`, `diagnostics` file-scope `CHECK`), root-path rejection, corrupt-row detection, `IndexInaccessible` mapping, oversized-file freshness reporting, and blank CLI targets.
+- Propagated incomplete Gradle inventories (computed `include`/`includeFlat`, unknown configs, malformed TOML catalog sections, missing `version.ref`, helper lambdas, `afterEvaluate`, dynamic Groovy `add`/`apply plugin:`), and forwarded intrinsic Gradle warnings into `projections` strict mode.
+- Recognized qualified `org.koin.dsl.module`/`lazyModule`, enforced source-set visibility in Koin `includes()`/extensions, tightened `KClass`/operand checks, and separated Koin include vs. extension diagnostic IDs.
+- Derived Gradle convention-plugin `chain_sig`, catalog bundle edges, unresolved target IDs, and DI `Map<K, Provider<V>>` request roles from normalized semantics.
+- Removed unbound single-history Room migration attribution, recognized conventional `schemas/<db.fqn>/` corrupt exports, forwarded missing/conflicting Room diagnostics, failed loud on pinned versions with zero histories, validated FK actions/endpoints, warned on unsupported `@AutoMigration` args, and rejected `< 1` room-diff version selectors (`EXTRACTOR_VERSION` `5` → `9`, `RESOLVER_VERSION` `5` → `9`).
+- Failed loud in `android-manifest` on `manifest_duplicate_application`, forwarded non-fatal XML warnings and `UNRESOLVED_SOURCE_SET_CONFIG` into `metadata.unresolved`, and added pinned `githubnext/projections v0.13.0` E2E checks to `CI/check-and-test`.
 
 ### Changed
 
-- Added a `validate` job to `.github/workflows/release.yml` asserting the pushed release tag matches `workspace.package.version` in `Cargo.toml` (and that `android-graph` inherits it).
-- Bundled `projections-pack/` into release tarballs and added post-download archive, checksum, and repository-context verification in `publish`.
+- Trimmed verbose regression test boilerplate and aligned `README.md`, `SECURITY.md`, `GRAMMAR.md`, `projections-pack/README.md`, `docs/ANDROID_SETUP.md`, `CONTRIBUTING.md`, ADRs `0002`/`0003`, and MCP server instructions with current behavior.
 
 ## [0.1.0] - 2026-12-29
 

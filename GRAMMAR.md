@@ -142,7 +142,7 @@ Java DI bindings and consumers are not parsed into full binding graphs in v1 and
 ### Kotlin / Java Source Declarations
 
 - Extracted via `tree-sitter` for `@Database`, `@Entity`, `@Fts3`, `@Fts4`, `@DatabaseView`, `@Dao`, `@Query`, `@Insert`, `@Update`, `@Delete`, `@Upsert`, `@Transaction`, `@RawQuery`, `@ColumnInfo`, `@Ignore`, `@Embedded`, `@Relation`, `@Junction`, `@AutoMigration`, and `AutoMigrationSpec` (`@RenameTable`, `@RenameColumn`, `@DeleteTable`, `@DeleteColumn`).
-- SQL queries inside `@Query` are parsed with `sqlparser` for table/column reference analysis.
+- SQL queries inside `@Query` are parsed with `sqlparser` for table access and bind-parameter analysis.
 - Source-only schema reconstruction from `@Entity`/`@Database` without exported JSON is intentionally out of v1 (missing declared schema exports surface `MISSING_ROOM_SCHEMA`).
 
 ---
@@ -168,8 +168,9 @@ Unresolved `android:exported` states (resource references, manifest placeholders
 1. **Non-compiled resource fixture exclusion:** Kotlin and Java files located under `src/<sourceSet>/resources/**/*.kt|java` (path segments containing `["src", <any_source_set>, "resources", ...]`) are excluded from source indexing. This prevents test fixtures and rule resources from polluting DI, Room, or source diagnostics. Compiled source directories (e.g., `src/main/kotlin/.../resources/...`), `AndroidManifest.xml`, `*.gradle(.kts)`, `*.versions.toml`, and Room `schemas/**/*.json` are unaffected.
 2. **Test DI exclusion in `android-di-discovery`:** By default, `android-di-discovery` excludes DI nodes whose resolved purpose is `Purpose::Test` (`di_module`, `di_registration`, their linked `di_impl`, their owned `di_request` nodes, and any `di_service` left with zero surviving edges).
 3. **Position- and body-hash-independent IDs:**
-   - **Gradle `DeclarationId`:** Derived from `(module_id, decl_file, configuration, source_set, chain_sig, canonical_target, target_request)` plus a per-signature duplicate occurrence index (`#0`, `#1`, ...) assigned **only** on exact collisions. Inserting or reordering declarations above existing entries preserves existing `DeclarationId`s and `EdgeId`s byte-for-byte.
+   - **Gradle `DeclarationId` & `EdgeId`:** Derived from `(module_id, decl_file, configuration, source_set, chain_sig, canonical_target, target_request)` plus a per-signature duplicate occurrence index (`#0`, `#1`, ...) assigned **only** on exact collisions. `chain_sig` excludes source coordinates so moving plugin applications keeps IDs stable; expanded catalog bundle edges omit bundle member position so reordering members preserves IDs; unresolved target IDs include `(configuration, target_request)` so differently configured missing references stay distinct.
    - **Koin registration IDs:** Derived from `(module, callee_name, primary, qualifier, scope, secondaries)` plus a duplicate occurrence index on exact collisions—no AST body hash and no statement ordinal. Editing a lambda body or constructor argument list (e.g., adding a `get()` parameter) keeps the registration and implementation IDs stable.
+   - **Normalized `DiRequestId`:** Derived after Dagger wrapper and `Map<K, Provider<V>>` normalization so provider-map requests carry distinct `provider` IDs instead of colliding with `direct`.
 4. **Collision-gated `sourceOrder`:** In `android-di-discovery` projections, `sourceOrder` is emitted **only** on registrations whose registry key actually collides with another surviving exposure (`count > 1`). Non-colliding registrations omit `sourceOrder` so harmless declaration reordering produces zero diff churn.
 5. **Gradle projection edge identity:** In `android-gradle-modules`, non-default `TargetRequest` edges append the request modifier (`testFixtures`, `platform`, `enforcedPlatform`) to both the relation ID and the visual edge label so `testImplementation(projects.foo)` and `testImplementation(testFixtures(projects.foo))` remain distinct.
 

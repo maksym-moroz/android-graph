@@ -31,7 +31,7 @@ All code, tests, fixtures, docs, benchmarks, and images must be strictly clean-r
 
 ## Local Verification
 
-Run before opening a pull request:
+Run before opening a pull request (CI also runs pinned `githubnext/projections v0.13.0` E2E on `ubuntu-latest`):
 
 ```sh
 cargo test --workspace --locked

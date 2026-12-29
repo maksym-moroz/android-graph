@@ -173,7 +173,7 @@ impl ServerHandler for AndroidGraphMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Read-only static declaration graph server for Android repositories (Gradle, Room, Manifest, DI). Does not execute builds or modify files.",
+                "Read-only static declaration graph server for Android repositories (Gradle, Room, Manifest, DI). graph_status verification reads the live repository; never triggers builds or modifies source or graph files.",
             )
     }
 

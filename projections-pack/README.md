@@ -8,7 +8,7 @@ No SQLite database, no `$HOME` access, and no implicit Gradle execution are used
 
 | Projection ID | Extractor | Schema / Renderer | Mode & Notes |
 |---|---|---|---|
-| `android-room-schema` | `--extractor room-schema` | `database/v0` / `database` | Exported Room schema JSON histories (`rules.yaml` + `comparator.yaml` persisting `potentialDataLossChangeIds`). Accepts Room 2.7+ omitted default `notNull`/`unique` booleans. |
+| `android-room-schema` | `--extractor room-schema` | `database/v0` / `database` | Exported Room schema JSON histories (`rules.yaml` + `comparator.yaml` persisting `potentialDataLossChangeIds`). Accepts Room 2.7+ omitted default `notNull`/`unique` booleans; pinning `inputs.version` against zero histories fails loudly. |
 | `android-gradle-modules` | `--extractor modules` | `graph/v0` / `graph-horizontal` | Commits `inputs.completeness: "strict"` for `required` negative rules. Fails loudly on convention plugins or dynamic expressions. Distinguishes `targetRequest` (`testFixtures`, `platform`, `enforcedPlatform`) in edge IDs and visual `label`s (e.g. `implementation`, `testImplementation (testFixtures)`). |
 | `android-gradle-modules-exploration` | `--extractor modules` | `graph/v0` / `graph-horizontal` | Separate definition (`android-gradle-modules/projection.exploration.json`) with `inputs.completeness: "exploration"`. Install in its own `.projections/android-gradle-modules-exploration/projection.json` folder **without** `rules.yaml` so required negative rules are never run against a partial graph. Carries the same `targetRequest` identity and visual `label`s. |
 | `android-manifest` | `--extractor manifest` | `graph/v0` / `graph` | Source `AndroidManifest.xml` declarations (`rules.yaml` + `comparator.yaml` persisting `potentialExternalExposureChangeIds`). Note: `android:protectionLevel` diffs require extending `analysis::manifest::xml` (surfaced in `metadata.limitations` when unavailable). |
@@ -19,7 +19,7 @@ No SQLite database, no `$HOME` access, and no implicit Gradle execution are used
 
 For concrete Android repository configuration (`settings.gradle.kts`, Room `schemaDirectory`, Koin/Hilt, and `AndroidManifest.xml`), see [`../docs/ANDROID_SETUP.md`](../docs/ANDROID_SETUP.md). For full sample outputs on `android/nowinandroid`, see [`../examples/nowinandroid/README.md`](../examples/nowinandroid/README.md).
 
-1. Install the upstream [`githubnext/projections`](https://github.com/githubnext/projections) CLI (tested target: `0.13.0`) and ensure `android-graph` (with `projections-emit` wired) is installed on `PATH`.
+1. Install the upstream [`githubnext/projections`](https://github.com/githubnext/projections) CLI (tested target: `0.13.0`) and ensure `android-graph` (with `projections-emit` wired) is installed on `PATH`. Release tarballs bundle `projections-pack/` alongside the binary going forward.
 2. Copy the desired subdirectories from `projections-pack/` into `.projections/` in your Android repository.
    - If you install under `.github/projections/` instead of `.projections/`, update `"comparator"` in `android-room-schema/projection.json` and `android-manifest/projection.json` to `.github/projections/<id>/comparator.yaml`.
 3. Ensure your repository has at least one Git commit (`projections` requires a commit before running `list`, `enforce`, or `compare`; `compare HEAD~1..HEAD` requires a parent commit).
