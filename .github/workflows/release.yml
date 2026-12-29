@@ -95,7 +95,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          test "$(gh repo view --json nameWithOwner --jq .nameWithOwner)" = "$GH_REPO"
+          test "$(gh repo view "$GH_REPO" --json nameWithOwner --jq .nameWithOwner)" = "$GH_REPO"
           for target in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
             archive="android-graph-${TAG}-${target}.tar.gz"
             checksum="${archive}.sha256"
@@ -111,8 +111,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GH_REPO"
           else
-            gh release create "$TAG" dist/* --generate-notes --title "$TAG"
+            gh release create "$TAG" dist/* --generate-notes --title "$TAG" --repo "$GH_REPO"
           fi
