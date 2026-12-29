@@ -9,6 +9,7 @@ This project maintains an explicit, closed v1 DSL grammar documented in [`GRAMMA
 1. Check whether the construct belongs in `GRAMMAR.md` or should emit an explicit diagnostic (`UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNRESOLVED_SYMBOL`).
 2. Never add silent heuristic fallbacks that mask unsupported syntax as absent or exact.
 3. Update `GRAMMAR.md` and `EXTRACTOR_VERSION` / `RESOLVER_VERSION` in `crates/analysis/src/contracts.rs` whenever extraction or ID invariants change.
+4. Record hard-to-reverse boundary, identity, or contract decisions in [`docs/adr/`](./docs/adr/README.md) using an assertive invariant title.
 
 ## Clean-Room Hygiene
 
@@ -17,11 +18,16 @@ All code, tests, fixtures, docs, benchmarks, and images must be strictly clean-r
 - Use synthetic minimal fixtures or public open-source Android repositories.
 - Do not commit proprietary code, internal repository names, URLs, credentials, or local `/Users/` paths.
 
-## Commits & Versioning
+## Repository Conventions
 
-- **Conventional Commits:** Use `type(optional-scope): concise summary` (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`), adding `!` or a `BREAKING CHANGE:` footer for breaking changes.
-- **Semantic Versioning:** Releases follow `MAJOR.MINOR.PATCH` tagged as `vX.Y.Z` (e.g., `v0.1.0`). `fix:` bumps `PATCH`; `feat:` (and breaking CLI/MCP/`projections`/`GRAMMAR.md` changes during `0.x.y`) bumps `MINOR`; standalone `docs:`, `chore:`, `test:`, or `ci:` changes do not bump the version. Pushing a `v*` tag triggers `.github/workflows/release.yml`.
-- **Changelog:** Record user-facing changes under `[Unreleased]` in [`CHANGELOG.md`](./CHANGELOG.md) following [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`).
+[`docs/CONVENTIONS.md`](./docs/CONVENTIONS.md) is the single source of truth for our closed set of 6 conventions:
+
+1. **Conventional Commits (`v1.0.0`)** — closed types, scopes, and `!` / `BREAKING CHANGE:` syntax.
+2. **Semantic Versioning (`v2.0.0`)** — `0.x.y` and `1.0.0+` bump rules (`v*` tags trigger `release.yml`).
+3. **Keep a Changelog (`v1.1.0`)** — `[Unreleased]` entries in [`CHANGELOG.md`](./CHANGELOG.md).
+4. **Architecture Decision Records** — assertive-invariant ADRs in [`docs/adr/`](./docs/adr/README.md).
+5. **OpenSSF Scorecard & Supply-Chain Hygiene** — SHA-pinned Actions, least-privilege `permissions:`, Dependabot, PR + required checks.
+6. **Agent-Safe Conventional Comments** — narrowed 4-label closed set with evidence-first, falsify-before-fixing, and no solo-LLM merge gate rules.
 
 ## Local Verification
 
