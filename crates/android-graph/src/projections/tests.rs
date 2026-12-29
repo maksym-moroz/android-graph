@@ -16,7 +16,7 @@ use crate::projections::protocol::{
     Completeness, ExtractorRequest, MAX_FAILURE_REPORT_BYTES, MAX_WARNINGS, ProjectionsContext,
     PROTOCOL_VERSION, Presence, RequestResultTarget, WireDiagnostic, WireEntity, WireExtraction,
     WireFailure, cap_warnings, format_result_too_large, publish_extraction, publish_failure,
-    to_project_relative, write_atomic_0644,
+    write_atomic_0644,
 };
 use crate::projections::room;
 use crate::types::{ExtractorKind, ExtractorView, ProjectionsEmitOptions};
@@ -280,16 +280,7 @@ fn atomic_result_file_0644_and_result_too_large_exact_wording() {
 }
 
 #[test]
-fn path_rebasing_exact_number_escaping_and_warning_cap() {
-    let project = RepoPath::new_non_empty("packages/android").unwrap();
-    let inside = RepoPath::new_non_empty("packages/android/app/build.gradle.kts").unwrap();
-    let outside = RepoPath::new_non_empty("build-logic/settings.gradle.kts").unwrap();
-    assert_eq!(to_project_relative(&inside, &project), "app/build.gradle.kts");
-    assert_eq!(
-        to_project_relative(&outside, &project),
-        "../../build-logic/settings.gradle.kts"
-    );
-
+fn exact_number_escaping_and_warning_cap() {
     // Warning cap strictly enforces <= 20 entries.
     let many: Vec<_> = (0..50).map(|i| WireDiagnostic::message(format!("w{i}"))).collect();
     assert_eq!(cap_warnings(many).len(), MAX_WARNINGS);

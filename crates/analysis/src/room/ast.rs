@@ -272,28 +272,6 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
 
 type FlatColsMemo = BTreeMap<String, (BTreeSet<String>, bool)>;
 
-/// Resolves DTO `@Embedded` / `@Relation` / `@Junction` accesses onto DAO methods in strictly
-/// linear `O(V + E)` time per return type using iterative reachability + 3-color cycle detection
-/// (immune to both cyclic and distinct-prefix diamond blowups) plus memoized flattened column
-/// collision checks.
-pub fn resolve_dao_dto_accesses(
-    daos: &mut [RoomDaoFact],
-    return_types: &BTreeMap<(String, String, Vec<String>), String>,
-    dtos: &[DtoFact],
-    entity_tables: &BTreeMap<String, String>,
-) {
-    let known_entities: BTreeSet<String> = entity_tables.keys().cloned().collect();
-    resolve_dao_dto_accesses_with_fields(
-        daos,
-        return_types,
-        dtos,
-        entity_tables,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        &known_entities,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_dao_dto_accesses_with_fields(
     daos: &mut [RoomDaoFact],

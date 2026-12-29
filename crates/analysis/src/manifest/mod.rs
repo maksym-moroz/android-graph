@@ -13,7 +13,7 @@ use crate::model::manifest::ManifestFileFacts;
 use crate::source::RepoInventory;
 
 /// Phase A intrinsic extraction for `AndroidManifest.xml` and Gradle namespace/`manifest.srcFile` facts.
-pub fn extract_file(
+pub(crate) fn extract_file(
     input: &ExtractionInput<'_>,
 ) -> Result<ExtractionOutput<ManifestFileFacts>, AnalysisError> {
     match input.kind() {

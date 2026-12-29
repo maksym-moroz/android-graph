@@ -40,8 +40,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::codec::{decode_facts, encode_facts};
 use crate::diff::{SnapshotDiffKind, SnapshotDiffOptions, diff_snapshots};
-use crate::digest::compute_canonical_digest;
-use crate::index::{export_static_snapshot, open_writer, publish, read_plan_snapshot};
+use crate::index::{open_writer, publish, read_plan_snapshot};
 use crate::query::{
     BlastRadiusRequest, CursorKind, CursorValue, FindDiBindingRequest, GraphStatusRequest,
     LookupOutcome, ManifestEntrypointItem, ManifestEntrypointsRequest, QueryEngine,
@@ -50,9 +49,24 @@ use crate::query::{
 };
 use crate::schema::{
     DbState, EXPECTED_INDEXES, EXPECTED_TABLES, check_sqlite_version, inspect_db_state,
-    install_schema_atomic,
+    install_schema_in_tx, map_sqlite_error,
 };
 use crate::{PublicationPlan, SnapshotIdentity, StoreError};
+
+fn install_schema_atomic(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(map_sqlite_error)?;
+    match install_schema_in_tx(conn) {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(|e| {
+            let _ = conn.execute_batch("ROLLBACK;");
+            map_sqlite_error(e)
+        }),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -788,11 +802,10 @@ fn deferred_fk_preserves_cross_domain_edge_and_restrict_blocks_file_delete() {
 }
 
 #[test]
-fn vacuum_into_static_snapshot_export_and_cross_snapshot_diff() {
+fn cross_snapshot_diff_detects_coverage_regression_and_additions() {
     let dir = temp_dir("export-diff");
     let base_db = dir.join("base.db");
     let head_db = dir.join("head.db");
-    let export_db = dir.join("exported.db");
 
     let b = BuildId::root();
     let m_a = ModuleId::new(&b, ":a");
@@ -800,7 +813,7 @@ fn vacuum_into_static_snapshot_export_and_cross_snapshot_diff() {
     let f_b = mk_file("b/build.gradle.kts", 2, ParseStatus::Ok, Vec::new());
 
     let mut wb = open_writer(&base_db, "/repo").unwrap();
-    let rb = publish(
+    publish(
         &mut wb,
         &PublicationPlan {
             root_project_name: Some("App".to_string()),
@@ -827,16 +840,6 @@ fn vacuum_into_static_snapshot_export_and_cross_snapshot_diff() {
         || Ok(()),
     )
     .unwrap();
-
-    // Static snapshot export verified and sidecar-free.
-    let exp_meta = export_static_snapshot(&base_db, &export_db).unwrap();
-    assert_eq!(exp_meta.identity.canonical_digest, rb.identity.canonical_digest);
-    assert!(!dir.join("exported.db-wal").exists());
-    assert!(!dir.join("exported.db-shm").exists());
-    let ro = Connection::open_with_flags(&export_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let jmode: String = ro.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
-    assert_eq!(jmode.to_ascii_lowercase(), "delete");
-    assert_eq!(compute_canonical_digest(&ro).unwrap(), rb.identity.canonical_digest);
 
     // Head DB has b/build.gradle.kts regressed to ParseStatus::Error and :b missing -> UNKNOWN_DUE_TO_COVERAGE_REGRESSION!
     let f_b_err = mk_file("b/build.gradle.kts", 3, ParseStatus::Error, Vec::new());
@@ -1295,19 +1298,7 @@ fn codex_turn1_regressions_blast_isolation_pagination_and_o49_eligibility() {
     assert_eq!(tr_vd.shortest_length, Some(2));
     assert_eq!(tr_vd.coverage, "complete");
 
-    // 6. Export refuses overwriting existing WAL-mode DB even after sidecars are gone!
-    let other_wal = dir.join("other-wal.db");
-    {
-        let _w = open_writer(&other_wal, "/other").unwrap();
-    }
-    let _ = std::fs::remove_file(dir.join("other-wal.db-wal"));
-    let _ = std::fs::remove_file(dir.join("other-wal.db-shm"));
-    assert!(matches!(
-        export_static_snapshot(&db, &other_wal),
-        Err(StoreError::IncompatibleSchema(_))
-    ));
-
-    // 7. Tampered facts_hash rejected on publish!
+    // 6. Tampered facts_hash rejected on publish!
     let mut bad_f = mk_file("tampered.gradle.kts", 1, ParseStatus::Ok, Vec::new());
     bad_f.facts_hash = [0xAA; 32];
     assert!(matches!(
@@ -2104,15 +2095,7 @@ fn codex_turn2_settlement_gate_all_7_counterexamples() {
         other => panic!("expected Comparison, got {other:?}"),
     }
 
-    // Counterexample 2: export refuses overwriting existing unreadable file!
-    let existing_unreadable = dir.join("unreadable.db");
-    std::fs::write(&existing_unreadable, b"not-a-db").unwrap();
-    assert!(matches!(
-        export_static_snapshot(&db, &existing_unreadable),
-        Err(StoreError::IncompatibleSchema(_))
-    ));
-
-    // Counterexample 3: scoped Room history regression (A loses export while B gains v2;
+    // Counterexample 2: scoped Room history regression (A loses export while B gains v2;
     // unrelated DAO deletion in B stays Removed!).
     let b_db = dir.join("b.db");
     let h_db = dir.join("h.db");

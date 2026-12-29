@@ -27,7 +27,7 @@ pub fn normalize_di_classifier(raw: &str) -> String {
 }
 
 /// Phase A intrinsic extraction for Kotlin/Java DI syntax facts.
-pub fn extract_file(
+pub(crate) fn extract_file(
     input: &ExtractionInput<'_>,
 ) -> Result<ExtractionOutput<DiFileFacts>, AnalysisError> {
     let empty = DiFileFacts {

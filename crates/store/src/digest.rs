@@ -16,10 +16,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::StoreError;
-use crate::schema::{
-    META_EXTRACTOR_VERSION, META_RESOLUTION_OPTIONS_HASH, META_RESOLVER_VERSION, decode_hex32,
-    map_sqlite_error, read_meta_value, read_user_version,
-};
+use crate::schema::{map_sqlite_error, read_user_version};
 
 const TAG_NULL: u8 = 0x00;
 const TAG_I64: u8 = 0x03;
@@ -295,22 +292,4 @@ pub fn compute_canonical_digest_with_versions(
     }
 
     Ok(h.finalize().into())
-}
-
-/// Computes `canonical_digest` reading version metadata directly from `meta`.
-pub fn compute_canonical_digest(conn: &Connection) -> Result<[u8; 32], StoreError> {
-    let ext: u32 = read_meta_value(conn, META_EXTRACTOR_VERSION)?
-        .ok_or_else(|| StoreError::CorruptIndex("missing extractor_version in meta".to_string()))?
-        .parse()
-        .map_err(|_| StoreError::CorruptIndex("invalid extractor_version in meta".to_string()))?;
-    let res: u32 = read_meta_value(conn, META_RESOLVER_VERSION)?
-        .ok_or_else(|| StoreError::CorruptIndex("missing resolver_version in meta".to_string()))?
-        .parse()
-        .map_err(|_| StoreError::CorruptIndex("invalid resolver_version in meta".to_string()))?;
-    let opts_hex = read_meta_value(conn, META_RESOLUTION_OPTIONS_HASH)?.ok_or_else(|| {
-        StoreError::CorruptIndex("missing resolution_options_hash in meta".to_string())
-    })?;
-    let opts = decode_hex32(&opts_hex)
-        .ok_or_else(|| StoreError::CorruptIndex("invalid resolution_options_hash hex".to_string()))?;
-    compute_canonical_digest_with_versions(conn, ext, res, &opts)
 }

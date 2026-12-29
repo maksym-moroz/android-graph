@@ -157,11 +157,6 @@ impl AndroidGraphMcpServer {
             }),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn query_permits(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.state.query_permits)
-    }
 }
 
 impl ServerHandler for AndroidGraphMcpServer {

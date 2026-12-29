@@ -51,13 +51,6 @@ impl OrdersState {
             Self::Explicit { .. } => "explicit",
         }
     }
-
-    pub fn orders_slice(&self) -> &[String] {
-        match self {
-            Self::Explicit { orders } => orders.as_slice(),
-            Self::Omitted | Self::Empty => &[],
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

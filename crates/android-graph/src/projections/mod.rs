@@ -3,11 +3,11 @@
 //! Zero SQLite, zero `$HOME`, zero implicit Gradle execution.
 //! Flow: `read request -> scoped SafeFsReader -> pure analysis -> emit JSON -> exit`.
 
-pub mod di;
-pub mod gradle;
-pub mod manifest;
-pub mod protocol;
-pub mod room;
+mod di;
+mod gradle;
+mod manifest;
+mod protocol;
+mod room;
 
 #[cfg(test)]
 mod tests;

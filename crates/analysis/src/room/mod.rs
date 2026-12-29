@@ -8,12 +8,12 @@
 //! - [`resolve`] — Phase B resolver producing validated [`DomainOutput`] and [`RoomProjections`].
 //! - [`diff`] — deterministic structural endpoint diff engine with `AutoMigrationSpec` overlay.
 
-pub mod ast;
-pub mod dao_sql;
+mod ast;
+mod dao_sql;
 pub mod diff;
-pub mod resolve;
-pub mod schema_json;
-pub mod validate;
+mod resolve;
+mod schema_json;
+mod validate;
 
 pub use resolve::is_conventional_room_history_dir;
 
@@ -30,7 +30,7 @@ use crate::source::RepoInventory;
 ///
 /// Unrelated JSON files classify immediately to [`RoomJsonCandidate::NotRoom`] with zero raw
 /// keys, values, or source text retained in `files.facts_blob`.
-pub fn extract_file(
+pub(crate) fn extract_file(
     input: &ExtractionInput<'_>,
 ) -> Result<ExtractionOutput<RoomFileFacts>, AnalysisError> {
     match input.kind() {

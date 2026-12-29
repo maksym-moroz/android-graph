@@ -10,7 +10,7 @@ use crate::dispatch::extract_intrinsic;
 use crate::gradle::catalog::normalize_catalog_alias;
 use crate::gradle::classify::classify_configuration;
 use crate::gradle::resolve::{gradle_segment_to_camel_case, is_valid_gradle_accessor_segment};
-use crate::gradle::{extract_file, resolve_checked};
+use crate::gradle::extract_file;
 use crate::id::{BuildId, ModuleId};
 use crate::provenance::DiagnosticLocation;
 use crate::model::gradle::{
@@ -22,6 +22,17 @@ use crate::source::{
     DeclaredPathKind, DeclaredPathResolution, DeclaredResolutionOutcome, DiscoveredFile,
     RepoInventory, RepoPath, ResolutionOutcome, ResolvedTargetKind, SourceFile,
 };
+
+fn resolve_checked(
+    input_digest: [u8; 32],
+    facts: &[(&IntrinsicFile, &GradleFileFacts)],
+    inv: &RepoInventory,
+    opts: &ResolutionOptions,
+) -> (DomainOutput, GradleContextFacts) {
+    let (out, ctx) = crate::gradle::resolve(input_digest, facts, inv, opts);
+    out.validate().expect("DomainOutput must validate");
+    (out, ctx)
+}
 
 fn parse_file(path: &str, kind: ParserKind, text: &str) -> IntrinsicFile {
     let rpath = RepoPath::new_non_empty(path).expect("valid repo path");

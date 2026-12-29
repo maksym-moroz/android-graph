@@ -20,8 +20,25 @@ use analysis::{di, gradle, manifest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use store::diff::{SnapshotDiffKind, SnapshotDiffOptions, diff_snapshots};
-use store::index::{export_static_snapshot, read_plan_snapshot};
+use store::index::read_plan_snapshot;
 use store::query::{GraphStatusRequest, QueryEngine};
+
+fn copy_db_snapshot(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).expect("create snapshot parent dir");
+    }
+    fs::copy(src, dst).expect("copy db snapshot");
+    for ext in ["-wal", "-shm"] {
+        let mut src_side = src.as_os_str().to_os_string();
+        src_side.push(ext);
+        let src_side = PathBuf::from(src_side);
+        if src_side.exists() {
+            let mut dst_side = dst.as_os_str().to_os_string();
+            dst_side.push(ext);
+            fs::copy(&src_side, dst_side).expect("copy db sidecar");
+        }
+    }
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2265,7 +2282,7 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
     let (dir, repo, db, s0) = seed_and_index_golden("isolated");
     let db_id = s0["identity"]["db_instance_id"].as_str().unwrap().to_string();
     let base_snap = dir.path().join("base.db");
-    export_static_snapshot(&db, &base_snap).expect("export base snapshot");
+    copy_db_snapshot(&db, &base_snap);
 
     let r = repo.to_str().unwrap();
     let d = db.to_str().unwrap();
@@ -2296,7 +2313,7 @@ fn incremental_isolated_manifest_and_room_and_modified_diff() {
     assert_incremental_matches_clean("iso_manifest", dir.path(), &repo, &db);
 
     let mod_snap = dir.path().join("after_manifest.db");
-    export_static_snapshot(&db, &mod_snap).expect("export after_manifest snapshot");
+    copy_db_snapshot(&db, &mod_snap);
     let diff = diff_snapshots(&base_snap, &mod_snap, &SnapshotDiffOptions::default()).unwrap();
     let mod_entries: Vec<_> = diff
         .entries
@@ -2386,7 +2403,7 @@ fn incremental_catalog_substituted_version_change() {
     let d = db.to_str().unwrap();
 
     let v1_snap = dir.path().join("cat_v1.db");
-    export_static_snapshot(&db, &v1_snap).expect("export v1");
+    copy_db_snapshot(&db, &v1_snap);
 
     // Capture baseline substituted dependency edge & version (1.0.0).
     let g_before = extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files()).gradle_out;
@@ -2443,7 +2460,7 @@ fn incremental_catalog_substituted_version_change() {
     // Characterize semantic diff visibility: requested_version lives in `gradle_deps` (not edge
     // `semantic_json`), so canonical `diff_snapshots` sees no semantic edge change here.
     let v2_snap = dir.path().join("cat_v2.db");
-    export_static_snapshot(&db, &v2_snap).expect("export v2");
+    copy_db_snapshot(&db, &v2_snap);
     let cat_diff = diff_snapshots(&v1_snap, &v2_snap, &SnapshotDiffOptions::default()).unwrap();
     assert!(
         cat_diff.entries.is_empty(),
@@ -2599,7 +2616,7 @@ fn incremental_vs_clean_full_equivalence_mutation_matrix() {
         ReceiptExpect::changed(1, s0["total_files"].as_u64().unwrap(), 0, &["gradle", "room", "manifest", "di"]),
     );
     ctx.check_clean("step0_baseline");
-    export_static_snapshot(&inc_db, &v1_db).expect("export v1 snapshot");
+    copy_db_snapshot(&inc_db, &v1_db);
 
     let s1 = ctx.reindex_noop("step1_noop");
     assert_eq!(digest_hex(&s1), digest_hex(&s0));
@@ -2619,7 +2636,7 @@ fn matrix_span_shift(ctx: &mut MatrixCtx<'_>, s1: &Value) {
     let (dir, repo, inc_db) = (ctx.dir, ctx.repo, ctx.inc_db);
     let (r, inc) = (ctx.r(), ctx.inc());
     let snap_before_shift = dir.join("before_shift.db");
-    export_static_snapshot(inc_db, &snap_before_shift).expect("export before_shift");
+    copy_db_snapshot(inc_db, &snap_before_shift);
     let before_cart = run_query_json(r, inc, &["di", "CartRepository"]);
     let before_line = before_cart["items"][0]["span"]["line"].as_u64().unwrap();
 
@@ -2631,7 +2648,7 @@ fn matrix_span_shift(ctx: &mut MatrixCtx<'_>, s1: &Value) {
     let after_cart = run_query_json(r, inc, &["di", "CartRepository"]);
     assert_eq!(after_cart["items"][0]["span"]["line"].as_u64().unwrap(), before_line + 3, "expected CartRepository span line to shift by exactly +3");
     let snap_after_shift = dir.join("after_shift.db");
-    export_static_snapshot(inc_db, &snap_after_shift).expect("export after_shift");
+    copy_db_snapshot(inc_db, &snap_after_shift);
     let shift_diff = diff_snapshots(&snap_before_shift, &snap_after_shift, &SnapshotDiffOptions::default()).unwrap();
     assert!(shift_diff.entries.is_empty(), "pure whitespace/comment span shift must NOT produce semantic diff entries: {:#?}", shift_diff.entries);
     ctx.check_clean("step2_span_shift");
@@ -2722,7 +2739,7 @@ fn matrix_parse_error_and_recovery(ctx: &mut MatrixCtx<'_>, s6: &Value) {
     let partial_snap_db = dir.join("partial_snap.db");
     let before_analytics = run_query_json(r, inc, &["di", "AnalyticsClient"]);
     let expected_analytics_reg_id = before_analytics["items"][0]["reg_id"].as_str().unwrap().to_string();
-    export_static_snapshot(inc_db, &ok_snap_db).expect("export ok_snap");
+    copy_db_snapshot(inc_db, &ok_snap_db);
     let orig_contracts = fs::read_to_string(repo.join("core/data/src/main/kotlin/com/golden/di/Contracts.kt")).expect("read Contracts.kt");
     write_file(repo, "core/data/src/main/kotlin/com/golden/di/Contracts.kt", "package com.golden.di\nclass Broken {{{ @@@\n");
     ctx.reindex_changed("step7a_parse_regression", 1, 0, &["gradle", "room", "manifest", "di"]);
@@ -2732,7 +2749,7 @@ fn matrix_parse_error_and_recovery(ctx: &mut MatrixCtx<'_>, s6: &Value) {
     let bad_plan = read_plan_snapshot(inc_db, &root).unwrap().unwrap();
     assert_eq!(bad_plan.cached_files[&contracts_rp].parse_status, ParseStatus::Partial);
 
-    export_static_snapshot(inc_db, &partial_snap_db).expect("export partial_snap");
+    copy_db_snapshot(inc_db, &partial_snap_db);
     let reg_diff = diff_snapshots(&ok_snap_db, &partial_snap_db, &SnapshotDiffOptions::default()).unwrap();
     let analytics_reg_entry = reg_diff.entries.iter().find(|e| e.id == expected_analytics_reg_id).expect("exact AnalyticsClient registration entry in Ok->Partial diff");
     assert_eq!((analytics_reg_entry.change, analytics_reg_entry.domain), (SnapshotDiffKind::UnknownDueToCoverageRegression, Some(DomainKind::Di)));
@@ -2790,7 +2807,7 @@ fn matrix_room_build_dir(ctx: &mut MatrixCtx<'_>) {
 
 fn matrix_final_diff_assertions(ctx: &MatrixCtx<'_>, v1_db: &Path, v2_db: &Path) {
     let root = canonical_root_str(ctx.repo);
-    export_static_snapshot(ctx.inc_db, v2_db).expect("export v2 snapshot");
+    copy_db_snapshot(ctx.inc_db, v2_db);
     let qe = QueryEngine::open(v2_db, &root, false).expect("open QueryEngine");
     let qe_status = qe.graph_status(&GraphStatusRequest { verify: false, include_top_unresolved: true, unresolved_limit: 20 }).expect("graph_status");
     let dom_set: BTreeSet<_> = qe_status.node_counts_by_domain.iter().filter(|(_, cnt)| **cnt > 0).map(|(dom, _)| *dom).collect();

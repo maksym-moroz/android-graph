@@ -8,7 +8,7 @@ mod ast_util;
 mod build_groovy;
 mod build_kts;
 mod catalog;
-pub mod classify;
+mod classify;
 mod convention;
 mod resolve;
 mod settings;
@@ -25,7 +25,7 @@ pub use classify::classify_configuration;
 pub use resolve::resolve;
 
 /// Phase A intrinsic extraction for Gradle settings, build scripts, catalogs, properties, and plugin sources.
-pub fn extract_file(
+pub(crate) fn extract_file(
     input: &ExtractionInput<'_>,
 ) -> Result<ExtractionOutput<GradleFileFacts>, AnalysisError> {
     let mut facts = GradleFileFacts {
@@ -274,17 +274,4 @@ fn extract_logical_property_key(line: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     valid.then_some(key)
-}
-
-/// Convenience helper checking that a resolved output passes all sealed domain invariants.
-#[cfg(test)]
-pub(crate) fn resolve_checked(
-    input_digest: [u8; 32],
-    facts: &[(&crate::contracts::IntrinsicFile, &GradleFileFacts)],
-    inv: &crate::source::RepoInventory,
-    opts: &crate::contracts::ResolutionOptions,
-) -> (crate::contracts::DomainOutput, crate::model::gradle::GradleContextFacts) {
-    let (out, ctx) = resolve(input_digest, facts, inv, opts);
-    out.validate().expect("DomainOutput must validate");
-    (out, ctx)
 }

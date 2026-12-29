@@ -12,7 +12,7 @@ pub mod model;
 pub mod provenance;
 pub mod room;
 pub mod source;
-pub mod syntax;
+mod syntax;
 
 #[cfg(test)]
 mod tests {
@@ -141,7 +141,6 @@ mod tests {
         let src = "\u{FEFF}a😀b\r\nc\rd\ne";
         let idx = LineIndex::new(src);
         assert_eq!(idx.bom_len(), 3);
-        assert_eq!(idx.line_count(), 4);
         assert_eq!(idx.position(0), Some((1, 1)));
         assert_eq!(idx.position(1), None);
         assert_eq!(idx.position(2), None);

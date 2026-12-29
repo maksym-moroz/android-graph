@@ -17,8 +17,8 @@ use analysis::dispatch::extract_intrinsic;
 use analysis::id::{BuildId, ModuleId};
 use analysis::model::gradle::{GradleContextFacts, GradleModuleContext};
 use analysis::model::room::{RoomAccessKind, RoomJsonCandidate};
+use analysis::provenance::{DiagnosticLocation, ReasonCode};
 use analysis::source::{RepoInventory, RepoPath, SourceFile};
-use analysis::syntax::{SyntaxGrammar, parse_source};
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_android-graph");
@@ -1507,34 +1507,32 @@ fn thunderbird_full_ground_truth_verification() {
         "MALFORMED_INPUT regressed above pinned baseline (106): got {}",
         malformed_reported.len()
     );
-    let mut expected_from_parser: Vec<(String, &'static str, u64, u64)> = Vec::new();
+    let mut expected_from_parser: Vec<(String, String, u64, u64)> = Vec::new();
     for rel in &baseline_files {
         let full = repo.join(rel);
-        let src = std::fs::read_to_string(&full)
+        let bytes = std::fs::read(&full)
             .unwrap_or_else(|e| panic!("MALFORMED_INPUT file missing {rel}: {e}"));
-        let parsed = parse_source(&src, SyntaxGrammar::Kotlin)
-            .unwrap_or_else(|| panic!("parse_source failed on {rel}"));
-        for span in parsed.error_spans() {
-            expected_from_parser.push((
-                (*rel).to_string(),
-                "syntax_error_node",
-                u64::from(span.line()),
-                u64::from(span.col()),
-            ));
-        }
-        for span in parsed.missing_spans() {
-            expected_from_parser.push((
-                (*rel).to_string(),
-                "syntax_missing_node",
-                u64::from(span.line()),
-                u64::from(span.col()),
-            ));
+        let rp = RepoPath::new_non_empty(*rel).expect("valid repo path");
+        let intrinsic = extract_intrinsic(SourceFile { path: &rp, bytes: &bytes }, ParserKind::Kotlin)
+            .unwrap_or_else(|e| panic!("extract_intrinsic failed on {rel}: {e}"));
+        for diag in intrinsic.file_diagnostics {
+            if diag.reason_code != ReasonCode::MalformedInput {
+                continue;
+            }
+            if let DiagnosticLocation::Source { span, .. } = diag.location {
+                expected_from_parser.push((
+                    (*rel).to_string(),
+                    diag.message_key,
+                    u64::from(span.line()),
+                    u64::from(span.col()),
+                ));
+            }
         }
     }
     expected_from_parser.sort();
-    let mut actual_sorted: Vec<(String, &str, u64, u64)> = malformed_reported
+    let mut actual_sorted: Vec<(String, String, u64, u64)> = malformed_reported
         .into_iter()
-        .map(|(s, r, l, c)| (s.to_string(), r, l, c))
+        .map(|(s, r, l, c)| (s.to_string(), r.to_string(), l, c))
         .collect();
     actual_sorted.sort();
     assert_eq!(
