@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Propagated incomplete Gradle inventories, unknown configuration warnings, and malformed catalog diagnostics (`EXTRACTOR_VERSION` `6` → `7`, `RESOLVER_VERSION` `5` → `6`):
+  - Detected computed `include`/`includeFlat` calls inside Kotlin/Groovy loops and receiver calls (e.g. `modules.forEach { include(it) }`, `for (m in modules) include(m)`) in `settings.gradle[.kts]` as dynamic inclusion sites.
+  - Emitted `ReasonCode::UnknownConfiguration` warnings on dependencies with unknown configuration roles while preserving resolved local project connectivity.
+  - Included all intrinsic Gradle `Warning`/`Error` file diagnostics in `projections-emit --extractor modules` completeness checks so strict mode fails loud on incomplete DSL or catalog coverage.
+  - Diagnosed Kotlin/Groovy dependency helper lambdas with project refs, `afterEvaluate { dependencies { ... } }`, Groovy dynamic `add(expr, ...)`, and Groovy dynamic `apply plugin: expr`; switched bare unknown dependency calls to `ReasonCode::UnsupportedDsl`.
+  - Reported present non-table TOML catalog sections (`versions`, `libraries`, `plugins`, `bundles`) as `MalformedInput` (`ParseStatus::Partial`) and missing `version.ref` entries as `MissingCatalogEntry`.
 - Hardened SQLite initialization, corruption detection, and CLI/freshness boundaries:
   - Replaced `NOT LIKE 'sqlite_%'` with literal `NOT GLOB 'sqlite_*'` in `crates/store/src/schema.rs` so unrelated `sqliteX` tables are not treated as empty DBs, and added `CHECK(domain != 'file' OR file_id IS NOT NULL)` to the `diagnostics` table DDL.
   - Rejected root-valued `settings_path` and `IntrinsicFile.path` in `validate_plan` (`crates/store/src/index.rs`).

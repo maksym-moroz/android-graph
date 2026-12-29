@@ -3067,6 +3067,22 @@ impl<'a> GradleResolver<'a> {
         let mut decl_guards: Vec<Guard> = chain_guards.to_vec();
         decl_guards.extend(dep.guards.iter().cloned());
 
+        let interp = classify_configuration(
+            &dep.configuration,
+            dep.source_set.as_deref(),
+            dep.target_request,
+        );
+        if interp.dep_role == crate::model::gradle::DepRole::Unknown {
+            self.emit_source_diag(
+                evidence_file,
+                dep.span,
+                DiagnosticSeverity::Warning,
+                ReasonCode::UnknownConfiguration,
+                "unknown_configuration",
+                Some(module_id.as_node_id()),
+            );
+        }
+
         let targets = self.resolve_dependency_targets(
             build,
             &mstate.effective_path,
@@ -3077,12 +3093,6 @@ impl<'a> GradleResolver<'a> {
         if targets.is_empty() {
             return;
         }
-
-        let interp = classify_configuration(
-            &dep.configuration,
-            dep.source_set.as_deref(),
-            dep.target_request,
-        );
         let dep_origin = match &origin {
             Origin::DirectBuildFile { .. } => DepOrigin::Direct,
             Origin::ConventionPlugin { plugin_id, .. } => DepOrigin::ConventionPlugin {

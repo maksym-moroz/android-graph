@@ -86,122 +86,155 @@ pub fn extract_catalog(path: &RepoPath, source: &str) -> ExtractionOutput<Gradle
         diag_ord += 1;
     };
 
-    if let Some(toml::Value::Table(versions)) = doc.get("versions") {
-        let mut collided = BTreeSet::new();
-        for (k, v) in versions {
-            let sp = span_for(&section_spans, "versions", k);
-            if !is_valid_catalog_alias_key(k) {
-                emit(sp, ReasonCode::MalformedInput, "catalog_version_key_invalid", &mut parse_status);
-                continue;
+    match doc.get("versions") {
+        None => {}
+        Some(toml::Value::Table(versions)) => {
+            let mut collided = BTreeSet::new();
+            for (k, v) in versions {
+                let sp = span_for(&section_spans, "versions", k);
+                if !is_valid_catalog_alias_key(k) {
+                    emit(sp, ReasonCode::MalformedInput, "catalog_version_key_invalid", &mut parse_status);
+                    continue;
+                }
+                let norm = normalize_catalog_alias(k);
+                let val_opt = match extract_version_fields(Some(v)) {
+                    Some((Some(s), None)) => Some(s),
+                    _ => None,
+                };
+                if let Some(val) = val_opt {
+                    if collided.contains(&norm) {
+                        continue;
+                    }
+                    if let std::collections::btree_map::Entry::Occupied(e) = facts.versions.entry(norm.clone()) {
+                        e.remove();
+                        collided.insert(norm);
+                        emit(sp, ReasonCode::AmbiguousBinding, "catalog_version_alias_collision", &mut parse_status);
+                    } else {
+                        facts.versions.insert(norm, val);
+                    }
+                } else {
+                    emit(sp, ReasonCode::UnsupportedExpression, "catalog_version_entry_unsupported", &mut parse_status);
+                }
             }
-            let norm = normalize_catalog_alias(k);
-            let val_opt = match extract_version_fields(Some(v)) {
-                Some((Some(s), None)) => Some(s),
-                _ => None,
-            };
-            if let Some(val) = val_opt {
+        }
+        Some(_) => {
+            emit(Span::point(1, 1).expect("1:1 is valid"), ReasonCode::MalformedInput, "catalog_section_invalid", &mut parse_status);
+        }
+    }
+
+    match doc.get("libraries") {
+        None => {}
+        Some(toml::Value::Table(libraries)) => {
+            let mut collided = BTreeSet::new();
+            for (k, v) in libraries {
+                let span = span_for(&section_spans, "libraries", k);
+                if !is_valid_catalog_alias_key(k) {
+                    emit(span, ReasonCode::MalformedInput, "catalog_library_key_invalid", &mut parse_status);
+                    continue;
+                }
+                let norm = normalize_catalog_alias(k);
                 if collided.contains(&norm) {
                     continue;
                 }
-                if let std::collections::btree_map::Entry::Occupied(e) = facts.versions.entry(norm.clone()) {
-                    e.remove();
-                    collided.insert(norm);
-                    emit(sp, ReasonCode::AmbiguousBinding, "catalog_version_alias_collision", &mut parse_status);
-                } else {
-                    facts.versions.insert(norm, val);
-                }
-            } else {
-                emit(sp, ReasonCode::UnsupportedExpression, "catalog_version_entry_unsupported", &mut parse_status);
-            }
-        }
-    }
-
-    if let Some(toml::Value::Table(libraries)) = doc.get("libraries") {
-        let mut collided = BTreeSet::new();
-        for (k, v) in libraries {
-            let span = span_for(&section_spans, "libraries", k);
-            if !is_valid_catalog_alias_key(k) {
-                emit(span, ReasonCode::MalformedInput, "catalog_library_key_invalid", &mut parse_status);
-                continue;
-            }
-            let norm = normalize_catalog_alias(k);
-            if collided.contains(&norm) {
-                continue;
-            }
-            if let Some(entry) = parse_library_entry(v, span) {
-                if let std::collections::btree_map::Entry::Occupied(e) = facts.libraries.entry(norm.clone()) {
-                    e.remove();
-                    collided.insert(norm);
-                    emit(span, ReasonCode::AmbiguousBinding, "catalog_library_alias_collision", &mut parse_status);
-                } else {
-                    facts.libraries.insert(norm, entry);
-                }
-            } else {
-                emit(span, ReasonCode::MalformedInput, "catalog_library_entry_unsupported", &mut parse_status);
-            }
-        }
-    }
-
-    if let Some(toml::Value::Table(plugins)) = doc.get("plugins") {
-        let mut collided = BTreeSet::new();
-        for (k, v) in plugins {
-            let span = span_for(&section_spans, "plugins", k);
-            if !is_valid_catalog_alias_key(k) {
-                emit(span, ReasonCode::MalformedInput, "catalog_plugin_key_invalid", &mut parse_status);
-                continue;
-            }
-            let norm = normalize_catalog_alias(k);
-            if collided.contains(&norm) {
-                continue;
-            }
-            if let Some(entry) = parse_plugin_entry(v, span) {
-                if let std::collections::btree_map::Entry::Occupied(e) = facts.plugins.entry(norm.clone()) {
-                    e.remove();
-                    collided.insert(norm);
-                    emit(span, ReasonCode::AmbiguousBinding, "catalog_plugin_alias_collision", &mut parse_status);
-                } else {
-                    facts.plugins.insert(norm, entry);
-                }
-            } else {
-                emit(span, ReasonCode::MalformedInput, "catalog_plugin_entry_unsupported", &mut parse_status);
-            }
-        }
-    }
-
-    if let Some(toml::Value::Table(bundles)) = doc.get("bundles") {
-        let mut collided = BTreeSet::new();
-        for (k, v) in bundles {
-            let span = span_for(&section_spans, "bundles", k);
-            if !is_valid_catalog_alias_key(k) {
-                emit(span, ReasonCode::MalformedInput, "catalog_bundle_key_invalid", &mut parse_status);
-                continue;
-            }
-            let norm = normalize_catalog_alias(k);
-            if collided.contains(&norm) {
-                continue;
-            }
-            if let Some(arr) = v.as_array() {
-                let mut members = Vec::with_capacity(arr.len());
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if is_valid_catalog_alias_key(s) {
-                            members.push(normalize_catalog_alias(s));
-                        } else {
-                            emit(span, ReasonCode::MalformedInput, "catalog_bundle_member_invalid", &mut parse_status);
-                        }
+                if let Some(entry) = parse_library_entry(v, span) {
+                    if let std::collections::btree_map::Entry::Occupied(e) = facts.libraries.entry(norm.clone()) {
+                        e.remove();
+                        collided.insert(norm);
+                        emit(span, ReasonCode::AmbiguousBinding, "catalog_library_alias_collision", &mut parse_status);
                     } else {
-                        emit(span, ReasonCode::MalformedInput, "catalog_bundle_member_non_string", &mut parse_status);
+                        facts.libraries.insert(norm, entry);
                     }
-                }
-                if let std::collections::btree_map::Entry::Occupied(e) = facts.bundles.entry(norm.clone()) {
-                    e.remove();
-                    collided.insert(norm);
-                    emit(span, ReasonCode::AmbiguousBinding, "catalog_bundle_alias_collision", &mut parse_status);
                 } else {
-                    facts.bundles.insert(norm, members);
+                    emit(span, ReasonCode::MalformedInput, "catalog_library_entry_unsupported", &mut parse_status);
                 }
-            } else {
-                emit(span, ReasonCode::MalformedInput, "catalog_bundle_entry_unsupported", &mut parse_status);
+            }
+        }
+        Some(_) => {
+            emit(Span::point(1, 1).expect("1:1 is valid"), ReasonCode::MalformedInput, "catalog_section_invalid", &mut parse_status);
+        }
+    }
+
+    match doc.get("plugins") {
+        None => {}
+        Some(toml::Value::Table(plugins)) => {
+            let mut collided = BTreeSet::new();
+            for (k, v) in plugins {
+                let span = span_for(&section_spans, "plugins", k);
+                if !is_valid_catalog_alias_key(k) {
+                    emit(span, ReasonCode::MalformedInput, "catalog_plugin_key_invalid", &mut parse_status);
+                    continue;
+                }
+                let norm = normalize_catalog_alias(k);
+                if collided.contains(&norm) {
+                    continue;
+                }
+                if let Some(entry) = parse_plugin_entry(v, span) {
+                    if let std::collections::btree_map::Entry::Occupied(e) = facts.plugins.entry(norm.clone()) {
+                        e.remove();
+                        collided.insert(norm);
+                        emit(span, ReasonCode::AmbiguousBinding, "catalog_plugin_alias_collision", &mut parse_status);
+                    } else {
+                        facts.plugins.insert(norm, entry);
+                    }
+                } else {
+                    emit(span, ReasonCode::MalformedInput, "catalog_plugin_entry_unsupported", &mut parse_status);
+                }
+            }
+        }
+        Some(_) => {
+            emit(Span::point(1, 1).expect("1:1 is valid"), ReasonCode::MalformedInput, "catalog_section_invalid", &mut parse_status);
+        }
+    }
+
+    match doc.get("bundles") {
+        None => {}
+        Some(toml::Value::Table(bundles)) => {
+            let mut collided = BTreeSet::new();
+            for (k, v) in bundles {
+                let span = span_for(&section_spans, "bundles", k);
+                if !is_valid_catalog_alias_key(k) {
+                    emit(span, ReasonCode::MalformedInput, "catalog_bundle_key_invalid", &mut parse_status);
+                    continue;
+                }
+                let norm = normalize_catalog_alias(k);
+                if collided.contains(&norm) {
+                    continue;
+                }
+                if let Some(arr) = v.as_array() {
+                    let mut members = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if is_valid_catalog_alias_key(s) {
+                                members.push(normalize_catalog_alias(s));
+                            } else {
+                                emit(span, ReasonCode::MalformedInput, "catalog_bundle_member_invalid", &mut parse_status);
+                            }
+                        } else {
+                            emit(span, ReasonCode::MalformedInput, "catalog_bundle_member_non_string", &mut parse_status);
+                        }
+                    }
+                    if let std::collections::btree_map::Entry::Occupied(e) = facts.bundles.entry(norm.clone()) {
+                        e.remove();
+                        collided.insert(norm);
+                        emit(span, ReasonCode::AmbiguousBinding, "catalog_bundle_alias_collision", &mut parse_status);
+                    } else {
+                        facts.bundles.insert(norm, members);
+                    }
+                } else {
+                    emit(span, ReasonCode::MalformedInput, "catalog_bundle_entry_unsupported", &mut parse_status);
+                }
+            }
+        }
+        Some(_) => {
+            emit(Span::point(1, 1).expect("1:1 is valid"), ReasonCode::MalformedInput, "catalog_section_invalid", &mut parse_status);
+        }
+    }
+
+    for entry in facts.libraries.values().chain(facts.plugins.values()) {
+        if let Some(ref vref) = entry.version_ref {
+            let norm_ref = normalize_catalog_alias(vref);
+            if !facts.versions.contains_key(&norm_ref) {
+                emit(entry.span, ReasonCode::MissingCatalogEntry, "catalog_missing_version_ref", &mut parse_status);
             }
         }
     }
