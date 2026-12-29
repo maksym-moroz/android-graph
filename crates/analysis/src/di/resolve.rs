@@ -1454,14 +1454,6 @@ pub fn resolve(
                     (decl_id.as_node_id(), fam)
                 };
 
-            let req_role = if req.is_collection {
-                "get_all"
-            } else if req.is_optional_lookup {
-                "optional"
-            } else {
-                req.request_kind.as_str()
-            };
-
             let type_params = file_meta
                 .binding_type_params
                 .get(&req.owner_symbol)
@@ -1568,6 +1560,14 @@ pub fn resolve(
                 res_t.reason_code = Some(rc);
                 res_t.reason_detail = sanitize_reason_detail(&detail);
             }
+
+            let req_role = if req.is_collection {
+                "get_all"
+            } else if eff_optional_lookup {
+                "optional"
+            } else {
+                eff_req_kind.as_str()
+            };
 
             let provisional_role = format!(
                 "{req_role}:{}:{}",

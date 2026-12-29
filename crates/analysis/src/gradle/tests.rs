@@ -8286,3 +8286,155 @@ badp = { id = "com.example.p", version.ref = "also-nope" }
         2
     );
 }
+
+#[test]
+fn b5_gradle_semantic_ids_survive_plugin_move_bundle_reorder_and_missing_swap() {
+    // 1. Moving a convention plugin application keeps dep EdgeId & decl_id identical.
+    let conv_plugin = parse_file(
+        "build-logic/convention/src/main/kotlin/DemoConvPlugin.kt",
+        ParserKind::Kotlin,
+        r#"package conv
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+class DemoConvPlugin : Plugin<Project> {
+    override fun apply(target: Project) {
+        target.dependencies {
+            add("implementation", target.project(":core"))
+        }
+    }
+}
+"#,
+    );
+    let conv_build = parse_file(
+        "build-logic/convention/build.gradle.kts",
+        ParserKind::GradleKts,
+        r#"
+plugins { `kotlin-dsl` }
+gradlePlugin {
+    plugins {
+        register("demo") {
+            id = "demo.conv"
+            implementationClass = "conv.DemoConvPlugin"
+        }
+    }
+}
+"#,
+    );
+    let settings = parse_file(
+        "settings.gradle.kts",
+        ParserKind::GradleKts,
+        r#"
+pluginManagement { includeBuild("build-logic") }
+include(":app", ":core")
+"#,
+    );
+    let bl_settings = parse_file(
+        "build-logic/settings.gradle.kts",
+        ParserKind::GradleKts,
+        "include(\":convention\")\n",
+    );
+    let core_build = parse_file("core/build.gradle.kts", ParserKind::GradleKts, "");
+    let app_a = parse_file(
+        "app/build.gradle.kts",
+        ParserKind::GradleKts,
+        "plugins { id(\"demo.conv\") }\n",
+    );
+    let app_b = parse_file(
+        "app/build.gradle.kts",
+        ParserKind::GradleKts,
+        "\n\n// comment moved plugin down\nplugins { id(\"demo.conv\") }\n",
+    );
+    let f_a = vec![
+        settings.clone(),
+        bl_settings.clone(),
+        conv_build.clone(),
+        conv_plugin.clone(),
+        app_a,
+        core_build.clone(),
+    ];
+    let f_b = vec![
+        settings.clone(),
+        bl_settings,
+        conv_build,
+        conv_plugin,
+        app_b,
+        core_build,
+    ];
+    let (out_a, _) = run_resolve(&f_a, &inv_from_files(&f_a));
+    let (out_b, _) = run_resolve(&f_b, &inv_from_files(&f_b));
+    let ids = |o: &DomainOutput| -> BTreeSet<String> {
+        o.edges
+            .iter()
+            .filter(|e| e.kind() == "dep")
+            .map(|e| e.id().as_str().to_string())
+            .collect()
+    };
+    assert!(!ids(&out_a).is_empty());
+    assert_eq!(ids(&out_a), ids(&out_b));
+
+    // 2. Swapping implementation(project(":missing")) and testImplementation(project(":missing"))
+    // preserves both UnresolvedRefId and EdgeId per configuration.
+    let miss_1 = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\")\n"),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  implementation(project(\":missing\"))\n  testImplementation(project(\":missing\"))\n}\n",
+        ),
+    ];
+    let miss_2 = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\")\n"),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  testImplementation(project(\":missing\"))\n  implementation(project(\":missing\"))\n}\n",
+        ),
+    ];
+    let (m_out1, _) = run_resolve(&miss_1, &inv_from_files(&miss_1));
+    let (m_out2, _) = run_resolve(&miss_2, &inv_from_files(&miss_2));
+    let pair_set = |o: &DomainOutput| -> BTreeSet<(String, String)> {
+        o.edges
+            .iter()
+            .filter(|e| e.kind() == "dep")
+            .map(|e| (e.id().as_str().to_string(), e.to_id().as_str().to_string()))
+            .collect()
+    };
+    assert_eq!(pair_set(&m_out1).len(), 2);
+    assert_eq!(pair_set(&m_out1), pair_set(&m_out2));
+
+    // 3. Reordering substituted bundle members preserves EdgeId set.
+    let s_sub = parse_file(
+        "settings.gradle.kts",
+        ParserKind::GradleKts,
+        r#"
+include(":app", ":a", ":b")
+includeBuild("ext") {
+    dependencySubstitution {
+        substitute(module("com.example:lib-a")).using(project(":a"))
+        substitute(module("com.example:lib-b")).using(project(":b"))
+    }
+}
+"#,
+    );
+    let ext_s = parse_file("ext/settings.gradle.kts", ParserKind::GradleKts, "include(\":a\", \":b\")\n");
+    let app_sub = parse_file(
+        "app/build.gradle.kts",
+        ParserKind::GradleKts,
+        "dependencies { implementation(libs.bundles.both) }\n",
+    );
+    let cat_1 = parse_file(
+        "gradle/libs.versions.toml",
+        ParserKind::Toml,
+        "[libraries]\nla = \"com.example:lib-a:1.0\"\nlb = \"com.example:lib-b:1.0\"\n[bundles]\nboth = [\"la\", \"lb\"]\n",
+    );
+    let cat_2 = parse_file(
+        "gradle/libs.versions.toml",
+        ParserKind::Toml,
+        "[libraries]\nla = \"com.example:lib-a:1.0\"\nlb = \"com.example:lib-b:1.0\"\n[bundles]\nboth = [\"lb\", \"la\"]\n",
+    );
+    let b_files_1 = vec![s_sub.clone(), ext_s.clone(), app_sub.clone(), cat_1];
+    let b_files_2 = vec![s_sub, ext_s, app_sub, cat_2];
+    let (bo1, _) = run_resolve(&b_files_1, &inv_from_files(&b_files_1));
+    let (bo2, _) = run_resolve(&b_files_2, &inv_from_files(&b_files_2));
+    assert_eq!(ids(&bo1), ids(&bo2));
+}

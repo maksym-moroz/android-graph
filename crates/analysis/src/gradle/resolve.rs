@@ -3109,14 +3109,14 @@ impl<'a> GradleResolver<'a> {
             } => {
                 let cs = apply_chain
                     .iter()
-                    .map(|s| format!("{}@{}:{}", s.plugin_id, s.span.line(), s.span.col()))
+                    .map(|s| s.plugin_id.as_str())
                     .collect::<Vec<_>>()
                     .join(">");
                 (plugin_file.clone(), *decl_span, cs)
             }
         };
 
-        for (t_ord, resolved) in targets.into_iter().enumerate() {
+        for resolved in targets {
             let mut effective_guards = decl_guards.clone();
             effective_guards.extend(resolved.subst_guards.iter().cloned());
 
@@ -3239,14 +3239,13 @@ impl<'a> GradleResolver<'a> {
             }
 
             let disc = if dep.target_request == TargetRequest::Default {
-                format!("{}:{}:{}", decl_id.as_str(), dep.configuration, t_ord)
+                format!("{}:{}", decl_id.as_str(), dep.configuration)
             } else {
                 format!(
-                    "{}:{}:{}:{}",
+                    "{}:{}:{}",
                     decl_id.as_str(),
                     dep.configuration,
                     dep.target_request.as_str(),
-                    t_ord
                 )
             };
             let eid = EdgeId::new("dep", &module_id.as_node_id(), &resolved.node_id, &disc);
@@ -3369,10 +3368,15 @@ impl<'a> GradleResolver<'a> {
                         extra_evidence: Vec::new(),
                     }]
                 } else {
+                    let hash_key = format!(
+                        "{resolved_path}|{}|{}",
+                        dep.configuration,
+                        dep.target_request.as_str()
+                    );
                     let Some(uref) = self.make_unresolved_node(
                         owner_id.as_str(),
                         "missing_module",
-                        &resolved_path,
+                        &hash_key,
                         "missing_module",
                         evidence_file,
                         dep.span,
@@ -3423,10 +3427,15 @@ impl<'a> GradleResolver<'a> {
                         }]
                     }
                     Err((reason, detail, diag_key)) => {
+                        let hash_key = format!(
+                            "{accessor}|{}|{}",
+                            dep.configuration,
+                            dep.target_request.as_str()
+                        );
                         let Some(uref) = self.make_unresolved_node(
                             owner_id.as_str(),
                             detail,
-                            accessor,
+                            &hash_key,
                             detail,
                             evidence_file,
                             dep.span,
@@ -3644,10 +3653,15 @@ impl<'a> GradleResolver<'a> {
                     return Vec::new();
                 }
                 let sanitized = sanitize_reason_detail(reason);
+                let hash_key = format!(
+                    "{sanitized}|{}|{}",
+                    dep.configuration,
+                    dep.target_request.as_str()
+                );
                 let Some(uref) = self.make_unresolved_node(
                     owner_id.as_str(),
                     "unresolved_target",
-                    &sanitized,
+                    &hash_key,
                     &sanitized,
                     evidence_file,
                     dep.span,

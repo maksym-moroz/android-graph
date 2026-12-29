@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Derived Gradle and DI graph identities strictly from normalized semantics (`RESOLVER_VERSION` `7` → `8`):
+  - Removed source coordinates from Gradle convention-plugin `chain_sig` so moving plugin applications keeps declaration and edge IDs stable.
+  - Removed expanded-target index `t_ord` from Gradle dependency `EdgeId` discriminators so reordering catalog bundle members preserves edge IDs.
+  - Included `(configuration, target_request)` in Gradle unresolved dependency target occurrence IDs so swapping differently configured references to a missing module preserves both target and edge IDs.
+  - Computed DI `req_role` after Dagger wrapper and `Map<K, Provider<V>>` normalization so provider-map requests receive distinct `provider` IDs instead of colliding with `direct`.
 - Hardened Kotlin DI extraction and resolution (`EXTRACTOR_VERSION` `7` → `8`, `RESOLVER_VERSION` `6` → `7`):
   - Recognized fully qualified `org.koin.dsl.module` and `org.koin.dsl.lazyModule` declarations without requiring Koin imports while keeping the import gate on unqualified names.
   - Enforced `is_source_set_visible` and deterministic ordering in Koin `includes()` and extension resolution, preventing `main` from resolving `test`/`debug` modules and marking ambiguous/unimported short-name matches as `Heuristic` (`AmbiguousBinding`).

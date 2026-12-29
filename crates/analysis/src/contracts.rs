@@ -24,7 +24,7 @@ use crate::syntax::{ParsedSyntax, grammar_for};
 /// Phase A extraction + discovery policy version.
 pub const EXTRACTOR_VERSION: u32 = 8;
 /// Phase B resolution + IDs + semantic_hash version.
-pub const RESOLVER_VERSION: u32 = 7;
+pub const RESOLVER_VERSION: u32 = 8;
 /// Query, traversal, sorting, and cursor semantics version (independent of `RESOLVER_VERSION`).
 pub const QUERY_SEMANTICS_VERSION: u32 = 3;
 /// `githubnext/projections` comparison-semantic contract version (`--contract <N>`).

@@ -3474,4 +3474,66 @@ val bothMod = module {
             "missing extension diag: {keys:?}"
         );
     }
+
+    #[test]
+    fn b5_dagger_map_provider_request_id_uses_normalized_role() {
+        let f1 = parse_kt(
+            "app/src/main/kotlin/com/example/MapReq.kt",
+            r#"package com.example
+import javax.inject.Inject
+import javax.inject.Provider
+class Handler
+class Consumer @Inject constructor(
+    val direct: Map<String, Handler>,
+    val providers: Map<String, Provider<Handler>>,
+)
+"#,
+        );
+        let f2 = parse_kt(
+            "app/src/main/kotlin/com/example/MapReq.kt",
+            r#"package com.example
+import javax.inject.Inject
+import javax.inject.Provider
+class Handler
+class Consumer @Inject constructor(
+    val providers: Map<String, Provider<Handler>>,
+    val direct: Map<String, Handler>,
+)
+"#,
+        );
+        let (o1, _) = resolve_files(&[f1], &GradleContextFacts::empty());
+        let (o2, _) = resolve_files(&[f2], &GradleContextFacts::empty());
+
+        let roles_and_suffixes =
+            |o: &crate::contracts::DomainOutput| -> std::collections::BTreeMap<String, String> {
+                di_proj(o)
+                    .requests
+                    .iter()
+                    .map(|r| {
+                        let full = r.node_id.as_str();
+                        let suffix = full
+                            .split_once('/')
+                            .map(|(_, s)| s)
+                            .unwrap_or(full)
+                            .to_string();
+                        (r.request_kind.as_str().to_string(), suffix)
+                    })
+                    .collect()
+            };
+        let m1 = roles_and_suffixes(&o1);
+        let m2 = roles_and_suffixes(&o2);
+        assert_eq!(m1.len(), 2, "expected distinct direct and provider map requests: {m1:?}");
+        assert!(
+            m1["direct"].starts_with("direct") && m1["direct"].ends_with("/0"),
+            "direct map ID must use normalized role with ordinal /0: {m1:?}"
+        );
+        assert!(
+            m1["provider"].starts_with("provider") && m1["provider"].ends_with("/0"),
+            "provider map ID must use normalized role with ordinal /0 (no collision with direct): {m1:?}"
+        );
+        assert_eq!(
+            m1, m2,
+            "reversing constructor params must keep normalized DiRequestId suffixes identical"
+        );
+    }
 }
