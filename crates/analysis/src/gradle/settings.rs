@@ -567,24 +567,13 @@ impl<'a> SettingsExtractor<'a> {
                         DeclaredPathKind::BuildInclusion,
                     ));
                 }
-                let mut explicit_name = None;
-                let mut substitutions = Vec::new();
-                let mut limit_hit = false;
+                let mut walker = IncludeBuildWalker::new(self.source, self.parsed, self.line_index);
                 if let Some(body) = lambda_opt {
-                    extract_kotlin_include_build_body(
-                        body,
-                        self.source,
-                        self.parsed,
-                        self.line_index,
-                        &[],
-                        has_err,
-                        0,
-                        false,
-                        &mut explicit_name,
-                        &mut substitutions,
-                        &mut limit_hit,
-                    );
+                    walker.walk_body(body, &[], has_err, 0, false, true);
                 }
+                let explicit_name = walker.explicit_name;
+                let mut substitutions = walker.substitutions;
+                let limit_hit = walker.limit_hit;
                 if limit_hit {
                     // Truncation invalidates substitution uniqueness; name invalidation already
                     // happened at the point of uncertainty so later unconditional assignments recover.
@@ -946,24 +935,13 @@ impl<'a> SettingsExtractor<'a> {
                         DeclaredPathKind::BuildInclusion,
                     ));
                 }
-                let mut explicit_name = None;
-                let mut substitutions = Vec::new();
-                let mut limit_hit = false;
+                let mut walker = IncludeBuildWalker::new(self.source, self.parsed, self.line_index);
                 if let Some(cl) = closure_opt {
-                    extract_groovy_include_build_body(
-                        cl,
-                        self.source,
-                        self.parsed,
-                        self.line_index,
-                        &[],
-                        has_err,
-                        0,
-                        false,
-                        &mut explicit_name,
-                        &mut substitutions,
-                        &mut limit_hit,
-                    );
+                    walker.walk_body(cl, &[], has_err, 0, false, false);
                 }
+                let explicit_name = walker.explicit_name;
+                let mut substitutions = walker.substitutions;
+                let limit_hit = walker.limit_hit;
                 if limit_hit {
                     substitutions.push(GradleSubstitutionSite {
                         module_coord: Some("?truncated".to_string()),
@@ -1034,459 +1012,266 @@ fn groovy_subtree_has_settings_include_call(root: Node<'_>, source: &str) -> boo
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_kotlin_include_build_entry(
-    node: Node<'_>,
-    source: &str,
-    parsed: &ParsedSyntax,
-    line_index: &LineIndex,
-    guards: &[Guard],
-    owner_err: bool,
-    depth: usize,
-    in_subst: bool,
-    explicit_name: &mut Option<String>,
-    substitutions: &mut Vec<GradleSubstitutionSite>,
-    limit_hit: &mut bool,
-) {
-    if depth >= MAX_CONDITIONAL_DEPTH {
-        if !in_subst {
-            *explicit_name = Some(String::new());
+struct IncludeBuildWalker<'a> {
+    source: &'a str,
+    parsed: &'a ParsedSyntax,
+    line_index: &'a LineIndex,
+    explicit_name: Option<String>,
+    substitutions: Vec<GradleSubstitutionSite>,
+    limit_hit: bool,
+}
+
+impl<'a> IncludeBuildWalker<'a> {
+    fn new(source: &'a str, parsed: &'a ParsedSyntax, line_index: &'a LineIndex) -> Self {
+        Self {
+            source,
+            parsed,
+            line_index,
+            explicit_name: None,
+            substitutions: Vec::new(),
+            limit_hit: false,
         }
-        *limit_hit = true;
-        return;
     }
-    match node.kind() {
-        "assignment" => {
-            let named = semantic_named_children(node);
-            if named.len() >= 2 && node_text(named[0], source).trim() == "name" {
-                if guards.is_empty()
-                    && !owner_err
-                    && !enclosing_has_error(node, parsed)
-                    && kotlin_assignment_is_plain_eq(node, source)
-                    && let StringExpr::Literal(s) =
-                        kotlin_string_literal(unwrap_kotlin_expr(named[1]), source)
-                    && is_valid_gradle_project_name(&s)
-                {
-                    *explicit_name = Some(s);
-                } else {
-                    // Empty sentinel distinguishes invalidated `name = ...` from absent assignment,
-                    // suppressing bogus basename derivation in Phase B without leaking secrets.
-                    *explicit_name = Some(String::new());
-                }
+
+    fn mark_limit_hit(&mut self, in_subst: bool) {
+        if !in_subst {
+            self.explicit_name = Some(String::new());
+        }
+        self.limit_hit = true;
+    }
+
+    fn walk_body(
+        &mut self,
+        container: Node<'_>,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+        in_subst: bool,
+        is_kotlin: bool,
+    ) {
+        if depth >= MAX_CONDITIONAL_DEPTH {
+            self.mark_limit_hit(in_subst);
+            return;
+        }
+        let mut cursor = container.walk();
+        for node in container.children(&mut cursor) {
+            if !node.is_named() {
+                continue;
+            }
+            if is_kotlin {
+                self.walk_kotlin_entry(node, guards, owner_err, depth, in_subst);
+            } else {
+                self.walk_groovy_entry(node, guards, owner_err, depth, in_subst);
             }
         }
-        "if_expression" => {
-            if guards.len() >= MAX_CONDITIONAL_DEPTH {
-                if !in_subst {
-                    *explicit_name = Some(String::new());
-                }
-                *limit_hit = true;
-                return;
-            }
-            let named = semantic_named_children(node);
-            if named.is_empty() {
-                return;
-            }
-            let cond = named[0];
-            let cond_err = owner_err || node_has_error(cond, parsed);
-            if let Some(then_n) = named.get(1) {
-                let mut tg = guards.to_vec();
-                tg.push(if cond_err {
-                    Guard {
-                        expr_span: node_span(cond, line_index),
-                        branch: GuardBranch::Then,
-                        summary: "malformed_condition".to_string(),
-                    }
-                } else {
-                    make_guard(cond, source, line_index, GuardBranch::Then)
-                });
-                extract_kotlin_include_build_entry(
-                    *then_n,
-                    source,
-                    parsed,
-                    line_index,
-                    &tg,
-                    cond_err,
-                    depth + 1,
-                    in_subst,
-                    explicit_name,
-                    substitutions,
-                    limit_hit,
-                );
-            }
-            if let Some(else_n) = named.get(2) {
-                let mut eg = guards.to_vec();
-                eg.push(if cond_err {
-                    Guard {
-                        expr_span: node_span(cond, line_index),
-                        branch: GuardBranch::Else,
-                        summary: "malformed_condition".to_string(),
-                    }
-                } else {
-                    make_guard(cond, source, line_index, GuardBranch::Else)
-                });
-                extract_kotlin_include_build_entry(
-                    *else_n,
-                    source,
-                    parsed,
-                    line_index,
-                    &eg,
-                    cond_err,
-                    depth + 1,
-                    in_subst,
-                    explicit_name,
-                    substitutions,
-                    limit_hit,
-                );
-            }
-        }
-        "when_expression" => {
-            if guards.len() >= MAX_CONDITIONAL_DEPTH {
-                if !in_subst {
-                    *explicit_name = Some(String::new());
-                }
-                *limit_hit = true;
-                return;
-            }
-            let subj_err = owner_err
-                || node
-                    .named_child(0)
-                    .is_some_and(|c| c.kind() != "when_entry" && node_has_error(c, parsed));
-            let mut c = node.walk();
-            for ch in node.children(&mut c) {
-                if ch.kind() == "when_entry" {
-                    let mut wg = guards.to_vec();
-                    let entry_err = subj_err || node_has_error(ch, parsed);
-                    let summary = if entry_err {
-                        "when:malformed_condition".to_string()
-                    } else {
-                        ch.child_by_field_name("condition")
-                            .map(|cc| redact_when_guard_ast(cc, source))
-                            .unwrap_or_else(|| "when:else".to_string())
-                    };
-                    wg.push(Guard {
-                        expr_span: node_span(ch, line_index),
-                        branch: GuardBranch::Then,
-                        summary,
-                    });
-                    if let Some(body) = crate::gradle::convention::find_kotlin_when_entry_body(ch) {
-                        extract_kotlin_include_build_entry(
-                            body,
-                            source,
-                            parsed,
-                            line_index,
-                            &wg,
-                            entry_err,
-                            depth + 1,
-                            in_subst,
-                            explicit_name,
-                            substitutions,
-                            limit_hit,
-                        );
-                    }
-                }
-            }
-        }
-        "call_expression" => {
-            let (callee, args_opt, lambda_opt) = decompose_kotlin_call(node);
-            let Some(callee) = callee else {
-                return;
+    }
+
+    fn record_name_assignment(
+        &mut self,
+        node: Node<'_>,
+        guards: &[Guard],
+        owner_err: bool,
+        is_kotlin: bool,
+    ) {
+        let named = semantic_named_children(node);
+        if named.len() >= 2 && node_text(named[0], self.source).trim() == "name" {
+            let literal = if is_kotlin {
+                kotlin_string_literal(unwrap_kotlin_expr(named[1]), self.source)
+            } else {
+                groovy_string_literal(named[1], self.source)
             };
-            let cname = callee_node_simple_name(callee, source);
-            let has_err = owner_err || enclosing_has_error(node, parsed);
-            if cname == "dependencySubstitution" && is_kotlin_bare(callee) {
-                if let Some(body) = lambda_opt {
-                    extract_kotlin_include_build_body(
-                        body,
-                        source,
-                        parsed,
-                        line_index,
-                        guards,
-                        has_err,
-                        depth + 1,
-                        true,
-                        explicit_name,
-                        substitutions,
-                        limit_hit,
-                    );
-                }
-            } else if cname == "using"
-                && callee.kind() == "navigation_expression"
-                && let Some((recv, _)) = split_kotlin_nav(callee)
+            if guards.is_empty()
+                && !owner_err
+                && !enclosing_has_error(node, self.parsed)
+                && kotlin_assignment_is_plain_eq(node, self.source)
+                && let StringExpr::Literal(s) = literal
+                && is_valid_gradle_project_name(&s)
             {
-                let (rcallee, rargs, _) = decompose_kotlin_call(recv);
-                if rcallee.is_some_and(|rc| {
-                    is_kotlin_bare(rc) && callee_node_simple_name(rc, source) == "substitute"
-                }) {
-                    let module_coord = if has_err {
-                        None
-                    } else {
-                        rargs.and_then(|a| extract_kotlin_module_coord(a, source))
-                    };
-                    let target_project_path = if has_err {
-                        None
-                    } else {
-                        args_opt.and_then(|a| {
-                            kotlin_value_args(a)
-                                .into_iter()
-                                .next()
-                                .and_then(|arg| extract_kotlin_project_call_path(arg, source))
-                        })
-                    };
-                    substitutions.push(GradleSubstitutionSite {
-                        module_coord,
-                        target_project_path,
+                self.explicit_name = Some(s);
+            } else {
+                // Empty sentinel distinguishes invalidated `name = ...` from absent assignment,
+                // suppressing bogus basename derivation in Phase B without leaking secrets.
+                self.explicit_name = Some(String::new());
+            }
+        }
+    }
+
+    fn walk_if_branches(
+        &mut self,
+        node: Node<'_>,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+        in_subst: bool,
+        is_kotlin: bool,
+    ) {
+        if guards.len() >= MAX_CONDITIONAL_DEPTH {
+            self.mark_limit_hit(in_subst);
+            return;
+        }
+        let named = semantic_named_children(node);
+        if named.is_empty() {
+            return;
+        }
+        let cond = named[0];
+        let cond_err = owner_err || node_has_error(cond, self.parsed);
+        for (idx, branch) in [(1, GuardBranch::Then), (2, GuardBranch::Else)] {
+            if let Some(branch_node) = named.get(idx) {
+                let mut bg = guards.to_vec();
+                bg.push(if cond_err {
+                    Guard {
+                        expr_span: node_span(cond, self.line_index),
+                        branch,
+                        summary: "malformed_condition".to_string(),
+                    }
+                } else {
+                    make_guard(cond, self.source, self.line_index, branch)
+                });
+                if is_kotlin {
+                    self.walk_kotlin_entry(*branch_node, &bg, cond_err, depth + 1, in_subst);
+                } else {
+                    self.walk_groovy_entry(*branch_node, &bg, cond_err, depth + 1, in_subst);
+                }
+            }
+        }
+    }
+
+    fn walk_kotlin_entry(
+        &mut self,
+        node: Node<'_>,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+        in_subst: bool,
+    ) {
+        if depth >= MAX_CONDITIONAL_DEPTH {
+            self.mark_limit_hit(in_subst);
+            return;
+        }
+        match node.kind() {
+            "assignment" => self.record_name_assignment(node, guards, owner_err, true),
+            "if_expression" => {
+                self.walk_if_branches(node, guards, owner_err, depth, in_subst, true);
+            }
+            "when_expression" => {
+                if guards.len() >= MAX_CONDITIONAL_DEPTH {
+                    self.mark_limit_hit(in_subst);
+                    return;
+                }
+                let subj_err = owner_err
+                    || node
+                        .named_child(0)
+                        .is_some_and(|c| c.kind() != "when_entry" && node_has_error(c, self.parsed));
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if ch.kind() == "when_entry" {
+                        let mut wg = guards.to_vec();
+                        let entry_err = subj_err || node_has_error(ch, self.parsed);
+                        let summary = if entry_err {
+                            "when:malformed_condition".to_string()
+                        } else {
+                            ch.child_by_field_name("condition")
+                                .map(|cc| redact_when_guard_ast(cc, self.source))
+                                .unwrap_or_else(|| "when:else".to_string())
+                        };
+                        wg.push(Guard {
+                            expr_span: node_span(ch, self.line_index),
+                            branch: GuardBranch::Then,
+                            summary,
+                        });
+                        if let Some(body) =
+                            crate::gradle::convention::find_kotlin_when_entry_body(ch)
+                        {
+                            self.walk_kotlin_entry(body, &wg, entry_err, depth + 1, in_subst);
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                let (callee, args_opt, lambda_opt) = decompose_kotlin_call(node);
+                let Some(callee) = callee else {
+                    return;
+                };
+                let cname = callee_node_simple_name(callee, self.source);
+                let has_err = owner_err || enclosing_has_error(node, self.parsed);
+                if cname == "dependencySubstitution" && is_kotlin_bare(callee) {
+                    if let Some(body) = lambda_opt {
+                        self.walk_body(body, guards, has_err, depth + 1, true, true);
+                    }
+                } else if cname == "using"
+                    && callee.kind() == "navigation_expression"
+                    && let Some((recv, _)) = split_kotlin_nav(callee)
+                {
+                    let (rcallee, rargs, _) = decompose_kotlin_call(recv);
+                    if rcallee.is_some_and(|rc| {
+                        is_kotlin_bare(rc) && callee_node_simple_name(rc, self.source) == "substitute"
+                    }) {
+                        let module_coord = if has_err {
+                            None
+                        } else {
+                            rargs.and_then(|a| extract_kotlin_module_coord(a, self.source))
+                        };
+                        let target_project_path = if has_err {
+                            None
+                        } else {
+                            args_opt.and_then(|a| {
+                                kotlin_value_args(a)
+                                    .into_iter()
+                                    .next()
+                                    .and_then(|arg| extract_kotlin_project_call_path(arg, self.source))
+                            })
+                        };
+                        self.substitutions.push(GradleSubstitutionSite {
+                            module_coord,
+                            target_project_path,
+                            guards: guards.to_vec(),
+                            span: node_span(node, self.line_index),
+                        });
+                    }
+                }
+            }
+            _ => self.walk_body(node, guards, owner_err, depth + 1, in_subst, true),
+        }
+    }
+
+    fn walk_groovy_entry(
+        &mut self,
+        node: Node<'_>,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+        in_subst: bool,
+    ) {
+        if depth >= MAX_CONDITIONAL_DEPTH {
+            self.mark_limit_hit(in_subst);
+            return;
+        }
+        match node.kind() {
+            "assignment_expression" => self.record_name_assignment(node, guards, owner_err, false),
+            "if_statement" => {
+                self.walk_if_branches(node, guards, owner_err, depth, in_subst, false);
+            }
+            "command_chain" | "method_invocation" => {
+                let (recv_opt, name, _args, cl) =
+                    decompose_groovy_call_with_receiver(node, self.source);
+                let has_err = owner_err || enclosing_has_error(node, self.parsed);
+                if name == "dependencySubstitution" && recv_opt.is_none() {
+                    if let Some(body) = cl {
+                        self.walk_body(body, guards, has_err, depth + 1, true, false);
+                    }
+                } else if let Some((coord, proj)) =
+                    parse_groovy_substitute_using_strict(node, self.source)
+                {
+                    self.substitutions.push(GradleSubstitutionSite {
+                        module_coord: if has_err { None } else { coord },
+                        target_project_path: if has_err { None } else { proj },
                         guards: guards.to_vec(),
-                        span: node_span(node, line_index),
+                        span: node_span(node, self.line_index),
                     });
                 }
             }
+            _ => self.walk_body(node, guards, owner_err, depth + 1, in_subst, false),
         }
-        _ => extract_kotlin_include_build_body(
-            node,
-            source,
-            parsed,
-            line_index,
-            guards,
-            owner_err,
-            depth + 1,
-            in_subst,
-            explicit_name,
-            substitutions,
-            limit_hit,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_kotlin_include_build_body(
-    container: Node<'_>,
-    source: &str,
-    parsed: &ParsedSyntax,
-    line_index: &LineIndex,
-    guards: &[Guard],
-    owner_err: bool,
-    depth: usize,
-    in_subst: bool,
-    explicit_name: &mut Option<String>,
-    substitutions: &mut Vec<GradleSubstitutionSite>,
-    limit_hit: &mut bool,
-) {
-    if depth >= MAX_CONDITIONAL_DEPTH {
-        if !in_subst {
-            *explicit_name = Some(String::new());
-        }
-        *limit_hit = true;
-        return;
-    }
-    let mut cursor = container.walk();
-    for node in container.children(&mut cursor) {
-        if !node.is_named() {
-            continue;
-        }
-        extract_kotlin_include_build_entry(
-            node,
-            source,
-            parsed,
-            line_index,
-            guards,
-            owner_err,
-            depth,
-            in_subst,
-            explicit_name,
-            substitutions,
-            limit_hit,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_groovy_include_build_entry(
-    node: Node<'_>,
-    source: &str,
-    parsed: &ParsedSyntax,
-    line_index: &LineIndex,
-    guards: &[Guard],
-    owner_err: bool,
-    depth: usize,
-    in_subst: bool,
-    explicit_name: &mut Option<String>,
-    substitutions: &mut Vec<GradleSubstitutionSite>,
-    limit_hit: &mut bool,
-) {
-    if depth >= MAX_CONDITIONAL_DEPTH {
-        if !in_subst {
-            *explicit_name = Some(String::new());
-        }
-        *limit_hit = true;
-        return;
-    }
-    match node.kind() {
-        "assignment_expression" => {
-            let named = semantic_named_children(node);
-            if named.len() >= 2 && node_text(named[0], source).trim() == "name" {
-                if guards.is_empty()
-                    && !owner_err
-                    && !enclosing_has_error(node, parsed)
-                    && kotlin_assignment_is_plain_eq(node, source)
-                    && let StringExpr::Literal(s) = groovy_string_literal(named[1], source)
-                    && is_valid_gradle_project_name(&s)
-                {
-                    *explicit_name = Some(s);
-                } else {
-                    *explicit_name = Some(String::new());
-                }
-            }
-        }
-        "if_statement" => {
-            if guards.len() >= MAX_CONDITIONAL_DEPTH {
-                if !in_subst {
-                    *explicit_name = Some(String::new());
-                }
-                *limit_hit = true;
-                return;
-            }
-            let named = semantic_named_children(node);
-            if named.is_empty() {
-                return;
-            }
-            let cond = named[0];
-            let cond_err = owner_err || node_has_error(cond, parsed);
-            if let Some(then_n) = named.get(1) {
-                let mut tg = guards.to_vec();
-                tg.push(if cond_err {
-                    Guard {
-                        expr_span: node_span(cond, line_index),
-                        branch: GuardBranch::Then,
-                        summary: "malformed_condition".to_string(),
-                    }
-                } else {
-                    make_guard(cond, source, line_index, GuardBranch::Then)
-                });
-                extract_groovy_include_build_entry(
-                    *then_n,
-                    source,
-                    parsed,
-                    line_index,
-                    &tg,
-                    cond_err,
-                    depth + 1,
-                    in_subst,
-                    explicit_name,
-                    substitutions,
-                    limit_hit,
-                );
-            }
-            if let Some(else_n) = named.get(2) {
-                let mut eg = guards.to_vec();
-                eg.push(if cond_err {
-                    Guard {
-                        expr_span: node_span(cond, line_index),
-                        branch: GuardBranch::Else,
-                        summary: "malformed_condition".to_string(),
-                    }
-                } else {
-                    make_guard(cond, source, line_index, GuardBranch::Else)
-                });
-                extract_groovy_include_build_entry(
-                    *else_n,
-                    source,
-                    parsed,
-                    line_index,
-                    &eg,
-                    cond_err,
-                    depth + 1,
-                    in_subst,
-                    explicit_name,
-                    substitutions,
-                    limit_hit,
-                );
-            }
-        }
-        "command_chain" | "method_invocation" => {
-            let (recv_opt, name, _args, cl) = decompose_groovy_call_with_receiver(node, source);
-            let has_err = owner_err || enclosing_has_error(node, parsed);
-            if name == "dependencySubstitution" && recv_opt.is_none() {
-                if let Some(body) = cl {
-                    extract_groovy_include_build_body(
-                        body,
-                        source,
-                        parsed,
-                        line_index,
-                        guards,
-                        has_err,
-                        depth + 1,
-                        true,
-                        explicit_name,
-                        substitutions,
-                        limit_hit,
-                    );
-                }
-            } else if let Some((coord, proj)) = parse_groovy_substitute_using_strict(node, source)
-            {
-                substitutions.push(GradleSubstitutionSite {
-                    module_coord: if has_err { None } else { coord },
-                    target_project_path: if has_err { None } else { proj },
-                    guards: guards.to_vec(),
-                    span: node_span(node, line_index),
-                });
-            }
-        }
-        _ => extract_groovy_include_build_body(
-            node,
-            source,
-            parsed,
-            line_index,
-            guards,
-            owner_err,
-            depth + 1,
-            in_subst,
-            explicit_name,
-            substitutions,
-            limit_hit,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_groovy_include_build_body(
-    container: Node<'_>,
-    source: &str,
-    parsed: &ParsedSyntax,
-    line_index: &LineIndex,
-    guards: &[Guard],
-    owner_err: bool,
-    depth: usize,
-    in_subst: bool,
-    explicit_name: &mut Option<String>,
-    substitutions: &mut Vec<GradleSubstitutionSite>,
-    limit_hit: &mut bool,
-) {
-    if depth >= MAX_CONDITIONAL_DEPTH {
-        if !in_subst {
-            *explicit_name = Some(String::new());
-        }
-        *limit_hit = true;
-        return;
-    }
-    let mut cursor = container.walk();
-    for node in container.children(&mut cursor) {
-        if !node.is_named() {
-            continue;
-        }
-        extract_groovy_include_build_entry(
-            node,
-            source,
-            parsed,
-            line_index,
-            guards,
-            owner_err,
-            depth,
-            in_subst,
-            explicit_name,
-            substitutions,
-            limit_hit,
-        );
     }
 }
 
