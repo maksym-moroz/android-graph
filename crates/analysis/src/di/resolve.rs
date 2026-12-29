@@ -618,6 +618,15 @@ impl<'a> RepositoryIndex<'a> {
     }
 }
 
+struct BindingExposureMeta<'a> {
+    map_key_info: Option<&'a str>,
+    map_key_fqcn: Option<&'a str>,
+    has_unresolved_ann: bool,
+    is_deferred_callable: bool,
+    koin_scope_reg_val: Option<&'a str>,
+    koin_scope_has_colon: bool,
+}
+
 #[derive(Default)]
 struct FileOwners {
     modules: BTreeMap<String, (DiModuleId, Purpose)>,
@@ -1148,8 +1157,77 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 .insert(req_owner_key.clone(), (impl_id.as_node_id(), b.family));
         }
 
-        let primary_is_heuristic = self.meta.koin_primary_heuristic.contains(&req_owner_key)
-            || self.meta.heuristic_types.contains_key(&req_owner_key);
+        self.emit_binding_exposures(
+            b,
+            &reg_id,
+            &req_owner_key,
+            &lookup,
+            &binding_const_ctx,
+            &BindingExposureMeta {
+                map_key_info: map_key_info.as_deref(),
+                map_key_fqcn: map_key_fqcn_opt.as_deref(),
+                has_unresolved_ann,
+                is_deferred_callable,
+                koin_scope_reg_val: koin_scope_reg_val.as_deref(),
+                koin_scope_has_colon,
+            },
+        );
+
+        if b.binding_kind == "alias"
+            && let Some(ref alias_target) = b.alias_target
+        {
+            let res_alias_t = lookup.resolve_type(alias_target, BindingFamily::Dagger);
+            let alias_q_raw = self
+                .meta
+                .dagger_alias_qualifiers
+                .get(&req_owner_key)
+                .map(|s| s.as_str());
+            let res_alias_q = lookup.qualifier(alias_q_raw, &reg_id, &binding_const_ctx);
+            let qk = res_alias_q.qualifier.qualifier_key();
+            let alias_assessment = combine_knowledge(
+                (
+                    res_alias_t.knowledge,
+                    res_alias_t.reason_code,
+                    res_alias_t.reason_detail.clone(),
+                ),
+                (
+                    res_alias_q.knowledge,
+                    res_alias_q.reason_code,
+                    res_alias_q.reason_detail.clone(),
+                ),
+            );
+            let target_svc_id = self.graph.record_service(
+                BindingFamily::Dagger,
+                alias_target,
+                &res_alias_t,
+                &qk,
+                alias_assessment.clone(),
+                ev.clone(),
+            );
+            self.graph.record_edge(
+                "aliases",
+                (reg_id.as_node_id(), target_svc_id.as_node_id()),
+                "",
+                alias_assessment,
+                json!({"alias_target": alias_target}),
+                ev,
+            );
+        }
+    }
+
+    fn emit_binding_exposures(
+        &mut self,
+        b: &crate::model::di::DiRawBindingFact,
+        reg_id: &DiRegistrationId,
+        req_owner_key: &str,
+        lookup: &Lookup<'_, 'facts>,
+        binding_const_ctx: &ConstLookupCtx<'_>,
+        exp_meta: &BindingExposureMeta<'_>,
+    ) {
+        let pkg = self.pkg();
+        let sym = &self.index.symbols;
+        let primary_is_heuristic = self.meta.koin_primary_heuristic.contains(req_owner_key)
+            || self.meta.heuristic_types.contains_key(req_owner_key);
         let is_common_main = self.owner.source_set == "commonMain";
 
         for (exp_idx, exp) in b.exposures.iter().enumerate() {
@@ -1160,8 +1238,8 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     Some("elements_into_set") => exp.declared_type.clone(),
                     Some("into_map") => {
                         if let Some(kt) = resolve_map_key_type(
-                            map_key_info.as_deref(),
-                            map_key_fqcn_opt.as_deref(),
+                            exp_meta.map_key_info,
+                            exp_meta.map_key_fqcn,
                             pkg,
                             &self.facts.imports,
                             sym,
@@ -1187,7 +1265,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 && self
                     .meta
                     .vararg_params
-                    .contains(&(req_owner_key.clone(), String::new()))
+                    .contains(&(req_owner_key.to_string(), String::new()))
                 && !is_nullable_type_or_alias(
                     &raw_type,
                     pkg,
@@ -1208,12 +1286,12 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             if exp.is_primary && primary_is_heuristic && res_t.knowledge != Knowledge::Unresolved {
                 res_t.knowledge = Knowledge::Heuristic;
                 if res_t.reason_code.is_none() {
-                    res_t.reason_code = Some(if is_deferred_callable {
+                    res_t.reason_code = Some(if exp_meta.is_deferred_callable {
                         ReasonCode::UnsupportedExpression
                     } else {
                         ReasonCode::AmbiguousBinding
                     });
-                    res_t.reason_detail = sanitize_reason_detail(if is_deferred_callable {
+                    res_t.reason_detail = sanitize_reason_detail(if exp_meta.is_deferred_callable {
                         "callable_ref_primary_heuristic"
                     } else {
                         "inferred_primary_type"
@@ -1221,7 +1299,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 }
             }
 
-            let res_q = lookup.qualifier(exp.raw_qualifier.as_deref(), &reg_id, &binding_const_ctx);
+            let res_q = lookup.qualifier(exp.raw_qualifier.as_deref(), reg_id, binding_const_ctx);
             let qual_key = res_q.qualifier.qualifier_key();
 
             let exp_ev = Evidence {
@@ -1234,7 +1312,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 },
             };
 
-            let exp_assessment = if has_unresolved_ann {
+            let exp_assessment = if exp_meta.has_unresolved_ann {
                 (
                     Knowledge::Unresolved,
                     Some(ReasonCode::UnresolvedSymbol),
@@ -1262,8 +1340,8 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     res_t.classifier_fqcn.as_deref(),
                     res_q.registry_value.as_deref(),
                     res_q.registry_has_colon,
-                    koin_scope_reg_val.as_deref(),
-                    koin_scope_has_colon,
+                    exp_meta.koin_scope_reg_val,
+                    exp_meta.koin_scope_has_colon,
                     sym,
                 )
             } else {
@@ -1318,47 +1396,6 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     declared_type: raw_type,
                     declared_qualifier: res_q.qualifier,
                 },
-            );
-        }
-
-        if b.binding_kind == "alias"
-            && let Some(ref alias_target) = b.alias_target
-        {
-            let res_alias_t = lookup.resolve_type(alias_target, BindingFamily::Dagger);
-            let alias_q_raw = self
-                .meta
-                .dagger_alias_qualifiers
-                .get(&req_owner_key)
-                .map(|s| s.as_str());
-            let res_alias_q = lookup.qualifier(alias_q_raw, &reg_id, &binding_const_ctx);
-            let qk = res_alias_q.qualifier.qualifier_key();
-            let alias_assessment = combine_knowledge(
-                (
-                    res_alias_t.knowledge,
-                    res_alias_t.reason_code,
-                    res_alias_t.reason_detail.clone(),
-                ),
-                (
-                    res_alias_q.knowledge,
-                    res_alias_q.reason_code,
-                    res_alias_q.reason_detail.clone(),
-                ),
-            );
-            let target_svc_id = self.graph.record_service(
-                BindingFamily::Dagger,
-                alias_target,
-                &res_alias_t,
-                &qk,
-                alias_assessment.clone(),
-                ev.clone(),
-            );
-            self.graph.record_edge(
-                "aliases",
-                (reg_id.as_node_id(), target_svc_id.as_node_id()),
-                "",
-                alias_assessment,
-                json!({"alias_target": alias_target}),
-                ev,
             );
         }
     }
