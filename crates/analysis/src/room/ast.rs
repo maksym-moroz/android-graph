@@ -164,6 +164,7 @@ pub struct RoomAstBundle {
     pub dtos: Vec<DtoFact>,
     /// Map `(dao_fqn, method_name, param_types)` -> unwrapped return type FQN candidate.
     pub dao_return_types: BTreeMap<(String, String, Vec<String>), String>,
+    pub unsupported_auto_migration_spans: Vec<Span>,
     pub has_syntax_errors: bool,
 }
 
@@ -189,6 +190,7 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
         dtos: Vec::new(),
         dao_return_types: BTreeMap::new(),
         dao_unwrapped_return_failed: BTreeSet::new(),
+        unsupported_auto_migration_spans: Vec::new(),
     };
 
     ctx.collect_header(root);
@@ -263,6 +265,7 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
         views: ctx.views,
         dtos: ctx.dtos,
         dao_return_types: ctx.dao_return_types,
+        unsupported_auto_migration_spans: ctx.unsupported_auto_migration_spans,
         has_syntax_errors: syntax.has_errors(),
     }
 }
@@ -793,6 +796,7 @@ struct ExtractCtx<'a> {
     dtos: Vec<DtoFact>,
     dao_return_types: BTreeMap<(String, String, Vec<String>), String>,
     dao_unwrapped_return_failed: BTreeSet<(String, String, Vec<String>)>,
+    unsupported_auto_migration_spans: Vec<Span>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -1196,7 +1200,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn parse_auto_migrations(
-        &self,
+        &mut self,
         raw: &str,
         span: Span,
         type_params: &BTreeSet<String>,
@@ -1211,12 +1215,17 @@ impl<'a> ExtractCtx<'a> {
             }
             let from = find_kv_in_call(&call_inner, "from").and_then(|v| v.parse::<i32>().ok());
             let to = find_kv_in_call(&call_inner, "to").and_then(|v| v.parse::<i32>().ok());
-            let spec = find_kv_in_call(&call_inner, "spec")
-                .and_then(|v| extract_single_class_ref(&v))
+            let spec_raw = find_kv_in_call(&call_inner, "spec");
+            let spec = spec_raw
+                .as_deref()
+                .and_then(extract_single_class_ref)
                 .map(|r| {
                     self.imports
                         .resolve_spec_ref(&r, &self.package, &self.local_types, type_params)
                 });
+            if from.is_none() || to.is_none() || (spec_raw.is_some() && spec.is_none()) {
+                self.unsupported_auto_migration_spans.push(span);
+            }
             if let (Some(f), Some(t)) = (from, to) {
                 out.push((f, t, spec, span));
             }

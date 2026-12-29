@@ -579,14 +579,7 @@ fn validate_history_semantic_consistency(
             .filter(|e| e.db_id.as_ref() == Some(db_id))
             .cloned()
             .collect(),
-        None if rp.histories.len() == 1 => rp.auto_migration_evidence.clone(),
-        None if rp.auto_migration_evidence.is_empty() => Vec::new(),
-        None => {
-            return Err(StoreError::CorruptIndex(
-                "cannot assign auto_migration_evidence across multiple histories without db_id"
-                    .to_string(),
-            ));
-        }
+        None => Vec::new(),
     };
     let actual_migrations: Vec<analysis::model::room::AutoMigrationEvidence> =
         match val.get("auto_migration_evidence") {

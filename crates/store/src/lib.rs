@@ -4770,4 +4770,61 @@ object DbModule {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b6_room_diff_rejects_non_positive_versions_and_allows_downgrade_direction() {
+        let dir = temp_dir("b6-room-ver");
+        let db = dir.join("graph.sqlite");
+        let mut we = open_writer(&db, "/repo").unwrap();
+        let plan = PublicationPlan {
+            baseline: None,
+            canonical_analysis_root: "/repo".to_string(),
+            resolution_options_hash: [0u8; 32],
+            input_manifest_digest: [1u8; 32],
+            root_project_name: Some("Demo".to_string()),
+            settings_path: None,
+            git_commit: None,
+            git_dirty: None,
+            upserted_files: Vec::new(),
+            removed_files: Vec::new(),
+            affected_domains: vec![
+                empty_domain(DomainKind::Gradle, [1u8; 32]),
+                empty_domain(DomainKind::Room, [2u8; 32]),
+                empty_domain(DomainKind::Manifest, [3u8; 32]),
+                empty_domain(DomainKind::Di, [4u8; 32]),
+            ],
+        };
+        publish(&mut we, &plan, || Ok(())).unwrap();
+        drop(we);
+
+        let qe = QueryEngine::open(&db, "/repo", false).unwrap();
+        for (fv, tv) in [(0, 1), (1, 0), (-1, 2)] {
+            let err = qe
+                .load_room_diff_inputs(&RoomDiffQueryRequest {
+                    history_id: None,
+                    export_root: None,
+                    database_fqn: None,
+                    from_version: Some(fv),
+                    to_version: Some(tv),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, QueryError::InvalidInput(_)),
+                "expected InvalidInput for ({fv}, {tv}), got {err:?}"
+            );
+        }
+        // `from > to` remains a valid selector direction.
+        let ok = qe
+            .load_room_diff_inputs(&RoomDiffQueryRequest {
+                history_id: None,
+                export_root: None,
+                database_fqn: None,
+                from_version: Some(2),
+                to_version: Some(1),
+            })
+            .unwrap();
+        assert!(matches!(ok.selection, RoomSelection::NoExports));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

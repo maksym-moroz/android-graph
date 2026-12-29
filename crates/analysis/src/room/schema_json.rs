@@ -467,6 +467,13 @@ fn parse_index(
     })
 }
 
+fn is_valid_fk_action(action: &str) -> bool {
+    matches!(
+        action.to_ascii_uppercase().as_str(),
+        "NO ACTION" | "RESTRICT" | "SET NULL" | "SET DEFAULT" | "CASCADE"
+    )
+}
+
 fn parse_foreign_key(
     table_name: &str,
     obj: &Map<String, Value>,
@@ -481,11 +488,13 @@ fn parse_foreign_key(
     let on_delete = obj
         .get("onDelete")
         .and_then(Value::as_str)
+        .filter(|s| is_valid_fk_action(s))
         .ok_or("missing_or_invalid_fk_on_delete")?
         .to_string();
     let on_update = obj
         .get("onUpdate")
         .and_then(Value::as_str)
+        .filter(|s| is_valid_fk_action(s))
         .ok_or("missing_or_invalid_fk_on_update")?
         .to_string();
     let columns = obj
@@ -521,9 +530,9 @@ fn parse_foreign_key(
     let endpoint = format!(
         "{}({})->{}({}):{}:{}:{}",
         table_name,
-        columns.join(","),
+        serde_json::to_string(&columns).unwrap_or_default(),
         to_table_name,
-        ref_columns.join(","),
+        serde_json::to_string(&ref_columns).unwrap_or_default(),
         on_delete.to_ascii_uppercase(),
         on_update.to_ascii_uppercase(),
         is_deferrable.as_str()

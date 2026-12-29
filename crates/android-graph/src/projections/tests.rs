@@ -1610,3 +1610,74 @@ listOf(":extra").forEach { include(it) }
     let expl_ext = gradle::emit(&expl_ctx, &repo).unwrap();
     assert_eq!(expl_ext.metadata["coverage"], "partial");
 }
+
+#[test]
+fn b6_room_pinned_empty_fails_conventional_dir_corrupt_fails_and_missing_diag_forwarded() {
+    let tmp = TempDir::new("b6-room-proj");
+    tmp.write("settings.gradle.kts", "include(\":app\")\n");
+    tmp.write("app/build.gradle.kts", "");
+    tmp.write(
+        "app/src/main/java/com/example/AppDb.kt",
+        r#"
+        package com.example
+        import androidx.room.Database
+        @Database(entities = [], version = 1, exportSchema = true)
+        abstract class AppDb
+        "#,
+    );
+    let files = write_files_list(
+        &tmp,
+        "_files.json",
+        &[
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/java/com/example/AppDb.kt",
+        ],
+    );
+    // Unpinned empty repo succeeds and forwards MissingRoomSchema into metadata.unresolved.
+    let unpinned_ctx = ProjectionsContext::from_request(
+        make_request(tmp.path(), &files, "", None, None, json!({}), None),
+        &default_opts(ExtractorKind::RoomSchema),
+    )
+    .unwrap();
+    let repo = unpinned_ctx.extract_repository().unwrap();
+    let unpinned = room::emit(&unpinned_ctx, &repo).unwrap();
+    assert_eq!(unpinned.presence, Presence::Present);
+    assert!(unpinned.entities.is_empty());
+    assert!(
+        unpinned.metadata["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["code"] == "MISSING_ROOM_SCHEMA"),
+        "expected missing_room_schema in unresolved metadata, got {:?}",
+        unpinned.metadata["unresolved"]
+    );
+
+    // Pinned version on empty histories fails loudly instead of returning empty_present.
+    let pinned_ctx = ProjectionsContext::from_request(
+        make_request(tmp.path(), &files, "", None, None, json!({"version": 1}), None),
+        &default_opts(ExtractorKind::RoomSchema),
+    )
+    .unwrap();
+    assert!(room::emit(&pinned_ctx, &repo).is_err());
+
+    // Corrupt numeric JSON inside conventional `app/schemas/com.example.AppDb/1.json` fails loudly.
+    tmp.write("app/schemas/com.example.AppDb/1.json", "{ broken");
+    let files_corrupt = write_files_list(
+        &tmp,
+        "_files_corrupt.json",
+        &[
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/schemas/com.example.AppDb/1.json",
+        ],
+    );
+    let corrupt_ctx = ProjectionsContext::from_request(
+        make_request(tmp.path(), &files_corrupt, "", None, None, json!({}), None),
+        &default_opts(ExtractorKind::RoomSchema),
+    )
+    .unwrap();
+    let repo_corrupt = corrupt_ctx.extract_repository().unwrap();
+    assert!(room::emit(&corrupt_ctx, &repo_corrupt).is_err());
+}

@@ -1547,6 +1547,11 @@ impl QueryEngine {
                 "specify both from_version and to_version, or neither".to_string(),
             ));
         }
+        if req.from_version.is_some_and(|v| v < 1) || req.to_version.is_some_and(|v| v < 1) {
+            return Err(QueryError::InvalidInput(
+                "from_version and to_version must be integers >= 1".to_string(),
+            ));
+        }
 
         self.with_read_tx(|conn, meta| {
             // Find matching Room schema histories.
