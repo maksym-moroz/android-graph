@@ -1,8 +1,8 @@
 //! Read-only stdio JSON-RPC 2.0 MCP server (`rmcp = "=3.17.0"`).
 
-pub mod server;
-pub mod tools;
-pub mod wire;
+mod server;
+mod tools;
+mod wire;
 
 #[cfg(test)]
 mod tests;

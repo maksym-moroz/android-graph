@@ -1,16 +1,16 @@
 //! `android-graph` unified CLI binary entrypoint.
 
-pub mod cli;
-pub mod diff;
-pub mod doctor;
-pub mod freshness;
-pub mod indexer;
-pub mod mcp;
-pub mod projections;
-pub mod query_cli;
-pub mod room_query;
-pub mod source;
-pub mod types;
+mod cli;
+mod diff;
+mod doctor;
+mod freshness;
+mod indexer;
+mod mcp;
+mod projections;
+mod query_cli;
+mod room_query;
+mod source;
+mod types;
 
 use std::io::Write;
 

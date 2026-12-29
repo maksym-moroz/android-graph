@@ -119,13 +119,6 @@ impl DiBindingVariant {
         }
     }
 
-    pub const fn koin_scope_kind_str(&self) -> Option<&'static str> {
-        match self {
-            Self::Dagger { .. } => None,
-            Self::Koin { koin_scope, .. } => Some(koin_scope.kind_str()),
-        }
-    }
-
     pub const fn source_order(&self) -> Option<u32> {
         match self {
             Self::Dagger { .. } => None,

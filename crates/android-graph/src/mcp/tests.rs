@@ -585,7 +585,6 @@ async fn recv_eof(reader: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) {
 }
 
 struct DuplexHarness {
-    server: AndroidGraphMcpServer,
     reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     handle: tokio::task::JoinHandle<Result<QuitReason, String>>,
@@ -596,7 +595,6 @@ fn spawn_duplex_server(repo_dir: &Path, db_path: &Path) -> DuplexHarness {
     let canonical_root = canonical_root_path.to_str().unwrap().to_string();
     let server =
         AndroidGraphMcpServer::new(canonical_root_path, canonical_root, db_path.to_path_buf());
-    let server_clone = server.clone();
 
     let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
     let (client_read, client_write) = tokio::io::split(client_stream);
@@ -606,7 +604,7 @@ fn spawn_duplex_server(repo_dir: &Path, db_path: &Path) -> DuplexHarness {
         let inner = AsyncRwTransport::new_server(server_read, server_write)
             .with_max_line_length(MAX_REQUEST_LINE_BYTES);
         let transport = BoundedTransport::new(inner);
-        match serve_server(server_clone, transport).await {
+        match serve_server(server, transport).await {
             Ok(running) => running.waiting().await.map_err(|e| e.to_string()),
             Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {
                 Ok(QuitReason::Closed)
@@ -615,7 +613,6 @@ fn spawn_duplex_server(repo_dir: &Path, db_path: &Path) -> DuplexHarness {
         }
     });
     DuplexHarness {
-        server,
         reader: BufReader::new(client_read),
         writer: client_write,
         handle,
@@ -1360,7 +1357,7 @@ fn in_flight_eof_drain_does_not_panic() {
         .unwrap();
 
     rt.block_on(async {
-        let DuplexHarness { server: srv, reader: mut r, writer: mut w, handle } =
+        let DuplexHarness { reader: mut r, writer: mut w, handle } =
             spawn_duplex_server(&dir, &db);
         send_json_line(
             &mut w,
@@ -1378,25 +1375,21 @@ fn in_flight_eof_drain_does_not_panic() {
         .await;
         let _ = recv_json_line(&mut r).await;
 
-        let sem = srv.query_permits();
-        let held = sem.acquire_many(MAX_CONCURRENT_QUERIES as u32).await.unwrap();
-
-        // Best-effort EOF smoke test while all permits are held and a query has been dispatched
-        // (deterministic permit-blocked cancellation is covered directly in acquire_query_permit test).
-        send_json_line(
-            &mut w,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": { "name": "module_blast_radius", "arguments": { "target": ":core" } }
-            }),
-        )
-        .await;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Flood past MAX_CONCURRENT_QUERIES over the real transport, then drop both halves.
+        for id in 2..=(MAX_CONCURRENT_QUERIES as i64 + 3) {
+            send_json_line(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "module_blast_radius", "arguments": { "target": ":core" } }
+                }),
+            )
+            .await;
+        }
         drop(w);
         drop(r);
-        drop(held);
         assert_clean_quit(handle.await);
     });
 

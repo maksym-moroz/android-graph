@@ -492,22 +492,6 @@ pub fn install_schema_in_tx(conn: &Connection) -> Result<(), StoreError> {
         .map_err(map_sqlite_error)
 }
 
-/// Installs the complete schema in a standalone `BEGIN IMMEDIATE ... COMMIT` transaction.
-pub fn install_schema_atomic(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(map_sqlite_error)?;
-    match install_schema_in_tx(conn) {
-        Ok(()) => conn.execute_batch("COMMIT;").map_err(|e| {
-            let _ = conn.execute_batch("ROLLBACK;");
-            map_sqlite_error(e)
-        }),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
-}
-
 /// Validates SQLite runtime version >= `3.51.3`.
 pub fn check_sqlite_version(conn: &Connection) -> Result<(), StoreError> {
     let version: String = conn

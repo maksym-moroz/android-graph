@@ -1,12 +1,12 @@
 //! Canonical SQLite storage, codec, lowering, digest, diff, and read-only query engine.
 
-pub mod codec;
+mod codec;
 pub mod diff;
-pub mod digest;
+mod digest;
 pub mod index;
-pub mod lower;
+mod lower;
 pub mod query;
-pub mod schema;
+mod schema;
 
 use std::collections::BTreeMap;
 

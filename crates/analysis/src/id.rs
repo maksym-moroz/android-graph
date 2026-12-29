@@ -516,14 +516,6 @@ impl RoomColumnId {
             pct_enc(&sqlite_ident_fold(column_name))
         ))
     }
-
-    pub fn for_view(view_id: &RoomViewId, column_name: &str) -> Self {
-        Self(format!(
-            "room.column:{}/{}",
-            pct_enc(view_id.as_str()),
-            pct_enc(&sqlite_ident_fold(column_name))
-        ))
-    }
 }
 
 impl RoomIndexId {

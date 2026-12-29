@@ -150,7 +150,7 @@ pub struct IndexedPage<T> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DecodedCursor {
+pub(crate) struct DecodedCursor {
     pub v: u32,
     pub snapshot: SnapshotIdentity,
     pub query_semantics_version: u32,
@@ -182,7 +182,7 @@ pub fn encode_cursor(
 
 /// Structurally decodes a cursor token; callers must also call [`validate_cursor_binding`]
 /// inside the read transaction against the active snapshot, query parameters, and SQLite storage classes.
-pub fn decode_cursor(raw: &str) -> Result<DecodedCursor, QueryError> {
+pub(crate) fn decode_cursor(raw: &str) -> Result<DecodedCursor, QueryError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| QueryError::InvalidCursor)?;
@@ -201,7 +201,7 @@ pub fn decode_cursor(raw: &str) -> Result<DecodedCursor, QueryError> {
 
 /// Validates snapshot identity, semantics version, tool, effective params hash, budget key,
 /// and exact per-slot SQLite storage classes inside the active read transaction.
-pub fn validate_cursor_binding(
+pub(crate) fn validate_cursor_binding(
     decoded: &DecodedCursor,
     expected_snapshot: &SnapshotIdentity,
     expected_tool: &str,

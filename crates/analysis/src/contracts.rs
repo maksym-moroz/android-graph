@@ -208,7 +208,7 @@ impl IntrinsicFile {
 /// Return envelope for Phase A extractors so non-tree-sitter parsers (XML, TOML, JSON)
 /// report recoverable status and file diagnostics without aborting extraction.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExtractionOutput<T> {
+pub(crate) struct ExtractionOutput<T> {
     pub facts: T,
     pub parse_status: ParseStatus,
     pub diagnostics: Vec<Diagnostic>,
@@ -225,14 +225,14 @@ impl<T> ExtractionOutput<T> {
 }
 
 /// Syntax parse outcome paired with [`ParserKind`].
-pub enum SyntaxInput<'a> {
+pub(crate) enum SyntaxInput<'a> {
     NotApplicable,
     Parsed(&'a ParsedSyntax),
     ParseFailed,
 }
 
 /// Validated Phase A extraction input enforcing `grammar_for(kind) <-> SyntaxInput`.
-pub struct ExtractionInput<'a> {
+pub(crate) struct ExtractionInput<'a> {
     source: SourceFile<'a>,
     kind: ParserKind,
     syntax: SyntaxInput<'a>,
@@ -462,47 +462,6 @@ impl NodeRecord {
             semantic_json,
             semantic_hash,
             evidence,
-        })
-    }
-
-    /// Constructs a synthetic global `Unresolved` node restricted to the closed [`GlobalDiagnosticKind`] allowlist.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_global_unresolved<T: Serialize>(
-        id: NodeId,
-        domain: DomainKind,
-        kind: impl Into<String>,
-        label: impl Into<String>,
-        global_kind: GlobalDiagnosticKind,
-        reason_code: ReasonCode,
-        reason_detail: Option<String>,
-        semantic: &T,
-    ) -> Result<Self, AnalysisError> {
-        validate_reason_detail(reason_detail.as_deref())?;
-        let kind = kind.into();
-        let label = label.into();
-        let semantic_json = canonical_json_object_string(semantic)?;
-        let semantic_hash = compute_semantic_hash(
-            "node",
-            &kind,
-            id.as_str(),
-            None,
-            &label,
-            &semantic_json,
-            Knowledge::Unresolved,
-            Some(reason_code),
-        );
-        Ok(Self {
-            id,
-            domain,
-            kind,
-            label,
-            knowledge: Knowledge::Unresolved,
-            reason_code: Some(reason_code),
-            reason_detail,
-            global_kind: Some(global_kind),
-            semantic_json,
-            semantic_hash,
-            evidence: Vec::new(),
         })
     }
 

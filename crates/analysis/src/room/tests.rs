@@ -10,7 +10,7 @@ use crate::model::room::{
     RoomJsonCandidate, RoomSchemaSnapshot, RoomTable,
 };
 use crate::provenance::{Evidence, ReasonCode, Span};
-use crate::room::ast::{extract_room_ast, resolve_dao_dto_accesses};
+use crate::room::ast::extract_room_ast;
 use crate::room::dao_sql::analyze_sql;
 use crate::room::diff::diff_snapshots;
 use crate::room::resolve;
@@ -997,13 +997,7 @@ fn ast_extracts_dao_relation_junction_and_automigration_spec() {
         }
     "#;
     let cp = parse_source(cyclic_kt, SyntaxGrammar::Kotlin).unwrap();
-    let mut cb = extract_room_ast(cyclic_kt, &cp);
-    resolve_dao_dto_accesses(
-        &mut cb.facts.daos,
-        &cb.dao_return_types,
-        &cb.dtos,
-        &BTreeMap::new(),
-    );
+    let cb = extract_room_ast(cyclic_kt, &cp);
     assert!(cb.facts.daos[0].methods[0].incomplete_coverage);
 }
 
@@ -2859,4 +2853,89 @@ fn b6_conventional_dir_fk_validation_endpoint_and_auto_migration_diag() {
     let out_unbound = resolve([0u8; 32], &[(&hist_intr, hist_intr.facts.room.as_ref().unwrap())], &inv, &GradleContextFacts::empty(), &ResolutionOptions::v1_default());
     let sem: serde_json::Value = serde_json::from_str(out_unbound.nodes.iter().find(|n| n.kind() == "room_history").unwrap().semantic_json()).unwrap();
     assert_eq!(sem["auto_migration_evidence"], serde_json::json!([]));
+}
+
+#[test]
+fn hostile_room_deep_cte_and_recursive_union_sql_no_stack_overflow_or_hang() {
+    let mut cte_sql = String::from(
+        "WITH RECURSIVE c0(x) AS (SELECT id FROM seed_table UNION ALL SELECT x + 1 FROM c0 WHERE x < 5)",
+    );
+    for i in 1..=50 {
+        cte_sql.push_str(&format!(", c{i}(x) AS (SELECT x FROM c{})", i - 1));
+    }
+    cte_sql.push_str(" SELECT x FROM c50");
+
+    let res_cte = analyze_sql(&cte_sql);
+    assert_eq!(
+        res_cte.accesses,
+        vec![(RoomAccessKind::SqlRead, "seed_table".to_string())],
+        "expected exact physical read of seed_table with no synthetic CTE reads"
+    );
+
+    let cyclic_sql = "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a";
+    let res_cyc = analyze_sql(cyclic_sql);
+    assert!(
+        res_cyc.incomplete_coverage,
+        "cyclic CTE must mark incomplete_coverage"
+    );
+
+    // Shallow control succeeds with exact physical read; deep nesting either finds real_tbl or sets incomplete_coverage.
+    let shallow_sql = format!(
+        "{}SELECT id FROM real_tbl{}",
+        "SELECT * FROM (".repeat(5),
+        ")".repeat(5)
+    );
+    let res_shallow = analyze_sql(&shallow_sql);
+    assert_eq!(
+        res_shallow.accesses,
+        vec![(RoomAccessKind::SqlRead, "real_tbl".to_string())]
+    );
+    assert!(!res_shallow.incomplete_coverage);
+
+    let deep_sql = format!(
+        "{}SELECT id FROM real_tbl{}",
+        "SELECT * FROM (".repeat(60),
+        ")".repeat(60)
+    );
+    let res_deep = analyze_sql(&deep_sql);
+    assert!(
+        res_deep.accesses == vec![(RoomAccessKind::SqlRead, "real_tbl".to_string())]
+            || (res_deep.accesses.is_empty() && res_deep.incomplete_coverage),
+        "deep nested SQL produced unexpected accesses: {res_deep:?}"
+    );
+}
+
+#[test]
+fn sql_cte_shadowing_preserves_qualified_physical_reads() {
+    let sql = "WITH t AS (SELECT id FROM seed_table) SELECT t.id FROM t JOIN main.t AS physical ON physical.id = t.id";
+    let res = analyze_sql(sql);
+    let reads: std::collections::BTreeSet<&str> = res
+        .accesses
+        .iter()
+        .filter(|(k, _)| *k == RoomAccessKind::SqlRead)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    assert_eq!(
+        reads,
+        std::collections::BTreeSet::from(["seed_table", "t"]),
+        "res={res:?}"
+    );
+    assert!(!res.incomplete_coverage);
+}
+
+#[test]
+fn sql_multistatement_preserves_accesses_and_marks_incomplete() {
+    let sql = "SELECT id FROM users WHERE name = :u; DELETE FROM audit_log WHERE id = :id";
+    let res = analyze_sql(sql);
+    assert!(res.incomplete_coverage);
+    assert!(
+        res.accesses
+            .contains(&(RoomAccessKind::SqlRead, "users".to_string()))
+    );
+    assert!(
+        res.accesses
+            .contains(&(RoomAccessKind::SqlWrite, "audit_log".to_string()))
+    );
+    assert!(res.bind_params.iter().any(|p| p.contains('u')));
+    assert!(res.bind_params.iter().any(|p| p.contains("id")));
 }

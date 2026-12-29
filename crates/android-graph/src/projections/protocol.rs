@@ -69,6 +69,10 @@ impl Completeness {
 /// Top-level stdin request (`extractor-request/v0.json`).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct ExtractorRequest {
     pub protocol_version: Value,
     pub projection: RequestProjection,
@@ -84,6 +88,10 @@ pub struct ExtractorRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct RequestProjection {
     pub id: String,
     pub definition: Value,
@@ -91,6 +99,10 @@ pub struct RequestProjection {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct RequestRepository {
     pub mode: String,
     #[serde(default)]
@@ -116,6 +128,10 @@ pub struct RequestRepository {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct RequestGitRef {
     pub directory: String,
     pub tree: String,
@@ -135,12 +151,20 @@ pub struct RequestLinkFreeRef {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct RequestCacheRef {
     pub directory: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "fields deserialized to enforce deny_unknown_fields on extractor-request/v0.json"
+)]
 pub struct RequestCapabilities {
     pub trusted: bool,
     pub network: bool,
@@ -776,7 +800,6 @@ impl ProjectionsContext {
             // Scope already enforced literally above before passing to SafeFsReader so characters
             // like `[` or `{` in resolved directory names are never misread as globs.
             scope: None,
-            declared_scope: declared_scope_raw.clone(),
         })
         .map_err(source_io_to_failure)?;
 
@@ -1289,28 +1312,6 @@ fn matches_glob_scope(gs: &GlobSet, raw_patterns: Option<&[String]>, repo_path: 
         }
     }
     false
-}
-
-/// Rebases a repository-relative path to be relative to `project` (using `../` when outside `project`).
-#[cfg(test)]
-pub fn to_project_relative(repo_path: &RepoPath, project: &RepoPath) -> String {
-    if project.is_root() {
-        return repo_path.as_str().to_string();
-    }
-    let p_segs: Vec<&str> = project.segments().collect();
-    let f_segs: Vec<&str> = repo_path.segments().collect();
-    let mut common = 0usize;
-    while common < p_segs.len() && common < f_segs.len() && p_segs[common] == f_segs[common] {
-        common += 1;
-    }
-    let mut parts = Vec::with_capacity((p_segs.len() - common) + (f_segs.len() - common));
-    parts.extend(std::iter::repeat_n("..", p_segs.len() - common));
-    parts.extend_from_slice(&f_segs[common..]);
-    if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join("/")
-    }
 }
 
 pub fn cap_warnings(mut warnings: Vec<WireDiagnostic>) -> Vec<WireDiagnostic> {

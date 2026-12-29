@@ -26,6 +26,7 @@ const MAX_SOURCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum SourceIoError {
     #[error("unsupported platform for symlink-safe standalone repository access")]
+    #[cfg_attr(unix, expect(dead_code, reason = "constructed on non-Unix targets"))]
     UnsupportedPlatform,
     #[error("repository root is missing or inaccessible")]
     RootInaccessible,
@@ -89,8 +90,6 @@ pub struct ProjectionInputs {
     pub build_outputs: Vec<RepoPath>,
     /// Resolved scope globs governing file access (`None` = unrestricted, `Some([])` = empty).
     pub scope: Option<Vec<String>>,
-    /// Original declared scope globs (governs absent vs out-of-scope subject reporting).
-    pub declared_scope: Option<Vec<String>>,
 }
 
 /// Output of initial discovery preserving both discovered files and observed symlink resolutions/errors.
@@ -115,7 +114,6 @@ enum Policy {
     Projections {
         allowed_files: BTreeSet<RepoPath>,
         scope: Option<GlobSet>,
-        declared_scope: Option<Vec<String>>,
     },
 }
 
@@ -263,6 +261,7 @@ impl ExcludeMatcher {
 
 /// Safe repository reader bound to a physical root handle (Unix) or `linkFree` directory (Windows).
 pub struct SafeFsReader {
+    #[cfg_attr(unix, expect(dead_code, reason = "read on non-Unix linkFree targets"))]
     canonical_root: PathBuf,
     policy: Policy,
     #[cfg(unix)]
@@ -342,22 +341,10 @@ impl SafeFsReader {
             policy: Policy::Projections {
                 allowed_files,
                 scope,
-                declared_scope: inputs.declared_scope,
             },
             #[cfg(unix)]
             root_fd,
         })
-    }
-
-    pub fn canonical_root(&self) -> &Path {
-        &self.canonical_root
-    }
-
-    pub fn declared_scope(&self) -> Option<&[String]> {
-        match &self.policy {
-            Policy::Projections { declared_scope, .. } => declared_scope.as_deref(),
-            Policy::Index { .. } => None,
-        }
     }
 
     /// Performs initial discovery returning BOTH discovered files AND all observed resolutions
@@ -2092,21 +2079,6 @@ mod unix_impl {
         names.sort();
         Ok(names)
     }
-
-    #[cfg(test)]
-    pub(super) fn resolve_logical_for_test(
-        root_fd: &OwnedFd,
-        rel: &RepoPath,
-        require_dir: bool,
-    ) -> Result<PathResolutionEntry, SourceIoError> {
-        let segs: Vec<String> = rel.segments().map(str::to_string).collect();
-        let h = resolve_tokens(root_fd, rel.as_str(), segs, require_dir, true, false)?;
-        Ok(PathResolutionEntry {
-            logical_path: rel.clone(),
-            resolved_path: h.resolved_path,
-            outcome: h.outcome,
-        })
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -2297,11 +2269,32 @@ mod tests {
                 "build/schemas/",
                 DeclaredPathKind::RoomSchemaDir,
             ),
+            DeclaredPathRef::from_raw_literal(
+                RepoPath::new_non_empty("nested/components/settings.gradle.kts").unwrap(),
+                "cur",
+                DeclaredPathKind::BuildInclusion,
+            ),
+            DeclaredPathRef::from_raw_literal(
+                RepoPath::new_non_empty("alias/settings.gradle.kts").unwrap(),
+                "does_not_exist.kt",
+                DeclaredPathKind::CatalogFile,
+            ),
         ];
         let fin = reader.finalize_inventory(&initial, &refs).unwrap();
         assert!(fin.inventory.declared_resolutions.iter().any(|d| {
             d.resolved_path.as_ref().map(RepoPath::as_str) == Some("nested/plugin")
                 && d.target_kind == Some(ResolvedTargetKind::Directory)
+        }));
+        assert!(fin.inventory.declared_resolutions.iter().any(|d| {
+            d.base.as_str() == "nested/components/settings.gradle.kts"
+                && d.resolved_path.as_ref().map(RepoPath::as_str) == Some("nested/components")
+                && d.outcome == DeclaredResolutionOutcome::Resolved(ResolutionOutcome::SymlinkInRepo)
+                && d.target_kind == Some(ResolvedTargetKind::Directory)
+        }));
+        assert!(fin.inventory.declared_resolutions.iter().any(|d| {
+            d.base.as_str() == "alias/settings.gradle.kts"
+                && d.kind == DeclaredPathKind::CatalogFile
+                && d.outcome == DeclaredResolutionOutcome::Resolved(ResolutionOutcome::Missing)
         }));
         assert_eq!(fin.inventory.room_schema_roots.len(), 1);
         assert!(
@@ -2319,23 +2312,6 @@ mod tests {
                 )
                 .is_ok()
         );
-        let dot_entry = super::unix_impl::resolve_logical_for_test(
-            &reader.root_fd,
-            &RepoPath::new_non_empty("nested/components/cur").unwrap(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            dot_entry.resolved_path.as_ref().map(RepoPath::as_str),
-            Some("nested/components")
-        );
-        let miss_entry = super::unix_impl::resolve_logical_for_test(
-            &reader.root_fd,
-            &RepoPath::new_non_empty("alias/does_not_exist.kt").unwrap(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(miss_entry.outcome, ResolutionOutcome::Missing);
     }
 
     #[test]
@@ -2571,7 +2547,6 @@ mod tests {
             ],
             build_outputs: Vec::new(),
             scope: Some(Vec::new()),
-            declared_scope: Some(vec!["app/*.kt".to_string()]),
         })
         .unwrap();
 

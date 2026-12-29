@@ -107,10 +107,6 @@ impl LineIndex {
         self.bom_len
     }
 
-    pub fn line_count(&self) -> usize {
-        self.line_starts.len()
-    }
-
     /// Converts a UTF-8 byte offset within the indexed source to a 1-indexed `(line, col)` scalar position.
     ///
     /// Time complexity: `O(log lines + log multibyte_chars_on_line)`.
@@ -302,14 +298,6 @@ impl Knowledge {
         match self {
             Self::Declared => "declared",
             Self::Derived => "derived",
-            Self::Heuristic => "heuristic",
-            Self::Unresolved => "unresolved",
-        }
-    }
-
-    pub const fn mcp_confidence(self) -> &'static str {
-        match self {
-            Self::Declared | Self::Derived => "exact",
             Self::Heuristic => "heuristic",
             Self::Unresolved => "unresolved",
         }
