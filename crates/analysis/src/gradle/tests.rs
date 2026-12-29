@@ -8108,3 +8108,181 @@ fn ordinal_free_declaration_ids_survive_top_insertion_and_disambiguate_duplicate
     assert!(lib0_test_default[0].ends_with("/0"));
     assert!(lib0_test_fixtures[0].ends_with("/0"));
 }
+
+#[test]
+fn b3_computed_includes_unknown_config_helpers_and_catalog_diagnostics() {
+    // 1. Computed settings includes (`forEach` & `for`) mark dynamic inventory and suppress Derived accessors.
+    for (name, settings_src) in [
+        (
+            "foreach",
+            r#"
+rootProject.name = "Demo"
+enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
+include(":app", ":core")
+listOf(":extra").forEach { include(it) }
+"#,
+        ),
+        (
+            "for_loop",
+            r#"
+rootProject.name = "Demo"
+enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
+include(":app", ":core")
+for (m in listOf(":extra")) {
+    include(m)
+}
+"#,
+        ),
+    ] {
+        let files = vec![
+            parse_file("settings.gradle.kts", ParserKind::GradleKts, settings_src),
+            parse_file(
+                "app/build.gradle.kts",
+                ParserKind::GradleKts,
+                "dependencies { implementation(projects.core) }\n",
+            ),
+            parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
+        ];
+        let (out, _ctx) = run_resolve(&files, &inv_from_files(&files));
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.reason_code == ReasonCode::UnsupportedExpression),
+            "{name}: expected UnsupportedExpression for computed include"
+        );
+        assert!(
+            !out.edges
+                .iter()
+                .any(|e| e.kind() == "dep" && e.knowledge() == Knowledge::Derived),
+            "{name}: accessor edge must not remain Derived with incomplete computed include inventory"
+        );
+    }
+
+    // 2. Local custom config preserves connectivity while emitting UnknownConfiguration.
+    let custom_files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "include(\":app\", \":core\")\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies { add(\"customBucket\", project(\":core\")) }\n",
+        ),
+        parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let (custom_out, custom_ctx) = run_resolve(&custom_files, &inv_from_files(&custom_files));
+    assert!(
+        custom_out
+            .diagnostics
+            .iter()
+            .any(|d| d.reason_code == ReasonCode::UnknownConfiguration),
+        "expected UnknownConfiguration warning for customBucket"
+    );
+    assert!(
+        custom_ctx
+            .dep_edges
+            .iter()
+            .any(|e| e.target_project.as_str() == ModuleId::new(&BuildId::root(), ":core").as_node_id().as_str()),
+        "resolved local custom config connectivity must be preserved"
+    );
+
+    // 3. Kotlin helper lambda, afterEvaluate, Groovy dynamic add/apply plugin, and quiet unrelated task.
+    let kt_helper = parse_file(
+        "app/build.gradle.kts",
+        ParserKind::GradleKts,
+        r#"
+afterEvaluate {
+    dependencies { implementation(project(":core")) }
+}
+dependencies {
+    customWrapper {
+        implementation(project(":core"))
+    }
+    bareHelper(project(":core"))
+}
+tasks.register("hello") {
+    println("hi")
+}
+"#,
+    );
+    assert!(kt_helper.file_diagnostics.iter().any(|d| {
+        d.reason_code == ReasonCode::DynamicContextMutation
+            && d.message_key == "dynamic_after_evaluate_dependencies"
+    }));
+    assert_eq!(
+        kt_helper
+            .file_diagnostics
+            .iter()
+            .filter(|d| {
+                d.reason_code == ReasonCode::UnsupportedDsl
+                    && d.message_key == "unknown_dependency_call"
+            })
+            .count(),
+        2
+    );
+
+    let gr_dyn = parse_file(
+        "app/build.gradle",
+        ParserKind::GradleGroovy,
+        r#"
+apply plugin: pluginName
+dependencies {
+    add(cfgName, project(':core'))
+}
+"#,
+    );
+    assert!(gr_dyn.file_diagnostics.iter().any(|d| {
+        d.reason_code == ReasonCode::UnsupportedExpression
+            && d.message_key == "dynamic_plugin_application"
+    }));
+    assert!(gr_dyn.file_diagnostics.iter().any(|d| {
+        d.reason_code == ReasonCode::UnsupportedExpression
+            && d.message_key == "dynamic_add_configuration"
+    }));
+
+    // 4. Malformed catalog sections and missing version.ref (versionless library stays clean).
+    let bad_sections = parse_file(
+        "gradle/libs.versions.toml",
+        ParserKind::Toml,
+        "libraries = 42\nbundles = [\"x\"]\n",
+    );
+    assert_eq!(bad_sections.parse_status, ParseStatus::Partial);
+    assert_eq!(
+        bad_sections
+            .file_diagnostics
+            .iter()
+            .filter(|d| {
+                d.reason_code == ReasonCode::MalformedInput
+                    && d.message_key == "catalog_section_invalid"
+            })
+            .count(),
+        2
+    );
+
+    let missing_vref = parse_file(
+        "gradle/libs.versions.toml",
+        ParserKind::Toml,
+        r#"
+[versions]
+ok = "1.0.0"
+[libraries]
+missing = { module = "com.example:a", version.ref = "nope" }
+bom-managed = { module = "com.example:b" }
+[plugins]
+badp = { id = "com.example.p", version.ref = "also-nope" }
+"#,
+    );
+    assert_eq!(
+        missing_vref
+            .file_diagnostics
+            .iter()
+            .filter(|d| {
+                d.reason_code == ReasonCode::MissingCatalogEntry
+                    && d.message_key == "catalog_missing_version_ref"
+            })
+            .count(),
+        2
+    );
+}

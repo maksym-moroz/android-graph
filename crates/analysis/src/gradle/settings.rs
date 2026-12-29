@@ -168,9 +168,23 @@ impl<'a> SettingsExtractor<'a> {
                 "block" | "statements" => {
                     self.walk_kotlin_statements(node, guards, role, in_version_catalogs, owner_err, depth + 1);
                 }
+                "for_statement" | "while_statement" | "do_while_statement"
+                    if kotlin_subtree_has_settings_include_call(node, self.source) =>
+                {
+                    self.record_dynamic_include(guards, node_span(node, self.line_index));
+                }
                 _ => {}
             }
         }
+    }
+
+    fn record_dynamic_include(&mut self, guards: &[Guard], span: Span) {
+        self.facts.includes.push(GradleIncludeSite {
+            paths: Vec::new(),
+            dynamic: true,
+            conditional: !guards.is_empty(),
+            span,
+        });
     }
 
     fn handle_kotlin_if(
@@ -442,6 +456,11 @@ impl<'a> SettingsExtractor<'a> {
         };
         // Settings DSL calls must be bare (or `settings.`-qualified); never strip unrelated receivers!
         if !is_kotlin_bare_or_receiver(callee, self.source, "settings") {
+            if lambda_opt.is_some_and(|b| kotlin_subtree_has_settings_include_call(b, self.source))
+                || args_opt.is_some_and(|a| kotlin_subtree_has_settings_include_call(a, self.source))
+            {
+                self.record_dynamic_include(guards, node_span(node, self.line_index));
+            }
             return;
         }
         let callee_name = callee_node_simple_name(callee, self.source);
@@ -644,6 +663,12 @@ impl<'a> SettingsExtractor<'a> {
                 "assignment_expression" => {
                     self.handle_groovy_assignment(node, guards, owner_err);
                 }
+                "for_statement" | "enhanced_for_statement" | "while_statement"
+                | "do_statement"
+                    if groovy_subtree_has_settings_include_call(node, self.source) =>
+                {
+                    self.record_dynamic_include(guards, node_span(node, self.line_index));
+                }
                 _ => {}
             }
         }
@@ -822,6 +847,14 @@ impl<'a> SettingsExtractor<'a> {
     ) {
         let (recv_opt, name, args, closure_opt) = decompose_groovy_call_with_receiver(node, self.source);
         if recv_opt.is_some_and(|r| r != "settings") {
+            if closure_opt
+                .is_some_and(|cl| groovy_subtree_has_settings_include_call(cl, self.source))
+                || args
+                    .iter()
+                    .any(|a| groovy_subtree_has_settings_include_call(*a, self.source))
+            {
+                self.record_dynamic_include(guards, node_span(node, self.line_index));
+            }
             return;
         }
         let has_err = owner_err || enclosing_has_error(node, self.parsed);
@@ -971,6 +1004,49 @@ impl<'a> SettingsExtractor<'a> {
             _ => {}
         }
     }
+}
+
+fn kotlin_subtree_has_settings_include_call(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call_expression"
+            && let (Some(callee), _, _) = decompose_kotlin_call(node)
+            && is_kotlin_bare_or_receiver(callee, source, "settings")
+        {
+            let name = callee_node_simple_name(callee, source);
+            if matches!(name.as_str(), "include" | "includeFlat") {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        for ch in node.children(&mut cursor) {
+            if ch.is_named() {
+                stack.push(ch);
+            }
+        }
+    }
+    false
+}
+
+fn groovy_subtree_has_settings_include_call(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "command_chain" | "method_invocation") {
+            let (recv_opt, name, _, _) = decompose_groovy_call_with_receiver(node, source);
+            if recv_opt.is_none_or(|r| r == "settings")
+                && matches!(name.as_str(), "include" | "includeFlat")
+            {
+                return true;
+            }
+        }
+        let mut cursor = node.walk();
+        for ch in node.children(&mut cursor) {
+            if ch.is_named() {
+                stack.push(ch);
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

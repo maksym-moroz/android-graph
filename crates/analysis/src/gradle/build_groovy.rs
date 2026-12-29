@@ -288,6 +288,18 @@ impl<'a> GroovyBuildExtractor<'a> {
                     self.facts.has_cross_project_block = true;
                 }
             }
+            "afterEvaluate" => {
+                if let Some(cl) = closure_opt
+                    && groovy_block_has_bare_call(cl, self.source, "dependencies")
+                {
+                    self.emit_diag(
+                        ReasonCode::DynamicContextMutation,
+                        DiagnosticSeverity::Warning,
+                        "dynamic_after_evaluate_dependencies",
+                        span,
+                    );
+                }
+            }
             "room" => {
                 if let Some(cl) = closure_opt {
                     if guards.is_empty() {
@@ -315,19 +327,26 @@ impl<'a> GroovyBuildExtractor<'a> {
                                     "unsupported_script_plugin",
                                     span,
                                 );
-                            } else if k == "plugin"
-                                && !has_err
-                                && let StringExpr::Literal(pid) =
+                            } else if k == "plugin" && !has_err {
+                                if let StringExpr::Literal(pid) =
                                     groovy_string_literal(named[1], self.source)
-                            {
-                                self.facts.applied_plugins.push(GradlePluginApplySite {
-                                    plugin_id: is_valid_gradle_plugin_id(&pid).then_some(pid),
-                                    catalog_alias: None,
-                                    constant_ref: None,
-                                    apply_false: false,
-                                    guards: guards.to_vec(),
-                                    span,
-                                });
+                                {
+                                    self.facts.applied_plugins.push(GradlePluginApplySite {
+                                        plugin_id: is_valid_gradle_plugin_id(&pid).then_some(pid),
+                                        catalog_alias: None,
+                                        constant_ref: None,
+                                        apply_false: false,
+                                        guards: guards.to_vec(),
+                                        span,
+                                    });
+                                } else {
+                                    self.emit_diag(
+                                        ReasonCode::UnsupportedExpression,
+                                        DiagnosticSeverity::Warning,
+                                        "dynamic_plugin_application",
+                                        span,
+                                    );
+                                }
                             }
                         }
                     }
@@ -616,47 +635,67 @@ impl<'a> GroovyBuildExtractor<'a> {
             return;
         }
         if args.is_empty() {
+            if let Some(cl) = closure_opt
+                && groovy_block_has_project_ref(cl, self.source)
+            {
+                self.emit_diag(
+                    ReasonCode::UnsupportedDsl,
+                    DiagnosticSeverity::Warning,
+                    "unknown_dependency_call",
+                    span,
+                );
+            }
             return;
         }
         if raw_name == "add" && args.len() >= 2 {
-            if let StringExpr::Literal(cfg) = groovy_string_literal(args[0], self.source) {
-                if !is_valid_gradle_configuration_name(&cfg) {
+            let cfg = match groovy_string_literal(args[0], self.source) {
+                StringExpr::Literal(cfg) => cfg,
+                _ => {
                     self.emit_diag(
                         ReasonCode::UnsupportedExpression,
                         DiagnosticSeverity::Warning,
-                        "invalid_configuration_name",
+                        "dynamic_add_configuration",
                         span,
                     );
                     return;
                 }
-                if cfg == "baselineProfile" {
-                    self.record_baseline_profile_relation(args[1], guards, span, has_err);
-                    return;
-                }
-                let modifiers = closure_opt
-                    .map(|cl| extract_groovy_modifiers(cl, self.source))
-                    .unwrap_or_default();
-                let (tk, tr) = if has_err {
-                    (
-                        GradleRawTargetKind::Unresolved {
-                            reason: "syntax_error_region".to_string(),
-                        },
-                        TargetRequest::Default,
-                    )
-                } else {
-                    parse_groovy_target_expr(args[1], self.source)
-                };
-                self.facts.dependencies.push(GradleDependencySite {
-                    configuration: cfg,
-                    source_set: None,
-                    target_expr: safe_target_expr_label(&tk).to_string(),
-                    target_kind: tk,
-                    target_request: tr,
-                    modifiers,
-                    guards: guards.to_vec(),
+            };
+            if !is_valid_gradle_configuration_name(&cfg) {
+                self.emit_diag(
+                    ReasonCode::UnsupportedExpression,
+                    DiagnosticSeverity::Warning,
+                    "invalid_configuration_name",
                     span,
-                });
+                );
+                return;
             }
+            if cfg == "baselineProfile" {
+                self.record_baseline_profile_relation(args[1], guards, span, has_err);
+                return;
+            }
+            let modifiers = closure_opt
+                .map(|cl| extract_groovy_modifiers(cl, self.source))
+                .unwrap_or_default();
+            let (tk, tr) = if has_err {
+                (
+                    GradleRawTargetKind::Unresolved {
+                        reason: "syntax_error_region".to_string(),
+                    },
+                    TargetRequest::Default,
+                )
+            } else {
+                parse_groovy_target_expr(args[1], self.source)
+            };
+            self.facts.dependencies.push(GradleDependencySite {
+                configuration: cfg,
+                source_set: None,
+                target_expr: safe_target_expr_label(&tk).to_string(),
+                target_kind: tk,
+                target_request: tr,
+                modifiers,
+                guards: guards.to_vec(),
+                span,
+            });
             return;
         }
 
@@ -672,9 +711,11 @@ impl<'a> GroovyBuildExtractor<'a> {
             return;
         }
         if !is_known_config_callee(&raw_name, &self.local_configs) {
-            if args.iter().any(|a| groovy_block_has_project_ref(*a, self.source)) {
+            if args.iter().any(|a| groovy_block_has_project_ref(*a, self.source))
+                || closure_opt.is_some_and(|cl| groovy_block_has_project_ref(cl, self.source))
+            {
                 self.emit_diag(
-                    ReasonCode::UnsupportedExpression,
+                    ReasonCode::UnsupportedDsl,
                     DiagnosticSeverity::Warning,
                     "unknown_dependency_call",
                     span,

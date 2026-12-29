@@ -579,6 +579,18 @@ impl<'a> KtsBuildExtractor<'a> {
                     self.facts.has_cross_project_block = true;
                 }
             }
+            "afterEvaluate" => {
+                if let Some(body) = lambda_opt
+                    && ast_block_has_bare_call(body, self.source, "dependencies")
+                {
+                    self.emit_diag(
+                        ReasonCode::DynamicContextMutation,
+                        DiagnosticSeverity::Warning,
+                        "dynamic_after_evaluate_dependencies",
+                        span,
+                    );
+                }
+            }
             "kotlin" => {
                 if let Some(body) = lambda_opt {
                     let prev = self.in_top_level_walk;
@@ -1237,10 +1249,30 @@ impl<'a> KtsBuildExtractor<'a> {
         };
 
         let Some(args) = args_opt else {
+            if let Some(body) = lambda_opt
+                && ast_block_has_project_ref(body, self.source)
+            {
+                self.emit_diag(
+                    ReasonCode::UnsupportedDsl,
+                    DiagnosticSeverity::Warning,
+                    "unknown_dependency_call",
+                    span,
+                );
+            }
             return;
         };
         let arg_exprs = kotlin_value_args(args);
         if arg_exprs.is_empty() {
+            if let Some(body) = lambda_opt
+                && ast_block_has_project_ref(body, self.source)
+            {
+                self.emit_diag(
+                    ReasonCode::UnsupportedDsl,
+                    DiagnosticSeverity::Warning,
+                    "unknown_dependency_call",
+                    span,
+                );
+            }
             return;
         }
 
@@ -1265,9 +1297,11 @@ impl<'a> KtsBuildExtractor<'a> {
             return;
         }
         if !is_quoted_callee && !is_known_config_callee(&raw_cname, &self.local_configs) {
-            if ast_block_has_project_ref(args, self.source) {
+            if ast_block_has_project_ref(args, self.source)
+                || lambda_opt.is_some_and(|body| ast_block_has_project_ref(body, self.source))
+            {
                 self.emit_diag(
-                    ReasonCode::UnsupportedExpression,
+                    ReasonCode::UnsupportedDsl,
                     DiagnosticSeverity::Warning,
                     "unknown_dependency_call",
                     span,

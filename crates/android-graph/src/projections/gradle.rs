@@ -72,8 +72,9 @@ pub fn emit_from_resolved(
     let mut unresolved_entries: Vec<Value> = Vec::new();
     let mut has_convention_plugin_partial = false;
 
-    // Include intrinsic parse errors AND recoverable tree-sitter syntax errors (`ParseStatus::Partial`)!
-    let intrinsic_errors = ctx.collect_intrinsic_issues(repo, true, |f| {
+    // Include intrinsic parse errors AND all extractor warnings (syntax errors, rejected catalog
+    // entries, dynamic DSL helpers) so strict mode never hides incomplete coverage.
+    let intrinsic_errors = ctx.collect_intrinsic_warnings_and_errors(repo, |f| {
         matches!(
             f.parser_kind,
             ParserKind::GradleKts | ParserKind::GradleGroovy | ParserKind::Toml | ParserKind::Properties

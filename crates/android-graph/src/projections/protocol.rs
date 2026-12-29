@@ -1018,6 +1018,26 @@ impl ProjectionsContext {
         include_partial: bool,
         predicate: impl Fn(&IntrinsicFile) -> bool,
     ) -> Vec<WireDiagnostic> {
+        self.collect_intrinsic_issues_inner(repo, include_partial, false, predicate)
+    }
+
+    /// Collects ALL intrinsic `Error` and `Warning` diagnostics (plus `ParseStatus::Error` /
+    /// `ParseStatus::Partial` fallback markers) matching a predicate.
+    pub fn collect_intrinsic_warnings_and_errors(
+        &self,
+        repo: &ExtractedRepo,
+        predicate: impl Fn(&IntrinsicFile) -> bool,
+    ) -> Vec<WireDiagnostic> {
+        self.collect_intrinsic_issues_inner(repo, true, true, predicate)
+    }
+
+    fn collect_intrinsic_issues_inner(
+        &self,
+        repo: &ExtractedRepo,
+        include_partial: bool,
+        include_all_warnings: bool,
+        predicate: impl Fn(&IntrinsicFile) -> bool,
+    ) -> Vec<WireDiagnostic> {
         let mut out = Vec::new();
         for intr in &repo.intrinsics {
             if !predicate(intr) {
@@ -1028,6 +1048,7 @@ impl ProjectionsContext {
                 .iter()
                 .filter(|d| {
                     d.severity == DiagnosticSeverity::Error
+                        || (include_all_warnings && d.severity == DiagnosticSeverity::Warning)
                         || (include_partial
                             && matches!(
                                 d.message_key.as_str(),

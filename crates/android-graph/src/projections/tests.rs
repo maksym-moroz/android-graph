@@ -1552,3 +1552,61 @@ val scopedMod = module {
     assert!(reg_scopes.iter().any(|s| s.contains("account")));
     assert!(reg_scopes.iter().any(|s| s.contains("session")));
 }
+
+#[test]
+fn gradle_strict_rejects_intrinsic_warnings_and_computed_includes() {
+    let tmp = TempDir::new("gradle-intrinsic-strict");
+    tmp.write(
+        "settings.gradle.kts",
+        r#"
+rootProject.name = "demo"
+include(":app", ":core")
+listOf(":extra").forEach { include(it) }
+"#,
+    );
+    tmp.write(
+        "app/build.gradle.kts",
+        "dependencies { implementation(project(\":core\")) }\n",
+    );
+    tmp.write("core/build.gradle.kts", "");
+    let files = write_files_list(
+        &tmp,
+        "_files.json",
+        &[
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "core/build.gradle.kts",
+        ],
+    );
+    let strict_ctx = ProjectionsContext::from_request(
+        make_request(
+            tmp.path(),
+            &files,
+            "",
+            None,
+            None,
+            json!({"completeness": "strict"}),
+            None,
+        ),
+        &default_opts(ExtractorKind::Modules),
+    )
+    .unwrap();
+    let repo = strict_ctx.extract_repository().unwrap();
+    assert!(gradle::emit(&strict_ctx, &repo).is_err());
+
+    let expl_ctx = ProjectionsContext::from_request(
+        make_request(
+            tmp.path(),
+            &files,
+            "",
+            None,
+            None,
+            json!({"completeness": "exploration"}),
+            None,
+        ),
+        &default_opts(ExtractorKind::Modules),
+    )
+    .unwrap();
+    let expl_ext = gradle::emit(&expl_ctx, &repo).unwrap();
+    assert_eq!(expl_ext.metadata["coverage"], "partial");
+}
