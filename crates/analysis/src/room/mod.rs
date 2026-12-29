@@ -15,12 +15,18 @@ pub mod resolve;
 pub mod schema_json;
 pub mod validate;
 
+pub use resolve::is_conventional_room_history_dir;
+
 use crate::contracts::{
     AnalysisError, DomainOutput, ExtractionInput, ExtractionOutput, IntrinsicFile, ParseStatus,
     ParserKind, ResolutionOptions, SyntaxInput, parse_json_no_dup_keys,
 };
+use crate::id::DiagnosticId;
 use crate::model::gradle::GradleContextFacts;
 use crate::model::room::{RoomFileFacts, RoomJsonCandidate};
+use crate::provenance::{
+    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, ReasonCode,
+};
 use crate::source::RepoInventory;
 
 /// Phase A intrinsic extraction for Room JSON candidates and Kotlin/Java source facts.
@@ -96,10 +102,34 @@ fn extract_source(
     } else {
         ParseStatus::Ok
     };
+    let path = input.source().path;
+    let diagnostics = bundle
+        .unsupported_auto_migration_spans
+        .into_iter()
+        .enumerate()
+        .map(|(ord, span)| Diagnostic {
+            id: DiagnosticId::new(
+                "file",
+                ReasonCode::UnsupportedExpression.as_str(),
+                path.as_str(),
+                ord,
+            ),
+            domain: DiagnosticScope::File,
+            severity: DiagnosticSeverity::Warning,
+            reason_code: ReasonCode::UnsupportedExpression,
+            message_key: "room_unsupported_auto_migration_arg".to_string(),
+            params: std::collections::BTreeMap::new(),
+            location: DiagnosticLocation::Source {
+                path: path.clone(),
+                span,
+            },
+            related_node_id: None,
+        })
+        .collect();
     Ok(ExtractionOutput {
         facts: bundle.facts,
         parse_status,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 

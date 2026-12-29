@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Enforced Room ownership, corrupt-export detection, and strict version selectors (`EXTRACTOR_VERSION` `8` → `9`, `RESOLVER_VERSION` `8` → `9`):
+  - Removed the single-history `db_id == None` fallback for attributing `auto_migration_evidence` in `crates/analysis/src/room/resolve.rs` and `crates/store/src/lower.rs`.
+  - Recognized conventional `schemas/<db.fqn>/` numeric JSON histories via `is_conventional_room_history_dir` so corrupt Room exports are rejected even without explicit Gradle `room_schema_dirs` configuration.
+  - Forwarded `MissingRoomSchema` and `ConflictingRoomExport` diagnostics into `android-room-schema` `metadata.unresolved` without duplicating `NON_NUMERIC_IN_HISTORY_DIR`, and failed loud when `inputs.version` is pinned against zero histories.
+  - Validated Room foreign-key `onDelete`/`onUpdate` actions case-insensitively against SQLite's closed action set and JSON-encoded column lists in unknown-field endpoint keys so comma-bearing identifiers cannot collide.
+  - Emitted file-scoped `UnsupportedExpression` warnings for unsupported `@AutoMigration` arguments (`from`, `to`, `spec`) in Kotlin/Java sources.
+  - Rejected non-positive (`< 1`) `from_version`/`to_version` selectors in both CLI `query room-diff` and `store::query::load_room_diff_inputs` while keeping `from > to` valid.
 - Derived Gradle and DI graph identities strictly from normalized semantics (`RESOLVER_VERSION` `7` → `8`):
   - Removed source coordinates from Gradle convention-plugin `chain_sig` so moving plugin applications keeps declaration and edge IDs stable.
   - Removed expanded-target index `t_ord` from Gradle dependency `EdgeId` discriminators so reordering catalog bundle members preserves edge IDs.

@@ -13,12 +13,12 @@ use analysis::id::{pct_enc, sqlite_ident_fold};
 use analysis::model::room::{
     DefaultKind, OrdersState, RoomExportIssueKind, RoomSchemaSnapshot, RoomTable,
 };
-use analysis::provenance::Knowledge;
+use analysis::provenance::{Knowledge, ReasonCode};
 use serde_json::{Map, Value};
 
 use crate::projections::protocol::{
     ExtractedRepo, Presence, ProjectionsContext, WireDiagnostic, WireEntity, WireEvidence,
-    WireExtraction, WireFailure, WireRelationship,
+    WireExtraction, WireFailure, WireRelationship, diag_to_unresolved_entry,
 };
 
 pub const SCHEMA: &str = "database/v0";
@@ -82,9 +82,12 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     let intrinsic_errors = ctx.collect_intrinsic_issues(repo, false, |f| {
         f.parser_kind == ParserKind::Json
             && f.path.file_name().is_some_and(is_numeric_json_filename)
-            && room_roots
+            && (room_roots
                 .iter()
                 .any(|r| f.path.as_str().starts_with(&format!("{}/", r.as_str())))
+                || f.path
+                    .parent()
+                    .is_some_and(|p| analysis::room::is_conventional_room_history_dir(&p)))
     });
     if let Some(first) = intrinsic_errors.into_iter().next() {
         return Err(WireFailure::with_first(
@@ -131,6 +134,15 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         u.insert("reason".to_string(), Value::String(issue.message_key.clone()));
         unresolved_meta.push(Value::Object(u));
     }
+    for d in &domain_out.diagnostics {
+        if matches!(
+            d.reason_code,
+            ReasonCode::MissingRoomSchema | ReasonCode::ConflictingRoomExport
+        ) && d.message_key != "non_numeric_file_in_history_dir"
+        {
+            unresolved_meta.push(diag_to_unresolved_entry(d, ctx));
+        }
+    }
 
     // Group snapshots by `(exportRoot, databaseFqn)`.
     let mut by_history: BTreeMap<(String, String), Vec<&RoomSchemaSnapshot>> = BTreeMap::new();
@@ -143,6 +155,11 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     }
 
     if by_history.is_empty() {
+        if let Some(target_ver) = pinned_version {
+            return Err(WireFailure::summary_only(format!(
+                "requested Room schema version {target_ver} is unavailable: no Room schema export histories discovered in permitted scope"
+            )));
+        }
         // NOTE: `gradle_ctx.room_schema_dirs` holds *existing* resolved directories, NOT missing ones!
         // Only treat a path as `missingInputs` when `declared_resolutions` explicitly recorded it
         // as `Resolved(ResolutionOutcome::Missing)` for `DeclaredPathKind::RoomSchemaDir`.

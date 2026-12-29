@@ -343,10 +343,10 @@ pub struct RoomDiffArgs {
     #[arg(long)]
     pub database_fqn: Option<String>,
     /// Starting schema version (must be paired with `--to-version`).
-    #[arg(long, requires = "to_version")]
+    #[arg(long, requires = "to_version", value_parser = clap::value_parser!(i32).range(1..))]
     pub from_version: Option<i32>,
     /// Target schema version (must be paired with `--from-version`).
-    #[arg(long, requires = "from_version")]
+    #[arg(long, requires = "from_version", value_parser = clap::value_parser!(i32).range(1..))]
     pub to_version: Option<i32>,
 }
 
@@ -875,9 +875,12 @@ mod tests {
         };
         assert_eq!(rn.export_root, None);
 
-        // Partial version pairs, dead pagination flags, and invalid typed IDs rejected at clap boundary.
+        // Partial version pairs, non-positive versions, dead pagination flags, and invalid typed IDs rejected at clap boundary.
         assert!(parse(&["agm", "query", "room-diff", "--from-version", "1"]).is_err());
         assert!(parse(&["agm", "query", "room-diff", "--to-version", "2"]).is_err());
+        assert!(parse(&["agm", "query", "room-diff", "--from-version", "0", "--to-version", "1"]).is_err());
+        assert!(parse(&["agm", "query", "room-diff", "--from-version", "1", "--to-version", "0"]).is_err());
+        assert!(parse(&["agm", "query", "room-diff", "--from-version", "-1", "--to-version", "2"]).is_err());
         assert!(parse(&["agm", "query", "room-diff", "--limit", "10"]).is_err());
         assert!(parse(&["agm", "query", "room-diff", "--cursor", "abc"]).is_err());
         assert!(

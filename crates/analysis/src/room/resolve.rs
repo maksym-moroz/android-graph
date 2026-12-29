@@ -94,6 +94,8 @@ pub fn resolve(
             jf.candidate,
             RoomJsonCandidate::ParsedV1(_) | RoomJsonCandidate::UnsupportedFormatVersion { .. }
         ) || is_direct_child_of_any(&jf.dir, &room_schema_roots)
+            || (!matches!(jf.numeric_stem, NumericStem::NonNumeric)
+                && is_conventional_room_history_dir(&jf.dir))
         {
             history_dirs.insert(jf.dir.clone());
         }
@@ -814,7 +816,6 @@ pub fn resolve(
                 .iter()
                 .filter(|e| e.db_id.as_ref() == Some(db_id))
                 .collect(),
-            None if histories.len() == 1 => auto_migration_evidence.iter().collect(),
             None => Vec::new(),
         };
         let sem = serde_json::json!({
@@ -1268,6 +1269,28 @@ fn parse_numeric_stem(stem: &str) -> NumericStem {
 
 fn is_direct_child_of_any(dir: &RepoPath, roots: &BTreeSet<&RepoPath>) -> bool {
     dir.parent().is_some_and(|p| roots.contains(&p))
+}
+
+/// Returns true when `dir` matches Room's conventional `schemas/<db.fqn>` export layout.
+pub fn is_conventional_room_history_dir(dir: &RepoPath) -> bool {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    if parent.file_name() != Some("schemas") {
+        return false;
+    }
+    let Some(name) = dir.file_name() else {
+        return false;
+    };
+    if !name.contains('.') {
+        return false;
+    }
+    name.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    })
 }
 
 fn split_history_dir(dir: &RepoPath) -> (RepoPath, String) {
