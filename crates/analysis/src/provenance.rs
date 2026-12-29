@@ -29,7 +29,7 @@ struct MultiByteDelta {
 /// - Stores delta entries ONLY for multi-byte UTF-8 characters (a 64 MiB ASCII line with 1 emoji
 ///   uses a single 24-byte entry, never per-character checkpoints).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LineIndex {
+pub(crate) struct LineIndex {
     bom_len: usize,
     raw_len: usize,
     /// Byte offset where each 1-indexed line begins.
@@ -39,7 +39,7 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    pub fn new(source: &str) -> Self {
+    pub(crate) fn new(source: &str) -> Self {
         let bom_len = if source.starts_with(UTF8_BOM) {
             UTF8_BOM.len()
         } else {
@@ -103,15 +103,11 @@ impl LineIndex {
         }
     }
 
-    pub fn bom_len(&self) -> usize {
-        self.bom_len
-    }
-
     /// Converts a UTF-8 byte offset within the indexed source to a 1-indexed `(line, col)` scalar position.
     ///
     /// Time complexity: `O(log lines + log multibyte_chars_on_line)`.
     /// Returns `None` for out-of-bounds offsets or interior bytes of a multi-byte UTF-8 sequence (including BOM).
-    pub fn position(&self, byte_offset: usize) -> Option<(u32, u32)> {
+    pub(crate) fn position(&self, byte_offset: usize) -> Option<(u32, u32)> {
         if byte_offset > self.raw_len {
             return None;
         }
@@ -149,7 +145,7 @@ impl LineIndex {
     }
 
     /// Builds a validated exclusive-end [`Span`] from UTF-8 byte offsets `[start_byte, end_byte)`.
-    pub fn span(&self, start_byte: usize, end_byte: usize) -> Option<Span> {
+    pub(crate) fn span(&self, start_byte: usize, end_byte: usize) -> Option<Span> {
         if start_byte > end_byte {
             return None;
         }
