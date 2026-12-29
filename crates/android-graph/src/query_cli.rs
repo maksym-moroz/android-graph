@@ -7,18 +7,17 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use analysis::contracts::{
-    DomainKind, EXTRACTOR_VERSION, QUERY_SEMANTICS_VERSION, RESOLVER_VERSION, canonical_json_bytes,
+    DomainKind, EXTRACTOR_VERSION, QUERY_SEMANTICS_VERSION, RESOLVER_VERSION,
 };
 use analysis::model::room::{RoomDiffReport, RoomExportIssue};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use store::diff::{SnapshotDiffKind, SnapshotDiffReport};
 use store::query::{
     BlastRadiusItem, BlastRadiusRequest, BlastRadiusResponse, Completeness, DiBindingItem,
     DiCoverage, FindDiBindingRequest, FindDiBindingResponse, GraphStatusRequest,
     GraphStatusStoreData, KeyedItem, LookupOutcome, ManifestEntrypointItem,
     ManifestEntrypointsRequest, QueryEngine, QueryError, RoomDiffQueryRequest, TracePathRequest,
-    TracePathResponse, encode_cursor,
+    TracePathResponse, blast_budget_key, encode_cursor,
 };
 use store::{PublicSnapshotMeta, SnapshotIdentity};
 
@@ -31,9 +30,6 @@ use crate::indexer::IndexSummary;
 use crate::room_query::RoomSchemaDiffResponse;
 use crate::source::SourceIoError;
 use crate::types::{AppError, Freshness, FreshnessOptions, FreshnessState, default_db_path};
-
-/// Must match `store::query::MAX_BLAST_RELAXATIONS` so emitted cursors bind cleanly.
-const BLAST_BUDGET_KEY: &str = "relax:200000";
 
 /// Result of executing a CLI `query` command (rendered text or lossless JSON string).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,18 +208,12 @@ pub fn execute_query(args: &QueryArgs) -> Result<QueryOutput, AppError> {
             let resp = qe.module_blast_radius(&req)?;
             let freshness =
                 assess_same_snapshot_freshness(qe, &resp.page.meta.identity, &canonical_root)?;
+            let budget_key = blast_budget_key();
             let next_cursor = compute_next_cursor(
                 &resp.page.meta.identity,
                 "module_blast_radius",
-                &serde_json::json!({
-                    "target": req.target,
-                    "target_kind": req.target_kind,
-                    "max_depth": req.max_depth,
-                    "section": req.section,
-                    "include_tests": req.include_tests,
-                    "include_unresolved": req.include_unresolved,
-                }),
-                Some(BLAST_BUDGET_KEY),
+                req.cursor_params_hash()?,
+                Some(&budget_key),
                 &resp.page.items,
                 resp.page.has_more_in_store,
             )?;
@@ -239,31 +229,10 @@ pub fn execute_query(args: &QueryArgs) -> Result<QueryOutput, AppError> {
             let resp = qe.find_di_binding(&req)?;
             let freshness =
                 assess_same_snapshot_freshness(qe, &resp.page.meta.identity, &canonical_root)?;
-            let effective_mode = match req.match_mode.as_str() {
-                "auto" => {
-                    if req.type_query.contains('.') {
-                        "exact_fqn"
-                    } else {
-                        "simple_name"
-                    }
-                }
-                other => other,
-            };
             let next_cursor = compute_next_cursor(
                 &resp.page.meta.identity,
                 "find_di_binding",
-                &serde_json::json!({
-                    "type_query": req.type_query,
-                    "match_mode": effective_mode,
-                    "qualifier_filter": req.qualifier_filter,
-                    "build_id": req.build_id,
-                    "gradle_project": req.gradle_project,
-                    "source_set": req.source_set,
-                    "family": req.family,
-                    "include_tests": req.include_tests,
-                    "include_multibindings": req.include_multibindings,
-                    "include_unresolved": req.include_unresolved,
-                }),
+                req.cursor_params_hash()?,
                 None,
                 &resp.page.items,
                 resp.page.has_more_in_store,
@@ -295,22 +264,7 @@ pub fn execute_query(args: &QueryArgs) -> Result<QueryOutput, AppError> {
             let next_cursor = compute_next_cursor(
                 &page.meta.identity,
                 "manifest_entrypoints",
-                &serde_json::json!({
-                    "view": req.view,
-                    "component_id": req.component_id,
-                    "module": req.module,
-                    "source_set": req.source_set,
-                    "component_kind": req.component_kind,
-                    "exported_only": req.exported_only,
-                    "action": req.action,
-                    "scheme": req.scheme,
-                    "host": req.host,
-                    "port": req.port,
-                    "mime_type": req.mime_type,
-                    "path_prefix": req.path_prefix,
-                    "permission": req.permission,
-                    "include_unresolved": req.include_unresolved,
-                }),
+                req.cursor_params_hash()?,
                 None,
                 &page.items,
                 page.has_more_in_store,
@@ -489,7 +443,7 @@ fn build_trace_request(t: &TraceArgs) -> TracePathRequest {
 fn compute_next_cursor<T>(
     snapshot: &SnapshotIdentity,
     tool: &str,
-    params: &serde_json::Value,
+    params_hash: [u8; 32],
     budget_key: Option<&str>,
     items: &[KeyedItem<T>],
     has_more_in_store: bool,
@@ -500,9 +454,6 @@ fn compute_next_cursor<T>(
     let Some(last) = items.last() else {
         return Err(QueryError::CorruptIndex("has_more_in_store set on empty page".to_string()).into());
     };
-    let bytes = canonical_json_bytes(params)
-        .map_err(|e| AppError::Io(format!("failed to hash query parameters: {e}")))?;
-    let params_hash: [u8; 32] = Sha256::digest(&bytes).into();
     Ok(Some(encode_cursor(
         snapshot,
         tool,

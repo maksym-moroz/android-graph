@@ -66,6 +66,28 @@ pub enum ManifestEntrypointItem {
 
 // --- 5. trace_dependency_path DTOs ---
 
+impl ManifestEntrypointsRequest {
+    /// Computes the canonical `effective_params_hash` bound into `manifest_entrypoints` cursors.
+    pub fn cursor_params_hash(&self) -> Result<[u8; 32], QueryError> {
+        hash_params(&serde_json::json!({
+            "view": self.view,
+            "component_id": self.component_id,
+            "module": self.module,
+            "source_set": self.source_set,
+            "component_kind": self.component_kind,
+            "exported_only": self.exported_only,
+            "action": self.action,
+            "scheme": self.scheme,
+            "host": self.host,
+            "port": self.port,
+            "mime_type": self.mime_type,
+            "path_prefix": self.path_prefix,
+            "permission": self.permission,
+            "include_unresolved": self.include_unresolved,
+        }))
+    }
+}
+
 impl QueryEngine {
     /// 4. `manifest_entrypoints` — paired `(module, source_set)` matching, same-filter multi-`<data>`
     ///    authority-preserving matching, query-time `interpret_exported`, and keyset cursor pagination.
@@ -81,22 +103,7 @@ impl QueryEngine {
             )));
         }
 
-        let params_hash = hash_params(&serde_json::json!({
-            "view": req.view,
-            "component_id": req.component_id,
-            "module": req.module,
-            "source_set": req.source_set,
-            "component_kind": req.component_kind,
-            "exported_only": req.exported_only,
-            "action": req.action,
-            "scheme": req.scheme,
-            "host": req.host,
-            "port": req.port,
-            "mime_type": req.mime_type,
-            "path_prefix": req.path_prefix,
-            "permission": req.permission,
-            "include_unresolved": req.include_unresolved,
-        }))?;
+        let params_hash = req.cursor_params_hash()?;
 
         let expected_kinds: &[CursorKind] = if req.view == "components" {
             &[CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text]

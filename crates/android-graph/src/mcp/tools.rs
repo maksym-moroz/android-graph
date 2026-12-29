@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use store::query::{
     BlastRadiusRequest, DiBindingItem, FindDiBindingRequest, GraphStatusRequest,
     ManifestEntrypointsRequest, QueryEngine, RoomDiffQueryRequest, TracePathRequest,
+    blast_budget_key,
 };
 
 use crate::freshness::assess_freshness;
@@ -25,8 +26,8 @@ use crate::types::{FreshnessOptions, FreshnessState};
 
 use super::wire::{
     MAX_MCP_RESPONSE_BYTES, bounded_dual_error, build_dual_success, cumulative_json_bytes,
-    fit_or_item_too_large, hash_effective_params, item_too_large_error, knowledge_to_confidence,
-    map_app_error, map_query_error, paginate_to_wire, serialized_wire_size,
+    fit_or_item_too_large, item_too_large_error, knowledge_to_confidence, map_app_error,
+    map_query_error, paginate_to_wire, serialized_wire_size,
 };
 
 const DEFAULT_LIMIT: usize = 15;
@@ -34,7 +35,6 @@ const MAX_LIMIT: usize = 50;
 const DEFAULT_MAX_HOPS: u32 = 12;
 const MAX_TRACE_HOPS: u32 = 30;
 const DEFAULT_UNRESOLVED_LIMIT: usize = 10;
-const MAX_BLAST_RELAXATIONS: usize = 200_000;
 
 const VALID_BLAST_SECTIONS: &[&str] = &[
     "summary",
@@ -606,18 +606,11 @@ fn exec_module_blast_radius(
         Ok(r) => r,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
-    let params_hash = match hash_effective_params(&json!({
-        "target": req.target,
-        "target_kind": req.target_kind,
-        "max_depth": req.max_depth,
-        "section": req.section,
-        "include_tests": req.include_tests,
-        "include_unresolved": req.include_unresolved,
-    })) {
+    let params_hash = match req.cursor_params_hash() {
         Ok(h) => h,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
-    let budget_key = format!("relax:{MAX_BLAST_RELAXATIONS}");
+    let budget_key = blast_budget_key();
     let projected: Vec<Value> = resp
         .page
         .items
@@ -695,28 +688,7 @@ fn exec_find_di_binding(
         Ok(r) => r,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
-    let effective_mode = match req.match_mode.as_str() {
-        "auto" => {
-            if req.type_query.contains('.') {
-                "exact_fqn"
-            } else {
-                "simple_name"
-            }
-        }
-        other => other,
-    };
-    let params_hash = match hash_effective_params(&json!({
-        "type_query": req.type_query,
-        "match_mode": effective_mode,
-        "qualifier_filter": req.qualifier_filter,
-        "build_id": req.build_id,
-        "gradle_project": req.gradle_project,
-        "source_set": req.source_set,
-        "family": req.family,
-        "include_tests": req.include_tests,
-        "include_multibindings": req.include_multibindings,
-        "include_unresolved": req.include_unresolved,
-    })) {
+    let params_hash = match req.cursor_params_hash() {
         Ok(h) => h,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
@@ -791,22 +763,7 @@ fn exec_manifest_entrypoints(
         Ok(p) => p,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
-    let params_hash = match hash_effective_params(&json!({
-        "view": req.view,
-        "component_id": req.component_id,
-        "module": req.module,
-        "source_set": req.source_set,
-        "component_kind": req.component_kind,
-        "exported_only": req.exported_only,
-        "action": req.action,
-        "scheme": req.scheme,
-        "host": req.host,
-        "port": req.port,
-        "mime_type": req.mime_type,
-        "path_prefix": req.path_prefix,
-        "permission": req.permission,
-        "include_unresolved": req.include_unresolved,
-    })) {
+    let params_hash = match req.cursor_params_hash() {
         Ok(h) => h,
         Err(e) => return map_query_error(&e, id, protocol_version),
     };
