@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound `.github/workflows/release.yml` `publish` job to `GH_REPO: ${{ github.repository }}` so checkout-free release publication has repository context.
+
+### Changed
+
+- Added a `validate` job to `.github/workflows/release.yml` asserting the pushed release tag matches `workspace.package.version` in `Cargo.toml` (and that `android-graph` inherits it).
+- Bundled `projections-pack/` into release tarballs and added post-download archive, checksum, and repository-context verification in `publish`.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added
