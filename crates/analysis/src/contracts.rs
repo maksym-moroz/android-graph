@@ -22,7 +22,7 @@ use crate::source::{
 use crate::syntax::{ParsedSyntax, grammar_for};
 
 /// Phase A extraction + discovery policy version.
-pub const EXTRACTOR_VERSION: u32 = 5;
+pub const EXTRACTOR_VERSION: u32 = 6;
 /// Phase B resolution + IDs + semantic_hash version.
 pub const RESOLVER_VERSION: u32 = 5;
 /// Query, traversal, sorting, and cursor semantics version (independent of `RESOLVER_VERSION`).
