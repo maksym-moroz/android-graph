@@ -403,7 +403,7 @@ mod tests {
             ],
         );
         let round = decode_cursor(&cursor).unwrap();
-        let kinds = [CursorKind::NullFlag, CursorKind::Text, CursorKind::Text];
+        let kinds = [CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text];
         assert!(
             validate_cursor_binding(
                 &round,
@@ -414,6 +414,19 @@ mod tests {
                 &kinds
             )
             .is_ok()
+        );
+        let mut bad_marker = round.clone();
+        bad_marker.sort_tuple[0] = CursorValue::Int(1);
+        assert_eq!(
+            validate_cursor_binding(
+                &bad_marker,
+                &snap,
+                "manifest_entrypoints",
+                [4u8; 32],
+                Some("default"),
+                &kinds
+            ),
+            Err(QueryError::InvalidCursor)
         );
         assert_eq!(
             validate_cursor_binding(
@@ -4502,6 +4515,259 @@ object DbModule {
             "proven-incompatible guarded edge must not emit UNKNOWN_APPLICABILITY: {:?}",
             resp.page.completeness.limitations
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boundary_hardening_sqlite_glob_checks_paths_and_corrupt_rows() {
+        // 1. L4-03: unrelated sqliteX table must NOT be treated as an empty database.
+        let mem_x = Connection::open_in_memory().unwrap();
+        mem_x.execute_batch("CREATE TABLE sqliteX(v TEXT);").unwrap();
+        assert!(matches!(
+            inspect_db_state(&mem_x).unwrap(),
+            DbState::Inconsistent(_)
+        ));
+
+        // 2. L4-11: diagnostics CHECK rejects domain='file' without file_id, allows global 'gradle'.
+        let mem_diag = Connection::open_in_memory().unwrap();
+        install_schema_atomic(&mem_diag).unwrap();
+        let hash = [0u8; 32];
+        assert!(
+            mem_diag
+                .execute(
+                    "INSERT INTO diagnostics(id, domain, severity, reason_code, message_key, params_json, semantic_hash)
+                     VALUES('d:file', 'file', 'warning', 'UNSUPPORTED_DSL', 'k', '{}', ?1)",
+                    [hash.as_slice()],
+                )
+                .is_err()
+        );
+        mem_diag
+            .execute(
+                "INSERT INTO diagnostics(id, domain, severity, reason_code, message_key, params_json, semantic_hash)
+                 VALUES('d:gradle', 'gradle', 'warning', 'UNSUPPORTED_DSL', 'k', '{}', ?1)",
+                [hash.as_slice()],
+            )
+            .unwrap();
+
+        // 3. L4-04: validate_plan rejects root-valued settings_path and IntrinsicFile.path.
+        let dir = temp_dir("boundary_hardening");
+        let db = dir.join("graph.db");
+        let mut w = open_writer(&db, "/repo").unwrap();
+        let f_ok = mk_file("settings.gradle.kts", 1, ParseStatus::Ok, Vec::new());
+        let base_plan = PublicationPlan {
+            baseline: None,
+            canonical_analysis_root: "/repo".to_string(),
+            resolution_options_hash: [0u8; 32],
+            input_manifest_digest: [1u8; 32],
+            root_project_name: Some("Demo".to_string()),
+            settings_path: Some(RepoPath::new_non_empty("settings.gradle.kts").unwrap()),
+            git_commit: None,
+            git_dirty: None,
+            upserted_files: vec![f_ok.clone()],
+            removed_files: Vec::new(),
+            affected_domains: vec![
+                empty_domain(DomainKind::Gradle, [1u8; 32]),
+                empty_domain(DomainKind::Room, [2u8; 32]),
+                empty_domain(DomainKind::Manifest, [3u8; 32]),
+                empty_domain(DomainKind::Di, [4u8; 32]),
+            ],
+        };
+        let mut bad_settings = base_plan.clone();
+        bad_settings.settings_path = Some(RepoPath::root());
+        assert!(matches!(
+            publish(&mut w, &bad_settings, || Ok(())),
+            Err(StoreError::CorruptIndex(_))
+        ));
+        assert_eq!(read_plan_snapshot(&db, "/repo").unwrap(), None);
+
+        let mut bad_file = base_plan.clone();
+        bad_file.upserted_files[0].path = RepoPath::root();
+        assert!(matches!(
+            publish(&mut w, &bad_file, || Ok(())),
+            Err(StoreError::CorruptIndex(_))
+        ));
+        assert_eq!(read_plan_snapshot(&db, "/repo").unwrap(), None);
+
+        // Publish valid snapshot for corruption tests below.
+        publish(&mut w, &base_plan, || Ok(())).unwrap();
+        drop(w);
+
+        // 4. L4-13: regular file as parent directory -> IndexInaccessible (not CorruptIndex).
+        let file_parent = dir.join("not_a_dir");
+        std::fs::write(&file_parent, b"x").unwrap();
+        assert_eq!(
+            QueryEngine::open(&file_parent.join("graph.db"), "/repo", false).err(),
+            Some(QueryError::IndexInaccessible)
+        );
+
+        // 5. L4-08: invalid domain and parse_status in DB fail diff_snapshots with CorruptIndex.
+        let db_bad_dom = dir.join("bad_dom.db");
+        std::fs::copy(&db, &db_bad_dom).unwrap();
+        {
+            let c = Connection::open(&db_bad_dom).unwrap();
+            c.execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO nodes(id, domain, kind, label, knowledge, semantic_json, semantic_hash)
+                 VALUES('n:bad', 'invalid', 'module', 'x', 'declared', '{}', X'0000000000000000000000000000000000000000000000000000000000000000');",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            diff_snapshots(&db, &db_bad_dom, &SnapshotDiffOptions::default()),
+            Err(StoreError::CorruptIndex(_))
+        ));
+
+        let db_bad_ps = dir.join("bad_ps.db");
+        std::fs::copy(&db, &db_bad_ps).unwrap();
+        {
+            let c = Connection::open(&db_bad_ps).unwrap();
+            c.execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE files SET parse_status = 'bogus';",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            diff_snapshots(&db, &db_bad_ps, &SnapshotDiffOptions::default()),
+            Err(StoreError::CorruptIndex(_))
+        ));
+
+        // 6. L4-02 & L4-09: end_line overflow and non-contiguous Room pk_position fail loud.
+        let db_room = dir.join("room_pk.db");
+        let mut wr = open_writer(&db_room, "/repo").unwrap();
+        let schema_json = r#"{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "h1",
+    "entities": [{
+      "tableName": "Pair",
+      "createSql": "CREATE TABLE IF NOT EXISTS `Pair` (`a` INTEGER NOT NULL, `b` INTEGER NOT NULL, PRIMARY KEY(`a`, `b`))",
+      "fields": [
+        {"fieldPath": "a", "columnName": "a", "affinity": "INTEGER", "notNull": true},
+        {"fieldPath": "b", "columnName": "b", "affinity": "INTEGER", "notNull": true}
+      ],
+      "primaryKey": {"autoGenerate": false, "columnNames": ["a", "b"]},
+      "indices": [],
+      "foreignKeys": []
+    }],
+    "views": [],
+    "setupQueries": []
+  }
+}"#;
+        let rp_room = RepoPath::new_non_empty("app/schemas/com.example.Db/1.json").unwrap();
+        let sf = analysis::source::SourceFile {
+            path: &rp_room,
+            bytes: schema_json.as_bytes(),
+        };
+        let intr = analysis::dispatch::extract_intrinsic(sf, ParserKind::Json).unwrap();
+        let inv_empty = analysis::source::RepoInventory {
+            files: vec![],
+            resolutions: vec![],
+            referenced_missing_paths: vec![],
+            declared_resolutions: vec![],
+            room_schema_roots: vec![],
+        };
+        let g_ctx = analysis::model::gradle::GradleContextFacts::empty();
+        let r_facts = vec![(&intr, intr.facts.room.as_ref().unwrap())];
+        let room_out = analysis::room::resolve(
+            [2u8; 32],
+            &r_facts,
+            &inv_empty,
+            &g_ctx,
+            &analysis::contracts::ResolutionOptions::v1_default(),
+        );
+        let mut room_plan = base_plan.clone();
+        room_plan.upserted_files.push(intr);
+        room_plan.affected_domains[1] = room_out;
+        publish(&mut wr, &room_plan, || Ok(())).unwrap();
+        drop(wr);
+
+        for bad_pos in [1i64, 3i64] {
+            let db_bad_pk = dir.join(format!("room_pk_{bad_pos}.db"));
+            std::fs::copy(&db_room, &db_bad_pk).unwrap();
+            {
+                let c = Connection::open(&db_bad_pk).unwrap();
+                c.execute(
+                    "UPDATE room_columns SET pk_position = ?1 WHERE column_name = 'b'",
+                    [bad_pos],
+                )
+                .unwrap();
+            }
+            let qe = QueryEngine::open(&db_bad_pk, "/repo", false).unwrap();
+            let err = qe
+                .load_room_diff_inputs(&RoomDiffQueryRequest {
+                    history_id: None,
+                    export_root: None,
+                    database_fqn: None,
+                    from_version: None,
+                    to_version: None,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, QueryError::CorruptIndex(_)),
+                "expected CorruptIndex for pk_position={bad_pos}, got {err:?}"
+            );
+        }
+
+        // L4-02: overflowed end_line/end_col in node_evidence fails loud in manifest_entrypoints.
+        let db_ev = dir.join("ev_overflow.db");
+        let mut we = open_writer(&db_ev, "/repo").unwrap();
+        let xml = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application><activity android:name="com.example.Main" android:exported="true" /></application>
+</manifest>"#;
+        let rp_man = RepoPath::new_non_empty("app/src/main/AndroidManifest.xml").unwrap();
+        let mf = analysis::source::SourceFile {
+            path: &rp_man,
+            bytes: xml.as_bytes(),
+        };
+        let mintr = analysis::dispatch::extract_intrinsic(mf, ParserKind::Xml).unwrap();
+        let m_facts = vec![(&mintr, mintr.facts.manifest.as_ref().unwrap())];
+        let mout = analysis::manifest::resolve(
+            [3u8; 32],
+            &m_facts,
+            &inv_empty,
+            &g_ctx,
+            &analysis::contracts::ResolutionOptions::v1_default(),
+        );
+        let mut mplan = base_plan;
+        mplan.upserted_files.push(mintr);
+        mplan.affected_domains[2] = mout;
+        publish(&mut we, &mplan, || Ok(())).unwrap();
+        drop(we);
+        {
+            let c = Connection::open(&db_ev).unwrap();
+            c.execute_batch(
+                "UPDATE node_evidence SET end_line = 4294967296, end_col = 4294967296;",
+            )
+            .unwrap();
+        }
+        let qe = QueryEngine::open(&db_ev, "/repo", false).unwrap();
+        let m_err = qe
+            .manifest_entrypoints(&ManifestEntrypointsRequest {
+                view: "components".to_string(),
+                component_id: None,
+                module: None,
+                source_set: None,
+                component_kind: None,
+                exported_only: false,
+                action: None,
+                scheme: None,
+                host: None,
+                port: None,
+                mime_type: None,
+                path_prefix: None,
+                permission: None,
+                include_unresolved: true,
+                limit: 50,
+                cursor: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(m_err, QueryError::CorruptIndex(_)),
+            "expected CorruptIndex on end_line/end_col overflow, got {m_err:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

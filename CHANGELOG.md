@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hardened SQLite initialization, corruption detection, and CLI/freshness boundaries:
+  - Replaced `NOT LIKE 'sqlite_%'` with literal `NOT GLOB 'sqlite_*'` in `crates/store/src/schema.rs` so unrelated `sqliteX` tables are not treated as empty DBs, and added `CHECK(domain != 'file' OR file_id IS NOT NULL)` to the `diagnostics` table DDL.
+  - Rejected root-valued `settings_path` and `IntrinsicFile.path` in `validate_plan` (`crates/store/src/index.rs`).
+  - Failed loud with `CorruptIndex` on malformed Gradle applicability JSON, out-of-range evidence `end_line`/`end_col`, duplicate or gapped Room primary-key positions, unknown `nodes`/`edges`/`diagnostics` domains, and unknown `files.parse_status` values; mapped filesystem inspection errors in `QueryEngine::open` to `IndexInaccessible`.
+  - Added `CursorKind::NonNullMarker` accepting only `Int(0)` for non-null keyset leading marker slots.
+  - Reported newly discovered oversized (`> 64 MiB`) eligible files as `FreshnessState::Stale` during full verification instead of `Unknown`.
+  - Rejected whitespace-only positional targets in CLI `blast-radius` and `trace` (matching MCP validation).
 - Fixed `SettingsExtractor::emit_diag` (`crates/analysis/src/gradle/settings.rs`) to emit `DiagnosticScope::File` and `"file"`-namespace IDs inside `IntrinsicFile.file_diagnostics`, preventing `CorruptIndex` failures when indexing repositories with rejected dynamic `versionCatalogs` declarations (`EXTRACTOR_VERSION` bumped `5` → `6`).
 - Bound `.github/workflows/release.yml` `publish` job to `GH_REPO: ${{ github.repository }}` so checkout-free release publication has repository context.
 
