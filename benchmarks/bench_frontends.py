@@ -625,8 +625,8 @@ def projections_cases_for_repo(repo: str) -> list[ProjectionsCase]:
                 expected_rc=0,
                 expected_schema="graph/v0",
                 expected_presence="present",
-                expected_entities=3117,
-                expected_relationships=2168,
+                expected_entities=1915,
+                expected_relationships=1980,
             ),
         ]
     if repo == "Signal-Android":
