@@ -1,0 +1,39 @@
+format: projections.comparator
+version: 0
+description: Classifies Room schema removals, narrowing nullability transitions, and type changes as potential data loss.
+
+classify:
+  annotation: >-
+    change.status == 'removed' && (item.kind == 'table' || item.kind == 'column')
+      ? {'risk': 'potential-data-loss', 'reason': 'removed-' + item.kind}
+      : change.status == 'modified' && item.kind == 'column' && beforeItem != null && afterItem != null
+          && ('nullable' in beforeItem.data) && ('nullable' in afterItem.data)
+          && beforeItem.data.nullable == true && afterItem.data.nullable == false
+        ? {'risk': 'potential-data-loss', 'reason': 'narrowed-nullability'}
+        : change.status == 'modified' && item.kind == 'column' && beforeItem != null && afterItem != null
+            && beforeItem.data.type != afterItem.data.type
+          ? {'risk': 'potential-data-loss', 'reason': 'column-type-changed'}
+          : null
+  summary: >-
+    change.status == 'removed' && (item.kind == 'table' || item.kind == 'column')
+      ? 'Potential data loss: removed ' + item.kind + ' ' + beforeItem.label
+      : change.status == 'modified' && item.kind == 'column' && beforeItem != null && afterItem != null
+          && ('nullable' in beforeItem.data) && ('nullable' in afterItem.data)
+          && beforeItem.data.nullable == true && afterItem.data.nullable == false
+        ? 'Potential data loss: column ' + afterItem.label + ' changed nullable true -> false'
+        : change.status == 'modified' && item.kind == 'column' && beforeItem != null && afterItem != null
+            && beforeItem.data.type != afterItem.data.type
+          ? 'Potential data loss: column ' + afterItem.label + ' type changed ' + beforeItem.data.type + ' -> ' + afterItem.data.type
+          : null
+
+steps:
+  add:
+    - changes: annotation != null && annotation.risk == 'potential-data-loss'
+      kind: remove
+      place: start
+      summary: "'Potential data loss schema changes (' + string(size(members)) + ')'"
+
+metadata:
+  values:
+    potentialDataLossChangeIds: >-
+      changes.filter(c, c.id in annotations && annotations[c.id] != null && annotations[c.id].risk == 'potential-data-loss').map(c, c.id)

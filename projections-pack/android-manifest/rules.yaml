@@ -1,0 +1,35 @@
+format: projections.rules
+version: 0
+
+rules:
+  - id: exported-component-review
+    description: Exported non-launcher components should declare a non-empty literal permission.
+    enforcement: advisory
+    must:
+      select:
+        kind: android-component
+        data:
+          exported: true
+      expression: >-
+        item.data.isLauncherOnly == true
+          || (('permission' in item.data) && item.data.permission != null && size(item.data.permission) > 0
+              && (!('permissionSymbolic' in item.data) || item.data.permissionSymbolic == false))
+      message: "'Exported non-launcher component ' + item.label + ' declares no literal permission'"
+
+  - id: no-unresolved-exported-state
+    description: Components should avoid unresolved or ambiguous android:exported states.
+    enforcement: advisory
+    must:
+      select:
+        kind: android-component
+        where: >-
+          item.data.exportedResolution in [
+            'unresolved',
+            'placeholder',
+            'resource',
+            'invalid',
+            'missing-required-api31',
+            'provider-legacy-default'
+          ]
+      expression: "false"
+      message: "'Component ' + item.label + ' has non-resolved android:exported state: ' + item.data.exportedResolution"

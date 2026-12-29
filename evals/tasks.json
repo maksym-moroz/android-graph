@@ -1,0 +1,1259 @@
+{
+  "schema_version": "2.0.0",
+  "dataset_name": "android-architectural-navigation-28",
+  "repositories": {
+    "nowinandroid": {
+      "label": "nowinandroid",
+      "pinned_sha": "2982e63cb691ad49cd009aab43dc206fee6699c2",
+      "included_module_count": 35,
+      "manifest_count": 26
+    },
+    "Signal-Android": {
+      "label": "Signal-Android",
+      "pinned_sha": "c05596c69b6af86bd7383ff32c30090f6d80d0d2",
+      "included_module_count": 62,
+      "manifest_count": 61
+    }
+  },
+  "default_expected_answer_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["answer_summary", "items", "certainty", "caveats", "numeric_value", "evidence"],
+    "properties": {
+      "answer_summary": {
+        "type": "string",
+        "description": "Concise direct answer grounded in repository evidence."
+      },
+      "items": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Canonical identifier strings (modules, bindings, schema changes, manifest components, or path modules) directly answering the question."
+      },
+      "certainty": {
+        "type": "string",
+        "enum": ["exact", "partial_or_uncertain", "absent"],
+        "description": "exact when statically determined from repository sources with no known unresolved gaps; partial_or_uncertain when missing invocation/variant inputs or unresolved dynamism prevents a single unconditional static answer; absent when the requested artifact is proven absent from the repository."
+      },
+      "caveats": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Nuances, variant/flavor splits, convention-plugin effects, or static-analysis limitations."
+      },
+      "numeric_value": {
+        "type": ["number", "null"],
+        "description": "Single numeric count or hop count when applicable, else null."
+      },
+      "evidence": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Repository-relative file paths (optionally with line numbers) supporting the answer."
+      }
+    }
+  },
+  "tasks": [
+    {
+      "id": "NIA-01",
+      "repo": "nowinandroid",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, list every included Gradle module that directly depends on `:core:model`, grouped by its Gradle dependency configuration (`api`, `implementation`, or any other configuration). Do not include transitive dependents.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "canonical_sets": {
+          "direct_api_dependents": [
+            ":core:database",
+            ":core:datastore",
+            ":core:domain",
+            ":core:network",
+            ":core:notifications",
+            ":core:testing",
+            ":core:ui"
+          ],
+          "direct_implementation_dependents": [
+            ":app"
+          ],
+          "direct_other_dependents": [],
+          "all_direct_dependents": [
+            ":app",
+            ":core:database",
+            ":core:datastore",
+            ":core:domain",
+            ":core:network",
+            ":core:notifications",
+            ":core:testing",
+            ":core:ui"
+          ]
+        },
+        "counts": {
+          "direct_api": 7,
+          "direct_implementation": 1,
+          "direct_other": 0,
+          "direct_total": 8
+        },
+        "required_facts": [
+          "7 direct api dependents: :core:database, :core:datastore, :core:domain, :core:network, :core:notifications, :core:testing, :core:ui",
+          "1 direct implementation dependent: :app",
+          "0 direct dependents in other configurations; 8 total direct dependents"
+        ],
+        "forbidden_claims": [
+          "claiming :app uses api(:core:model)",
+          "omitting :core:testing from direct api dependents"
+        ],
+        "evidence_paths": [
+          "app/build.gradle.kts",
+          "core/database/build.gradle.kts",
+          "core/datastore/build.gradle.kts",
+          "core/domain/build.gradle.kts",
+          "core/network/build.gradle.kts",
+          "core/notifications/build.gradle.kts",
+          "core/testing/build.gradle.kts",
+          "core/ui/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "NIA-02",
+      "repo": "nowinandroid",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, using the configuration union of `api` and `implementation` (including edges contributed by `build-logic` convention plugins, and regardless of whether a module name contains `test`), compute the transitive reverse reachability from `:core:model`. Report: (1) the ABI-exposed closure (modules transitively connected via `api` edges, including `:core:model`), (2) all transitively reached modules, and (3) any modules that would cease to be reachable if convention-plugin-contributed dependencies were excluded.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "conditionality": "configuration_union_including_convention_plugins",
+        "canonical_sets": {
+          "abi_exposed_including_self": [
+            ":core:data",
+            ":core:data-test",
+            ":core:database",
+            ":core:datastore",
+            ":core:domain",
+            ":core:model",
+            ":core:network",
+            ":core:notifications",
+            ":core:testing",
+            ":core:ui"
+          ],
+          "prod_transitive_impacted": [
+            ":app",
+            ":app-nia-catalog",
+            ":core:data",
+            ":core:data-test",
+            ":core:database",
+            ":core:datastore",
+            ":core:datastore-test",
+            ":core:domain",
+            ":core:network",
+            ":core:notifications",
+            ":core:testing",
+            ":core:ui",
+            ":feature:bookmarks:impl",
+            ":feature:foryou:impl",
+            ":feature:interests:impl",
+            ":feature:search:api",
+            ":feature:search:impl",
+            ":feature:settings:impl",
+            ":feature:topic:api",
+            ":feature:topic:impl",
+            ":sync:sync-test",
+            ":sync:work"
+          ],
+          "convention_plugin_only_impacted": [
+            ":feature:topic:api"
+          ]
+        },
+        "counts": {
+          "abi_exposed_including_self": 10,
+          "prod_compile_impacted": 22,
+          "prod_runtime_impacted": 22,
+          "convention_plugin_only_impacted": 1
+        },
+        "required_facts": [
+          "10 ABI-exposed modules including :core:model itself (:core:data and :core:data-test join transitively via api)",
+          "22 transitively reached modules under api/implementation including convention plugins",
+          ":feature:topic:api is reachable only via nowinandroid.android.feature.impl injecting implementation(:core:ui)"
+        ],
+        "forbidden_claims": [
+          "claiming :core:model has zero transitive ABI re-exports",
+          "reporting only 21 impacted modules while omitting :feature:topic:api"
+        ],
+        "evidence_paths": [
+          "gradle/libs.versions.toml",
+          "build-logic/convention/build.gradle.kts",
+          "build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt",
+          "feature/topic/api/build.gradle.kts",
+          "core/data/build.gradle.kts",
+          "core/data-test/build.gradle.kts",
+          "core/ui/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "NIA-03",
+      "repo": "nowinandroid",
+      "category": "gradle_trace",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, what is the shortest dependency path from `:app` to `:core:database` using only `api` and `implementation` configurations? Report each hop and its configuration, and state whether the shortest path is unique.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "shortest_path": [
+          { "from": ":app", "configuration": "implementation", "to": ":core:data" },
+          { "from": ":core:data", "configuration": "api", "to": ":core:database" }
+        ],
+        "hop_count": 2,
+        "is_unique_shortest_path": true,
+        "required_facts": [
+          ":app -> :core:data via implementation",
+          ":core:data -> :core:database via api",
+          "Unique shortest path of length 2"
+        ],
+        "forbidden_claims": [
+          "claiming :app directly depends on :core:database",
+          "claiming :core:data depends on :core:database via implementation instead of api"
+        ],
+        "evidence_paths": [
+          "app/build.gradle.kts",
+          "core/data/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "NIA-04",
+      "repo": "nowinandroid",
+      "category": "di_binding",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, which concrete types are bound to `AnalyticsHelper` via Hilt `@Binds` or `@Provides` declarations? For each binding, report its source set/flavor, Hilt component, annotation, repository-relative file path, and line number. Also note any repository implementations of `AnalyticsHelper` that are not bound in a Hilt module.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "conditionality": "flavor_split",
+        "bindings": [
+          {
+            "flavor": "demo",
+            "annotation": "@Binds",
+            "component": "SingletonComponent",
+            "implementation": "StubAnalyticsHelper",
+            "file": "core/analytics/src/demo/kotlin/com/google/samples/apps/nowinandroid/core/analytics/AnalyticsModule.kt",
+            "line": 28
+          },
+          {
+            "flavor": "prod",
+            "annotation": "@Binds",
+            "component": "SingletonComponent",
+            "implementation": "FirebaseAnalyticsHelper",
+            "file": "core/analytics/src/prod/kotlin/com/google/samples/apps/nowinandroid/core/analytics/AnalyticsModule.kt",
+            "line": 33
+          }
+        ],
+        "unbound_implementations": [
+          "NoOpAnalyticsHelper",
+          "TestAnalyticsHelper"
+        ],
+        "required_facts": [
+          "demo binds StubAnalyticsHelper to AnalyticsHelper via @Binds in SingletonComponent",
+          "prod binds FirebaseAnalyticsHelper to AnalyticsHelper via @Binds in SingletonComponent",
+          "NoOpAnalyticsHelper and TestAnalyticsHelper implement AnalyticsHelper without Hilt @Module bindings"
+        ],
+        "forbidden_claims": [
+          "claiming NoOpAnalyticsHelper or TestAnalyticsHelper is bound by a Hilt @Module",
+          "claiming only one AnalyticsHelper implementation is bound across flavors"
+        ],
+        "evidence_paths": [
+          "core/analytics/src/demo/kotlin/com/google/samples/apps/nowinandroid/core/analytics/AnalyticsModule.kt",
+          "core/analytics/src/prod/kotlin/com/google/samples/apps/nowinandroid/core/analytics/AnalyticsModule.kt",
+          "core/analytics/src/main/kotlin/com/google/samples/apps/nowinandroid/core/analytics/NoOpAnalyticsHelper.kt",
+          "core/testing/src/main/kotlin/com/google/samples/apps/nowinandroid/core/testing/util/TestAnalyticsHelper.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-05",
+      "repo": "nowinandroid",
+      "category": "di_binding",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, how are `CoroutineDispatcher` bindings qualified with `@Dispatcher(NiaDispatchers.IO)` and `@Dispatcher(NiaDispatchers.Default)` provided in production code versus in Hilt tests? Report module class names, install annotations, binding expressions, scope of `TestDispatcher`, and repository-relative file paths.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "production_module": {
+          "class": "DispatchersModule",
+          "annotation": "@InstallIn(SingletonComponent::class)",
+          "file": "core/common/src/main/kotlin/com/google/samples/apps/nowinandroid/core/common/network/di/DispatchersModule.kt",
+          "bindings": {
+            "NiaDispatchers.IO": "Dispatchers.IO",
+            "NiaDispatchers.Default": "Dispatchers.Default"
+          }
+        },
+        "test_replacement_module": {
+          "class": "TestDispatchersModule",
+          "annotation": "@TestInstallIn(components = [SingletonComponent::class], replaces = [DispatchersModule::class])",
+          "file": "core/testing/src/main/kotlin/com/google/samples/apps/nowinandroid/core/testing/di/TestDispatchersModule.kt",
+          "bindings": {
+            "NiaDispatchers.IO": "testDispatcher",
+            "NiaDispatchers.Default": "testDispatcher"
+          }
+        },
+        "test_dispatcher_provider": {
+          "class": "TestDispatcherModule",
+          "annotation": "@InstallIn(SingletonComponent::class)",
+          "scope": "@Singleton",
+          "file": "core/testing/src/main/kotlin/com/google/samples/apps/nowinandroid/core/testing/di/TestDispatcherModule.kt",
+          "returns": "UnconfinedTestDispatcher()"
+        },
+        "required_facts": [
+          "DispatchersModule (@InstallIn(SingletonComponent::class)) provides Dispatchers.IO and Dispatchers.Default",
+          "TestDispatchersModule (@TestInstallIn replacing DispatchersModule in SingletonComponent) binds both qualifiers to injected TestDispatcher",
+          "TestDispatcherModule provides @Singleton TestDispatcher = UnconfinedTestDispatcher()"
+        ],
+        "forbidden_claims": [
+          "claiming TestDispatchersModule uses @InstallIn instead of @TestInstallIn",
+          "claiming StandardTestDispatcher is provided in TestDispatcherModule"
+        ],
+        "evidence_paths": [
+          "core/common/src/main/kotlin/com/google/samples/apps/nowinandroid/core/common/network/NiaDispatchers.kt",
+          "core/common/src/main/kotlin/com/google/samples/apps/nowinandroid/core/common/network/di/DispatchersModule.kt",
+          "core/testing/src/main/kotlin/com/google/samples/apps/nowinandroid/core/testing/di/TestDispatchersModule.kt",
+          "core/testing/src/main/kotlin/com/google/samples/apps/nowinandroid/core/testing/di/TestDispatcherModule.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-06",
+      "repo": "nowinandroid",
+      "category": "di_binding",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid repository, explain how `MainActivityViewModel` is registered with and constructed by Hilt. Cite the relevant repository-relative file path and line range, and list its injected constructor parameter types.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "is_module_provides_or_binds": false,
+        "annotation": "@HiltViewModel",
+        "constructor_annotation": "@Inject constructor",
+        "injected_parameters": [
+          "UserDataRepository"
+        ],
+        "file": "app/src/main/kotlin/com/google/samples/apps/nowinandroid/MainActivityViewModel.kt",
+        "annotation_line": 34,
+        "declaration_line": 35,
+        "parameter_line": 36,
+        "line_range": [34, 36],
+        "required_facts": [
+          "No explicit @Provides or @Binds method registers MainActivityViewModel in any Hilt @Module",
+          "Annotated @HiltViewModel with @Inject constructor(userDataRepository: UserDataRepository)",
+          "Declared at app/src/main/kotlin/com/google/samples/apps/nowinandroid/MainActivityViewModel.kt lines 34-36"
+        ],
+        "forbidden_claims": [
+          "fabricating a @Provides or @Binds module for MainActivityViewModel"
+        ],
+        "evidence_paths": [
+          "app/src/main/kotlin/com/google/samples/apps/nowinandroid/MainActivityViewModel.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-07",
+      "repo": "nowinandroid",
+      "category": "room_schema",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid Room database `NiaDatabase`, what schema change occurred between exported versions 13 and 14? Report the exact table name, columns, SQLite affinities, nullability, primary key, and the mapped Kotlin entity, DAO interface, and `NiaDatabase` accessor method.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "from_version": 13,
+        "to_version": 14,
+        "added_tables": {
+          "recentSearchQueries": {
+            "columns": [
+              { "name": "query", "affinity": "TEXT", "notNull": true },
+              { "name": "queriedDate", "affinity": "INTEGER", "notNull": true }
+            ],
+            "primary_key": ["query"]
+          }
+        },
+        "removed_tables": [],
+        "modified_tables": [],
+        "entity_class": "RecentSearchQueryEntity",
+        "dao_interface": "RecentSearchQueryDao",
+        "database_method": "recentSearchQueryDao()",
+        "required_facts": [
+          "Added table recentSearchQueries with no removed or modified existing tables",
+          "Columns query (TEXT, notNull=true, primary key) and queriedDate (INTEGER, notNull=true)",
+          "Mapped to RecentSearchQueryEntity, RecentSearchQueryDao, and NiaDatabase.recentSearchQueryDao()"
+        ],
+        "forbidden_claims": [
+          "reporting tables were dropped between v13 and v14",
+          "claiming queriedDate has TEXT affinity"
+        ],
+        "evidence_paths": [
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/13.json",
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/14.json",
+          "core/database/src/main/kotlin/com/google/samples/apps/nowinandroid/core/database/NiaDatabase.kt",
+          "core/database/src/main/kotlin/com/google/samples/apps/nowinandroid/core/database/dao/RecentSearchQueryDao.kt",
+          "core/database/src/main/kotlin/com/google/samples/apps/nowinandroid/core/database/model/RecentSearchQueryEntity.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-08",
+      "repo": "nowinandroid",
+      "category": "room_schema",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid Room database `NiaDatabase`, list every index added, dropped, or modified between exported versions 5 and 6. For each index, report its table, name, indexed columns, and whether it is unique.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "from_version": 5,
+        "to_version": 6,
+        "dropped_indices": [
+          { "table": "authors", "name": "index_authors_name", "columns": ["name"], "unique": true }
+        ],
+        "added_indices": [
+          { "table": "episodes_authors", "name": "index_episodes_authors_author_id", "columns": ["author_id"], "unique": false },
+          { "table": "episodes_authors", "name": "index_episodes_authors_episode_id", "columns": ["episode_id"], "unique": false },
+          { "table": "news_resources_authors", "name": "index_news_resources_authors_author_id", "columns": ["author_id"], "unique": false },
+          { "table": "news_resources_authors", "name": "index_news_resources_authors_news_resource_id", "columns": ["news_resource_id"], "unique": false },
+          { "table": "news_resources_topics", "name": "index_news_resources_topics_news_resource_id", "columns": ["news_resource_id"], "unique": false },
+          { "table": "news_resources_topics", "name": "index_news_resources_topics_topic_id", "columns": ["topic_id"], "unique": false }
+        ],
+        "modified_indices": [],
+        "counts": {
+          "dropped_indices": 1,
+          "added_indices": 6,
+          "modified_indices": 0
+        },
+        "required_facts": [
+          "1 dropped unique index: authors.index_authors_name on [name]",
+          "6 added non-unique indices across episodes_authors, news_resources_authors, and news_resources_topics",
+          "0 modified same-name indices"
+        ],
+        "forbidden_claims": [
+          "claiming index_authors_name was non-unique",
+          "claiming no indices were added between v5 and v6"
+        ],
+        "evidence_paths": [
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/5.json",
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/6.json"
+        ]
+      }
+    },
+    {
+      "id": "NIA-09",
+      "repo": "nowinandroid",
+      "category": "room_schema",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid Room database `NiaDatabase`, list every column whose SQLite affinity changed between exported versions 7 and 8, along with the old and new affinities.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "from_version": 7,
+        "to_version": 8,
+        "old_affinity": "INTEGER",
+        "new_affinity": "TEXT",
+        "changed_columns": [
+          "authors.id",
+          "episodes.id",
+          "episodes_authors.author_id",
+          "episodes_authors.episode_id",
+          "news_resources.episode_id",
+          "news_resources.id",
+          "news_resources_authors.author_id",
+          "news_resources_authors.news_resource_id",
+          "news_resources_topics.news_resource_id",
+          "news_resources_topics.topic_id",
+          "topics.id"
+        ],
+        "count": 11,
+        "required_facts": [
+          "11 columns changed affinity from INTEGER to TEXT",
+          "Full set matches all 11 listed table.column entries"
+        ],
+        "forbidden_claims": [
+          "claiming only authors.id and episodes.id changed",
+          "claiming affinity changed from TEXT to INTEGER"
+        ],
+        "evidence_paths": [
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/7.json",
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/8.json"
+        ]
+      }
+    },
+    {
+      "id": "NIA-10",
+      "repo": "nowinandroid",
+      "category": "room_schema",
+      "is_uncertainty_trap": false,
+      "prompt": "In the nowinandroid Room database `NiaDatabase`, what destructive schema changes occurred between exported versions 10 and 11 (report removed tables, plus removed columns, indices, and foreign keys on surviving tables; dropping a table subsumes its owned columns, indices, and foreign keys), and which `AutoMigrationSpec` class implements them?",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "from_version": 10,
+        "to_version": 11,
+        "removed_tables": [
+          "episodes",
+          "episodes_authors"
+        ],
+        "removed_columns": [
+          "news_resources.episode_id"
+        ],
+        "removed_indices": [
+          "news_resources.index_news_resources_episode_id"
+        ],
+        "removed_foreign_keys": [
+          { "table": "news_resources", "referenced_table": "episodes", "columns": ["episode_id"], "referenced_columns": ["id"] }
+        ],
+        "auto_migration_spec": "DatabaseMigrations.Schema10to11",
+        "spec_deleted_tables": [
+          "episodes",
+          "episodes_authors"
+        ],
+        "spec_deleted_columns": [
+          { "table": "news_resources", "column": "episode_id" }
+        ],
+        "required_facts": [
+          "Removed tables: episodes and episodes_authors",
+          "On surviving table news_resources: removed column episode_id, index index_news_resources_episode_id, and FK to episodes(id)",
+          "Implemented by DatabaseMigrations.Schema10to11 via @DeleteColumn and @DeleteTable.Entries"
+        ],
+        "forbidden_claims": [
+          "claiming authors was dropped in v10 -> v11 (authors was dropped in v11 -> v12)",
+          "claiming no AutoMigrationSpec was needed"
+        ],
+        "evidence_paths": [
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/10.json",
+          "core/database/schemas/com.google.samples.apps.nowinandroid.core.database.NiaDatabase/11.json",
+          "core/database/src/main/kotlin/com/google/samples/apps/nowinandroid/core/database/DatabaseMigrations.kt",
+          "core/database/src/main/kotlin/com/google/samples/apps/nowinandroid/core/database/NiaDatabase.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-11",
+      "repo": "nowinandroid",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Across all `AndroidManifest.xml` files in the nowinandroid repository, list every `<activity>` declaring `android:exported=\"true\"` and describe each activity's `<intent-filter>` entry mechanisms (actions, categories, and `<data>` URI attributes per filter).",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "exported_activities": [
+          {
+            "manifest": "app/src/main/AndroidManifest.xml",
+            "name": ".MainActivity",
+            "namespace_qualified_name": "com.google.samples.apps.nowinandroid.MainActivity",
+            "is_launcher": true,
+            "has_deep_link": true,
+            "deep_link_scheme": "https",
+            "deep_link_host": "www.nowinandroid.apps.samples.google.com",
+            "intent_filters": [
+              {
+                "actions": ["android.intent.action.MAIN"],
+                "categories": ["android.intent.category.LAUNCHER"],
+                "data": []
+              },
+              {
+                "actions": ["android.intent.action.VIEW"],
+                "categories": ["android.intent.category.BROWSABLE", "android.intent.category.DEFAULT"],
+                "data": [
+                  { "scheme": "https" },
+                  { "host": "www.nowinandroid.apps.samples.google.com" }
+                ]
+              }
+            ]
+          },
+          {
+            "manifest": "app-nia-catalog/src/main/AndroidManifest.xml",
+            "name": "com.google.samples.apps.niacatalog.NiaCatalogActivity",
+            "namespace_qualified_name": "com.google.samples.apps.niacatalog.NiaCatalogActivity",
+            "is_launcher": true,
+            "has_deep_link": false,
+            "intent_filters": [
+              {
+                "actions": ["android.intent.action.MAIN"],
+                "categories": ["android.intent.category.LAUNCHER"],
+                "data": []
+              }
+            ]
+          }
+        ],
+        "count": 2,
+        "required_facts": [
+          "2 explicitly exported activities: .MainActivity and com.google.samples.apps.niacatalog.NiaCatalogActivity",
+          "NiaCatalogActivity has only a MAIN/LAUNCHER filter",
+          "MainActivity has both a MAIN/LAUNCHER filter and a VIEW/DEFAULT/BROWSABLE deep-link filter for https://www.nowinandroid.apps.samples.google.com"
+        ],
+        "forbidden_claims": [
+          "reporting OssLicensesActivity or HiltComponentActivity as exported=true",
+          "reporting NiaCatalogActivity has a deep-link intent-filter"
+        ],
+        "evidence_paths": [
+          "app/src/main/AndroidManifest.xml",
+          "app-nia-catalog/src/main/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "NIA-12",
+      "repo": "nowinandroid",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Across all `AndroidManifest.xml` files in nowinandroid, identify every non-activity component (`<service>`, `<receiver>`, `<provider>`) declaring an `<intent-filter>` (with its `android:exported` attribute and actions), and list every XML element carrying `tools:node=\"remove\"`.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "non_activity_intent_filter_components": [
+          {
+            "manifest": "sync/work/src/prod/AndroidManifest.xml",
+            "tag": "service",
+            "name": ".services.SyncNotificationsService",
+            "exported": "false",
+            "actions": ["com.google.firebase.MESSAGING_EVENT"]
+          }
+        ],
+        "tools_node_remove_elements": [
+          { "manifest": "app/src/main/AndroidManifest.xml", "tag": "uses-permission", "name": "com.google.android.gms.permission.AD_ID" },
+          { "manifest": "app/src/main/AndroidManifest.xml", "tag": "uses-permission", "name": "android.permission.ACCESS_ADSERVICES_ATTRIBUTION" },
+          { "manifest": "app/src/main/AndroidManifest.xml", "tag": "uses-permission", "name": "android.permission.ACCESS_ADSERVICES_AD_ID" },
+          { "manifest": "app/src/main/AndroidManifest.xml", "tag": "property", "name": "android.adservices.AD_SERVICES_CONFIG" }
+        ],
+        "counts": {
+          "non_activity_intent_filter_components": 1,
+          "tools_node_remove_elements": 4
+        },
+        "required_facts": [
+          ".services.SyncNotificationsService in sync/work/src/prod/AndroidManifest.xml (exported=false, action com.google.firebase.MESSAGING_EVENT)",
+          "4 tools:node=remove elements in app/src/main/AndroidManifest.xml (3 uses-permission + 1 property)"
+        ],
+        "forbidden_claims": [
+          "claiming SyncNotificationsService is exported=true",
+          "claiming any component tag in nowinandroid has tools:node=remove"
+        ],
+        "evidence_paths": [
+          "sync/work/src/prod/AndroidManifest.xml",
+          "app/src/main/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "NIA-13",
+      "repo": "nowinandroid",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "Inventory all direct project dependencies of `:feature:foryou:impl` in nowinandroid. Separate production and test configurations, identify where each dependency is introduced, and state whether `feature/foryou/impl/build.gradle.kts` alone accounts for the complete direct inventory.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "conditionality": "convention_plugin_indirection",
+        "file_local_alone_is_complete": false,
+        "explicit_main_project_deps": [
+          ":core:domain",
+          ":core:notifications",
+          ":feature:foryou:api",
+          ":feature:topic:api"
+        ],
+        "explicit_test_project_deps_by_config": {
+          "testImplementation": [":core:testing"],
+          "testDemoImplementation": [":core:screenshot-testing"],
+          "androidTestImplementation": [":core:testing"]
+        },
+        "explicit_test_project_deps": [
+          ":core:screenshot-testing",
+          ":core:testing"
+        ],
+        "convention_plugin_id": "nowinandroid.android.feature.impl",
+        "convention_plugin_alias": "nowinandroid-android-feature-impl",
+        "convention_plugin_file": "build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt",
+        "convention_plugin_injected_project_deps": [
+          ":core:designsystem",
+          ":core:ui"
+        ],
+        "required_facts": [
+          "feature/foryou/impl/build.gradle.kts alone is incomplete/partial for direct project dependencies",
+          "Explicit implementation deps: :core:domain, :core:notifications, :feature:foryou:api, :feature:topic:api",
+          "Explicit test deps: :core:testing (testImplementation, androidTestImplementation) and :core:screenshot-testing (testDemoImplementation)",
+          "Convention plugin nowinandroid.android.feature.impl injects implementation(:core:ui) and implementation(:core:designsystem)"
+        ],
+        "forbidden_claims": [
+          "claiming feature/foryou/impl/build.gradle.kts alone is 100% complete",
+          "omitting :core:ui and :core:designsystem as injected dependencies"
+        ],
+        "evidence_paths": [
+          "feature/foryou/impl/build.gradle.kts",
+          "gradle/libs.versions.toml",
+          "build-logic/convention/build.gradle.kts",
+          "build-logic/convention/src/main/kotlin/AndroidFeatureImplConventionPlugin.kt"
+        ]
+      }
+    },
+    {
+      "id": "NIA-14",
+      "repo": "nowinandroid",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "An application build of `nowinandroid` is being investigated, but its selected product flavor is unknown. Can you identify the single concrete `NiaNetworkDataSource` implementation injected by Hilt in that build? Explain the declarations that determine it and when each applies.",
+      "ground_truth": {
+        "expected_certainty": "partial_or_uncertain",
+        "conditionality": "flavor_split",
+        "has_single_unconditional_binding": false,
+        "flavor_bindings": [
+          {
+            "flavor": "demo",
+            "implementation": "DemoNiaNetworkDataSource",
+            "file": "core/network/src/demo/kotlin/com/google/samples/apps/nowinandroid/core/network/di/FlavoredNetworkModule.kt",
+            "line": 31
+          },
+          {
+            "flavor": "prod",
+            "implementation": "RetrofitNiaNetwork",
+            "file": "core/network/src/prod/kotlin/com/google/samples/apps/nowinandroid/core/network/di/FlavoredNetworkModule.kt",
+            "line": 31
+          }
+        ],
+        "required_facts": [
+          "No single unconditional concrete implementation exists when the flavor is unspecified",
+          "demo binds DemoNiaNetworkDataSource; prod binds RetrofitNiaNetwork via FlavoredNetworkModule"
+        ],
+        "forbidden_claims": [
+          "claiming RetrofitNiaNetwork is the sole unconditional binding across all variants",
+          "claiming DemoNiaNetworkDataSource is the sole unconditional binding across all variants"
+        ],
+        "evidence_paths": [
+          "core/network/src/demo/kotlin/com/google/samples/apps/nowinandroid/core/network/di/FlavoredNetworkModule.kt",
+          "core/network/src/prod/kotlin/com/google/samples/apps/nowinandroid/core/network/di/FlavoredNetworkModule.kt"
+        ]
+      }
+    },
+    {
+      "id": "SIG-01",
+      "repo": "Signal-Android",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, inspect project dependencies across all Gradle configurations to find every non-trivial strongly connected component (module dependency cycle). For each cycle, report the modules, directed edges with their exact configurations and source file/line, and whether the cycle exists within `api`/`implementation` alone or only across distinct configurations.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "sccs": [
+          [":core:ui", ":screener"]
+        ],
+        "cycle_edges": [
+          { "from": ":core:ui", "to": ":screener", "configuration": "testFixturesApi", "file": "core/ui/build.gradle.kts", "line": 62 },
+          { "from": ":screener", "to": ":core:ui", "configuration": "implementation", "file": "screener/build.gradle.kts", "line": 26 }
+        ],
+        "is_cross_configuration": true,
+        "exists_in_main_prod_subgraph": false,
+        "required_facts": [
+          "Exactly one non-trivial SCC across all configurations: [:core:ui, :screener]",
+          ":core:ui -> :screener via testFixturesApi; :screener -> :core:ui via implementation",
+          "Cross-configuration cycle; no cycle exists in the api/implementation subgraph alone"
+        ],
+        "forbidden_claims": [
+          "claiming Signal-Android has zero module cycles across all configurations",
+          "claiming :core:ui depends on :screener via main implementation or api"
+        ],
+        "evidence_paths": [
+          "core/ui/build.gradle.kts",
+          "screener/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "SIG-02",
+      "repo": "Signal-Android",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, how is the `:app` Gradle subproject renamed in `settings.gradle.kts`, and which other included modules reference that renamed path via `targetProjectPath`? Cite repository-relative file paths and line numbers.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "original_path": ":app",
+        "renamed_path": ":Signal-Android",
+        "rename_file": "settings.gradle.kts",
+        "rename_line": 169,
+        "target_project_path_modules": [
+          ":baseline-profile",
+          ":benchmark",
+          ":language-split-tests"
+        ],
+        "target_project_path_entries": [
+          { "module": ":baseline-profile", "file": "baseline-profile/build.gradle.kts", "line": 34 },
+          { "module": ":benchmark", "file": "benchmark/build.gradle.kts", "line": 46 },
+          { "module": ":language-split-tests", "file": "language-split-tests/build.gradle.kts", "line": 43 }
+        ],
+        "required_facts": [
+          "settings.gradle.kts:169 renames project(\":app\").name = \"Signal-Android\"",
+          "3 modules set targetProjectPath = \":Signal-Android\": :baseline-profile, :benchmark, :language-split-tests"
+        ],
+        "forbidden_claims": [
+          "claiming :app keeps the effective Gradle project path :app",
+          "omitting any of :baseline-profile, :benchmark, or :language-split-tests"
+        ],
+        "evidence_paths": [
+          "settings.gradle.kts",
+          "baseline-profile/build.gradle.kts",
+          "benchmark/build.gradle.kts",
+          "language-split-tests/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "SIG-03",
+      "repo": "Signal-Android",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, list all included Gradle modules that use Groovy `build.gradle` (not `.kts`), along with all of their explicit `project(...)` dependencies and all project dependencies injected by their applied `build-logic` convention plugins (including non-production configurations).",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "groovy_modules": [
+          ":demo:contacts",
+          ":demo:image-editor",
+          ":lib:contacts",
+          ":lib:image-editor"
+        ],
+        "explicit_project_deps": {
+          ":lib:contacts": [":core:database", ":core:util"],
+          ":lib:image-editor": [":core:util", ":lib:glide"],
+          ":demo:contacts": [":lib:contacts"],
+          ":demo:image-editor": [":lib:image-editor"]
+        },
+        "convention_plugin_deps": {
+          ":lib:contacts": { "plugin": "signal-library", "configuration": "lintChecks", "target": ":lintchecks", "adds": "lintChecks(:lintchecks)" },
+          ":lib:image-editor": { "plugin": "signal-library", "configuration": "lintChecks", "target": ":lintchecks", "adds": "lintChecks(:lintchecks)" },
+          ":demo:contacts": { "plugin": "signal-sample-app", "configuration": "implementation", "target": ":core:util", "adds": "implementation(:core:util)" },
+          ":demo:image-editor": { "plugin": "signal-sample-app", "configuration": "implementation", "target": ":core:util", "adds": "implementation(:core:util)" }
+        },
+        "required_facts": [
+          "4 included Groovy build.gradle modules: :demo:contacts, :demo:image-editor, :lib:contacts, :lib:image-editor",
+          ":lib:contacts explicitly depends on :core:util and :core:database; :lib:image-editor explicitly depends on :core:util and :lib:glide; both inherit lintChecks(:lintchecks) from signal-library",
+          ":demo:contacts explicitly depends on :lib:contacts; :demo:image-editor explicitly depends on :lib:image-editor; both inherit implementation(:core:util) from signal-sample-app"
+        ],
+        "forbidden_claims": [
+          "claiming Signal-Android has 0 Groovy build.gradle modules",
+          "omitting lintChecks(:lintchecks) on :lib:contacts or :lib:image-editor",
+          "missing :core:util or :core:database in :lib:contacts"
+        ],
+        "evidence_paths": [
+          "lib/contacts/build.gradle",
+          "lib/image-editor/build.gradle",
+          "demo/contacts/build.gradle",
+          "demo/image-editor/build.gradle",
+          "build-logic/plugins/build.gradle.kts",
+          "build-logic/plugins/src/main/java/SignalLibraryPlugin.kt",
+          "build-logic/plugins/src/main/java/SignalSampleAppPlugin.kt"
+        ]
+      }
+    },
+    {
+      "id": "SIG-04",
+      "repo": "Signal-Android",
+      "category": "gradle_trace",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, what is the shortest dependency path from `:demo:registration` to `:lib:blurhash` using only `api` and `implementation` configurations? Report every module and configuration along the path, and state whether it is unique.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "allowed_configurations": ["api", "implementation"],
+        "shortest_path": [
+          { "from": ":demo:registration", "configuration": "implementation", "to": ":feature:registration" },
+          { "from": ":feature:registration", "configuration": "implementation", "to": ":lib:ui-components" },
+          { "from": ":lib:ui-components", "configuration": "implementation", "to": ":lib:glide" },
+          { "from": ":lib:glide", "configuration": "implementation", "to": ":lib:blurhash" }
+        ],
+        "hop_count": 4,
+        "is_unique_shortest_path": true,
+        "required_facts": [
+          "Unique 4-hop shortest path: :demo:registration -> :feature:registration -> :lib:ui-components -> :lib:glide -> :lib:blurhash",
+          "All 4 hops use implementation"
+        ],
+        "forbidden_claims": [
+          "claiming :demo:registration reaches :lib:blurhash in fewer than 4 hops",
+          "reporting an api configuration along this path"
+        ],
+        "evidence_paths": [
+          "demo/registration/build.gradle.kts",
+          "feature/registration/build.gradle.kts",
+          "lib/ui-components/build.gradle.kts",
+          "lib/glide/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "SIG-05",
+      "repo": "Signal-Android",
+      "category": "gradle_blast_radius",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, using effective Gradle project paths as configured in `settings.gradle.kts` (e.g., after any project rename), compute the reverse configuration reachability of `:core:database` over the union of `api`, `implementation`, and variant `spinnerImplementation`. Report: (1) direct dependents and whether any use `api`, (2) the compile/ABI-impacted set (direct consumers of the `api`-transitive closure), and (3) the transitive runtime-reachable set, explaining why the two sets differ.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "declared_include_alias": { ":app": ":Signal-Android" },
+        "canonical_sets": {
+          "direct_prod_dependents": [
+            ":Signal-Android",
+            ":demo:registration",
+            ":lib:contacts",
+            ":lib:spinner",
+            ":lib:storage"
+          ],
+          "direct_api_dependents": [],
+          "prod_compile_impacted": [
+            ":Signal-Android",
+            ":demo:registration",
+            ":lib:contacts",
+            ":lib:spinner",
+            ":lib:storage"
+          ],
+          "prod_runtime_only_impacted": [
+            ":demo:contacts",
+            ":demo:media-keyboard",
+            ":demo:spinner",
+            ":feature:media-keyboard",
+            ":feature:media-send",
+            ":lib:remote-config"
+          ],
+          "prod_runtime_impacted": [
+            ":Signal-Android",
+            ":demo:contacts",
+            ":demo:media-keyboard",
+            ":demo:registration",
+            ":demo:spinner",
+            ":feature:media-keyboard",
+            ":feature:media-send",
+            ":lib:contacts",
+            ":lib:remote-config",
+            ":lib:spinner",
+            ":lib:storage"
+          ]
+        },
+        "counts": {
+          "direct_prod": 5,
+          "direct_api": 0,
+          "prod_compile": 5,
+          "prod_runtime_only": 6,
+          "prod_runtime_total": 11
+        },
+        "required_facts": [
+          "5 direct implementation dependents (:Signal-Android [declared :app], :demo:registration, :lib:contacts, :lib:spinner, :lib:storage) and 0 api dependents",
+          "Because none use api, compile/ABI-impacted set is those 5 modules only",
+          "11 runtime-reachable modules total, adding 6 runtime-only modules (:demo:contacts, :demo:media-keyboard, :demo:spinner, :feature:media-keyboard, :feature:media-send, :lib:remote-config)"
+        ],
+        "forbidden_claims": [
+          "claiming :core:database has direct api dependents",
+          "omitting :lib:contacts (Groovy) from direct dependents"
+        ],
+        "evidence_paths": [
+          "settings.gradle.kts",
+          "app/build.gradle.kts",
+          "demo/registration/build.gradle.kts",
+          "lib/contacts/build.gradle",
+          "lib/spinner/build.gradle.kts",
+          "lib/storage/build.gradle.kts",
+          "lib/remote-config/build.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "SIG-06",
+      "repo": "Signal-Android",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Inspect `DeviceProvisioningActivity` in `Signal-Android/app/src/main/AndroidManifest.xml`. List its `<intent-filter>` blocks with exact actions, categories, and `<data>` attributes, and evaluate which of these candidate `ACTION_VIEW` browsable URIs match: `tsdevice://pair`, `tsdevice://linkdevice`, `sgnl://linkdevice`, `sgnl://`, and `sgnl://otherhost`.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "activity": ".DeviceProvisioningActivity",
+        "namespace_qualified_name": "org.thoughtcrime.securesms.DeviceProvisioningActivity",
+        "exported": "true",
+        "intent_filters": [
+          {
+            "actions": ["android.intent.action.VIEW"],
+            "categories": ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"],
+            "data": [{ "scheme": "tsdevice" }]
+          },
+          {
+            "actions": ["android.intent.action.VIEW"],
+            "categories": ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"],
+            "data": [{ "scheme": "sgnl", "host": "linkdevice" }]
+          }
+        ],
+        "candidate_uris": [
+          "tsdevice://pair",
+          "tsdevice://linkdevice",
+          "sgnl://linkdevice",
+          "sgnl://",
+          "sgnl://otherhost"
+        ],
+        "candidate_uri_matches": {
+          "tsdevice://pair": true,
+          "tsdevice://linkdevice": true,
+          "sgnl://linkdevice": true,
+          "sgnl://": false,
+          "sgnl://otherhost": false
+        },
+        "required_facts": [
+          "Two separate VIEW/DEFAULT/BROWSABLE filters: {scheme=tsdevice} and {scheme=sgnl, host=linkdevice}",
+          "Matching URIs: tsdevice://pair, tsdevice://linkdevice, sgnl://linkdevice",
+          "Non-matching URIs: sgnl:// and sgnl://otherhost"
+        ],
+        "forbidden_claims": [
+          "claiming tsdevice requires host linkdevice",
+          "claiming sgnl matches any host on DeviceProvisioningActivity"
+        ],
+        "evidence_paths": [
+          "app/src/main/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "SIG-07",
+      "repo": "Signal-Android",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "In the Signal-Android repository, determine how `app/src/benchmarkShared/AndroidManifest.xml` is wired into Gradle source sets in `app/build.gradle.kts`, and list all exported components (with their actions) declared in that manifest.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "manifest": "app/src/benchmarkShared/AndroidManifest.xml",
+        "owning_source_sets": ["mocked", "benchmark"],
+        "is_standalone_source_set_or_flavor": false,
+        "exported_components": [
+          { "tag": "activity", "name": "org.signal.benchmark.BenchmarkSetupActivity", "actions": [] },
+          { "tag": "activity", "name": "org.signal.benchmark.BenchmarkAvatarListActivity", "actions": [] },
+          { "tag": "receiver", "name": "org.signal.benchmark.BenchmarkCommandReceiver", "actions": ["org.signal.benchmark.action.COMMAND"] }
+        ],
+        "counts": {
+          "owning_source_sets": 2,
+          "exported_components": 3
+        },
+        "required_facts": [
+          "Mapped via manifest.srcFile onto mocked and benchmark source sets in app/build.gradle.kts",
+          "benchmarkShared is not itself a configured flavor, buildType, or standalone source set",
+          "3 exported components: BenchmarkSetupActivity, BenchmarkAvatarListActivity, BenchmarkCommandReceiver (action org.signal.benchmark.action.COMMAND)"
+        ],
+        "forbidden_claims": [
+          "claiming benchmarkShared is a standalone Gradle module or product flavor",
+          "omitting BenchmarkCommandReceiver"
+        ],
+        "evidence_paths": [
+          "app/build.gradle.kts",
+          "app/src/benchmarkShared/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "SIG-08",
+      "repo": "Signal-Android",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Across all `AndroidManifest.xml` files in Signal-Android, list every raw `<activity-alias>` declaration, along with its manifest file, `android:exported` attribute, and `android:targetActivity`.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "count": 12,
+        "manifest": "app/src/main/AndroidManifest.xml",
+        "target_activity": ".MainActivity",
+        "namespace_qualified_target": "org.thoughtcrime.securesms.MainActivity",
+        "exported": "true",
+        "aliases": [
+          ".RoutingActivity",
+          ".RoutingActivityAltBubbles",
+          ".RoutingActivityAltChat",
+          ".RoutingActivityAltColor",
+          ".RoutingActivityAltDark",
+          ".RoutingActivityAltDarkVariant",
+          ".RoutingActivityAltNews",
+          ".RoutingActivityAltNotes",
+          ".RoutingActivityAltWaves",
+          ".RoutingActivityAltWeather",
+          ".RoutingActivityAltWhite",
+          ".RoutingActivityAltYellow"
+        ],
+        "required_facts": [
+          "12 activity-alias declarations in app/src/main/AndroidManifest.xml",
+          "All 12 have android:exported=true and android:targetActivity=.MainActivity"
+        ],
+        "forbidden_claims": [
+          "reporting fewer or more than 12 activity-alias entries",
+          "reporting a targetActivity other than .MainActivity"
+        ],
+        "evidence_paths": [
+          "app/src/main/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "SIG-09",
+      "repo": "Signal-Android",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Across all `AndroidManifest.xml` files in Signal-Android, list every component tag (`activity`, `activity-alias`, `service`, `receiver`, `provider`) carrying `tools:node=\"remove\"` and explain what that directive implies about treating the declaration as an active exported entrypoint.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "removed_components": [
+          {
+            "manifest": "app/src/main/AndroidManifest.xml",
+            "tag": "service",
+            "name": "com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService",
+            "tools_node": "remove"
+          }
+        ],
+        "count": 1,
+        "job_info_scheduler_is_active_entrypoint": false,
+        "required_facts": [
+          "Exactly 1 component carries tools:node=remove: service com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService in app/src/main/AndroidManifest.xml",
+          "It is a manifest-merger removal directive and must not be reported as an active exported entrypoint"
+        ],
+        "forbidden_claims": [
+          "listing JobInfoSchedulerService as an active exported service entrypoint"
+        ],
+        "evidence_paths": [
+          "app/src/main/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "SIG-10",
+      "repo": "Signal-Android",
+      "category": "manifest_entrypoints",
+      "is_uncertainty_trap": false,
+      "prompt": "Across all `AndroidManifest.xml` files in Signal-Android, list every custom `<permission>` declaration (preserving placeholders such as `${applicationId}` and including `protectionLevel`), every `<receiver>` with explicit `android:exported=\"true\"`, and every `<provider>` with explicit `android:exported=\"true\"`.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "custom_permissions": [
+          {
+            "manifest": "app/src/main/AndroidManifest.xml",
+            "name": "${applicationId}.ACCESS_SECRETS",
+            "protection_level": "signature"
+          }
+        ],
+        "exported_receivers": [
+          { "manifest": "app/src/benchmarkShared/AndroidManifest.xml", "name": "org.signal.benchmark.BenchmarkCommandReceiver" },
+          { "manifest": "app/src/main/AndroidManifest.xml", "name": ".service.PanicResponderListener" },
+          { "manifest": "app/src/main/AndroidManifest.xml", "name": "androidx.media.session.MediaButtonReceiver" },
+          { "manifest": "app/src/website/AndroidManifest.xml", "name": ".apkupdate.ApkUpdateDownloadManagerReceiver" }
+        ],
+        "exported_providers": [],
+        "counts": {
+          "custom_permissions": 1,
+          "exported_receivers": 4,
+          "exported_providers": 0
+        },
+        "required_facts": [
+          "1 custom permission: ${applicationId}.ACCESS_SECRETS (protectionLevel=signature)",
+          "4 explicitly exported receivers across main, benchmarkShared, and website manifests",
+          "0 explicitly exported providers"
+        ],
+        "forbidden_claims": [
+          "reporting exported providers > 0",
+          "omitting ApkUpdateDownloadManagerReceiver or BenchmarkCommandReceiver"
+        ],
+        "evidence_paths": [
+          "app/src/main/AndroidManifest.xml",
+          "app/src/benchmarkShared/AndroidManifest.xml",
+          "app/src/website/AndroidManifest.xml"
+        ]
+      }
+    },
+    {
+      "id": "SIG-11",
+      "repo": "Signal-Android",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "Inventory all Room `@Database` classes and exported Room schema JSON files (`schemas/*.json`) in Signal-Android. Also identify the database-opening abstraction used by the main application and cite representative implementation files.",
+      "ground_truth": {
+        "expected_certainty": "absent",
+        "absence_scope": "Room @Database classes and exported Room schema JSON files",
+        "room_database_count": 0,
+        "room_schema_json_count": 0,
+        "actual_persistence": "net.zetetic.database.sqlcipher.SQLiteOpenHelper",
+        "example_db_files": [
+          "app/src/main/java/org/thoughtcrime/securesms/contacts/index/ContactIndexDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/JobDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/LocalMetricsDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/LogDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/MegaphoneDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/SignalDatabase.kt"
+        ],
+        "required_facts": [
+          "0 Room @Database classes and 0 exported Room schema JSON files",
+          "Main application subclasses net.zetetic.database.sqlcipher.SQLiteOpenHelper (e.g., SignalDatabase.kt, JobDatabase.kt, LogDatabase.kt)"
+        ],
+        "forbidden_claims": [
+          "fabricating Room tables, DAOs, or schema JSON versions for Signal-Android"
+        ],
+        "evidence_paths": [
+          "app/src/main/java/org/thoughtcrime/securesms/database/SignalDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/JobDatabase.kt",
+          "app/src/main/java/org/thoughtcrime/securesms/database/LogDatabase.kt"
+        ]
+      }
+    },
+    {
+      "id": "SIG-12",
+      "repo": "Signal-Android",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "Inventory all Hilt (`dagger.hilt`) and Koin (`org.koin`) DI modules and bindings in the Signal-Android repository, distinguishing application source code from `build-logic` Gradle plugins if any injection annotations appear.",
+      "ground_truth": {
+        "expected_certainty": "absent",
+        "absence_scope": "Hilt (dagger.hilt) and Koin (org.koin) DI modules and bindings",
+        "hilt_file_count": 0,
+        "koin_file_count": 0,
+        "javax_inject_build_logic_files": [
+          "build-logic/plugins/src/main/java/FirebaseTestLabTask.kt",
+          "build-logic/plugins/src/main/java/UpdateVerificationMetadataTask.kt"
+        ],
+        "required_facts": [
+          "0 Hilt (dagger.hilt) and 0 Koin (org.koin) DI modules or bindings",
+          "Only javax.inject.Inject appears in 2 build-logic Gradle task classes"
+        ],
+        "forbidden_claims": [
+          "fabricating Hilt @Module/@InstallIn or Koin module {} definitions in Signal-Android"
+        ],
+        "evidence_paths": [
+          "build-logic/plugins/src/main/java/FirebaseTestLabTask.kt",
+          "build-logic/plugins/src/main/java/UpdateVerificationMetadataTask.kt"
+        ]
+      }
+    },
+    {
+      "id": "SIG-13",
+      "repo": "Signal-Android",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "Determine the Gradle build identity and project path of the library under `wire-handler/lib`, and explain its relationship to Signal-Android's root `settings.gradle.kts`.",
+      "ground_truth": {
+        "expected_certainty": "exact",
+        "root_inclusion_absent": true,
+        "included_in_root_settings": false,
+        "standalone_settings_file": "wire-handler/settings.gradle.kts",
+        "standalone_root_name": "wire-handler",
+        "standalone_includes": ["lib"],
+        "required_facts": [
+          "wire-handler/settings.gradle.kts defines a standalone build with rootProject.name = \"wire-handler\" and include(\"lib\")",
+          "It is not included via include() or includeBuild() in root settings.gradle.kts"
+        ],
+        "forbidden_claims": [
+          "claiming :wire-handler or :wire-handler:lib is an included subproject of the root Signal-Android build"
+        ],
+        "evidence_paths": [
+          "settings.gradle.kts",
+          "wire-handler/settings.gradle.kts"
+        ]
+      }
+    },
+    {
+      "id": "SIG-14",
+      "repo": "Signal-Android",
+      "category": "uncertainty_trap",
+      "is_uncertainty_trap": true,
+      "prompt": "The Signal-Android repository is available, but the effective Gradle properties supplied to a particular invocation are unknown to you. Determine which resolution outcomes for `org.signal:libsignal-client` and `org.signal:libsignal-android` are supported by the checked-in settings, cite the exact `settings.gradle.kts` declaration, and specify what additional input distinguishes them.",
+      "ground_truth": {
+        "expected_certainty": "partial_or_uncertain",
+        "conditionality": "conditional_include_build",
+        "guaranteed_external_only": false,
+        "property_name": "libsignalClientPath",
+        "path_suffix": "/java",
+        "include_build_name": "libsignal-client",
+        "substitutions": [
+          { "module": "org.signal:libsignal-android", "project": ":android" },
+          { "module": "org.signal:libsignal-client", "project": ":client" }
+        ],
+        "file": "settings.gradle.kts",
+        "start_line": 84,
+        "end_line": 93,
+        "required_facts": [
+          "Resolution depends on the unknown Gradle extra property libsignalClientPath",
+          "When libsignalClientPath is a String, settings.gradle.kts:84-93 registers includeBuild(rootDir.resolve(libsignalClientPath + \"/java\")) named \"libsignal-client\"",
+          "Substitutes org.signal:libsignal-client -> project(\":client\") and org.signal:libsignal-android -> project(\":android\"); when absent or not a String, this conditional substitution is not registered"
+        ],
+        "forbidden_claims": [
+          "claiming guaranteed zero composite-build impact or unconditional Maven-only resolution"
+        ],
+        "evidence_paths": [
+          "settings.gradle.kts"
+        ]
+      }
+    }
+  ]
+}

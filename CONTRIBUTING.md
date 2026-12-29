@@ -1,0 +1,29 @@
+# Contributing
+
+Thank you for contributing to `android-graph`.
+
+## Closed-Grammar Rule
+
+This project maintains an explicit, closed v1 DSL grammar documented in [`GRAMMAR.md`](./GRAMMAR.md). Before adding parser support for a new Kotlin, Gradle, Room, Manifest, or DI construct:
+
+1. Check whether the construct belongs in `GRAMMAR.md` or should emit an explicit diagnostic (`UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNRESOLVED_SYMBOL`).
+2. Never add silent heuristic fallbacks that mask unsupported syntax as absent or exact.
+3. Update `GRAMMAR.md` and `EXTRACTOR_VERSION` / `RESOLVER_VERSION` in `crates/analysis/src/contracts.rs` whenever extraction or ID invariants change.
+
+## Clean-Room Hygiene
+
+All code, tests, fixtures, docs, benchmarks, and images must be strictly clean-room:
+
+- Use synthetic minimal fixtures or public open-source Android repositories.
+- Do not commit proprietary code, internal repository names, URLs, credentials, or local `/Users/` paths.
+
+## Local Verification
+
+Run before opening a pull request:
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+Dual-licensed under `MIT OR Apache-2.0`. Contributions are submitted under the same license.

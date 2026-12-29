@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
+  "id": "android-manifest",
+  "title": "Android source manifests",
+  "description": "Source AndroidManifest.xml declaration projection covering components, intent filters, and permissions.",
+  "extractor": {
+    "command": [
+      "android-graph",
+      "projections-emit",
+      "--extractor",
+      "manifest",
+      "--contract",
+      "1",
+      "--projections-stdin"
+    ],
+    "access": "files",
+    "linkFree": ["windows"]
+  },
+  "comparator": ".projections/android-manifest/comparator.yaml",
+  "renderer": "graph",
+  "execution": {
+    "determinism": "pure",
+    "network": false
+  },
+  "presentation": {
+    "noun": {
+      "singular": "manifest declaration",
+      "plural": "manifest declarations"
+    }
+  }
+}

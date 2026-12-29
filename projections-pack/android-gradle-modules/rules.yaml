@@ -1,0 +1,62 @@
+format: projections.rules
+version: 0
+
+selectors:
+  entities:
+    core-module:
+      description: Core Gradle modules (:core or :core:*).
+      kind: module
+      where: item.data.gradlePath == ':core' || item.data.gradlePath.startsWith(':core:')
+    feature-module:
+      description: Feature Gradle modules (:feature or :feature:*).
+      kind: module
+      where: item.data.gradlePath == ':feature' || item.data.gradlePath.startsWith(':feature:')
+    app-module:
+      description: Application entrypoint module (:app or :app:*).
+      kind: module
+      where: item.data.gradlePath == ':app' || item.data.gradlePath.startsWith(':app:')
+
+rules:
+  - id: core-never-depends-on-feature
+    description: Core modules must never depend transitively on feature modules.
+    enforcement: advisory
+    never:
+      select:
+        from: core-module
+        to: feature-module
+        via:
+          kind: depends-on
+      reach: transitive
+
+  - id: core-never-directly-depends-on-feature
+    description: Core modules must never declare a direct dependency on a feature module.
+    enforcement: required
+    never:
+      select:
+        from: core-module
+        to: feature-module
+        via:
+          kind: depends-on
+      reach: direct
+
+  - id: no-module-cycles
+    description: Static declaration-union module graph should be acyclic.
+    enforcement: required
+    no-cycles:
+      select:
+        via:
+          kind: depends-on
+
+  - id: no-feature-api-project-dependencies
+    description: Feature modules should avoid exposing other modules via api dependencies.
+    enforcement: advisory
+    never:
+      select:
+        from: feature-module
+        to:
+          kind: module
+        via:
+          kind: depends-on
+          data:
+            scope: api
+      reach: direct

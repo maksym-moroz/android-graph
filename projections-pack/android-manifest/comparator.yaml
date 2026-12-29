@@ -1,0 +1,91 @@
+format: projections.comparator
+version: 0
+description: Flags newly exposed Android components, launcher-to-non-launcher transitions, enabled transitions, permission removals/changes (incl. read/write), and application permission changes.
+
+classify:
+  annotation: >-
+    change.status == 'added' && item.kind == 'android-component' && afterItem != null
+      && afterItem.data.exported == true && afterItem.data.isLauncherOnly == false
+      && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0
+          || (('permissionSymbolic' in afterItem.data) && afterItem.data.permissionSymbolic == true))
+      ? {'risk': 'potential-external-exposure', 'reason': 'exported-declaration-added'}
+      : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+          && beforeItem.data.exported != true && afterItem.data.exported == true
+          && afterItem.data.isLauncherOnly == false
+        ? {'risk': 'potential-external-exposure', 'reason':
+            beforeItem.data.exportedResolution in ['unresolved', 'placeholder', 'resource', 'invalid', 'missing-required-api31', 'provider-legacy-default']
+              ? 'exported-declaration-unresolved-to-true'
+              : 'exported-declaration-enabled'}
+        : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+            && afterItem.data.exported == true && beforeItem.data.isLauncherOnly == true && afterItem.data.isLauncherOnly == false
+            && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0
+                || (('permissionSymbolic' in afterItem.data) && afterItem.data.permissionSymbolic == true))
+          ? {'risk': 'potential-external-exposure', 'reason': 'launcher-gained-non-launcher-filter'}
+          : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+              && afterItem.data.exported == true && afterItem.data.isLauncherOnly == false
+              && beforeItem.data.enabled == false && afterItem.data.enabled == true
+              && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0
+                  || (('permissionSymbolic' in afterItem.data) && afterItem.data.permissionSymbolic == true))
+            ? {'risk': 'potential-external-exposure', 'reason': 'exported-component-enabled'}
+            : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+                && afterItem.data.exported == true
+                && ((('permission' in beforeItem.data) && beforeItem.data.permission != null && size(beforeItem.data.permission) > 0
+                     && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0))
+                    || (('readPermission' in beforeItem.data) && beforeItem.data.readPermission != null && size(beforeItem.data.readPermission) > 0
+                        && (!('readPermission' in afterItem.data) || afterItem.data.readPermission == null || size(afterItem.data.readPermission) == 0))
+                    || (('writePermission' in beforeItem.data) && beforeItem.data.writePermission != null && size(beforeItem.data.writePermission) > 0
+                        && (!('writePermission' in afterItem.data) || afterItem.data.writePermission == null || size(afterItem.data.writePermission) == 0)))
+              ? {'risk': 'potential-external-exposure', 'reason': 'permission-declaration-removed'}
+              : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+                  && afterItem.data.exported == true
+                  && ((('permission' in beforeItem.data) && ('permission' in afterItem.data) && beforeItem.data.permission != afterItem.data.permission)
+                      || (('readPermission' in beforeItem.data) && ('readPermission' in afterItem.data) && beforeItem.data.readPermission != afterItem.data.readPermission)
+                      || (('writePermission' in beforeItem.data) && ('writePermission' in afterItem.data) && beforeItem.data.writePermission != afterItem.data.writePermission))
+                ? {'risk': 'potential-external-exposure', 'reason': 'permission-declaration-changed'}
+                : change.status == 'removed' && item.kind == 'android-permission' && beforeItem != null && beforeItem.data.declared == true
+                  ? {'risk': 'potential-external-exposure', 'reason': 'declared-permission-removed'}
+                  : change.status == 'modified' && item.kind == 'android-permission' && beforeItem != null && afterItem != null
+                      && ((beforeItem.data.declared == true && afterItem.data.declared == false)
+                          || (('protectionLevel' in beforeItem.data ? beforeItem.data.protectionLevel : null)
+                              != ('protectionLevel' in afterItem.data ? afterItem.data.protectionLevel : null)))
+                    ? {'risk': 'potential-external-exposure', 'reason':
+                        beforeItem.data.declared == true && afterItem.data.declared == false
+                          ? 'declared-permission-removed'
+                          : 'permission-protection-level-changed'}
+                    : change.status == 'modified' && item.kind == 'android-application' && beforeItem != null && afterItem != null
+                        && (('permission' in beforeItem.data ? beforeItem.data.permission : null)
+                            != ('permission' in afterItem.data ? afterItem.data.permission : null))
+                      ? {'risk': 'potential-external-exposure', 'reason': 'application-permission-changed'}
+                      : null
+  summary: >-
+    change.status == 'added' && item.kind == 'android-component' && afterItem != null
+      && afterItem.data.exported == true && afterItem.data.isLauncherOnly == false
+      && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0
+          || (('permissionSymbolic' in afterItem.data) && afterItem.data.permissionSymbolic == true))
+      ? 'Potential external exposure: newly exported unguarded component ' + afterItem.label
+      : change.status == 'modified' && item.kind == 'android-component' && beforeItem != null && afterItem != null
+          && afterItem.data.exported == true && beforeItem.data.isLauncherOnly == true && afterItem.data.isLauncherOnly == false
+          && (!('permission' in afterItem.data) || afterItem.data.permission == null || size(afterItem.data.permission) == 0
+              || (('permissionSymbolic' in afterItem.data) && afterItem.data.permissionSymbolic == true))
+        ? 'Potential external exposure: launcher component gained non-launcher filter ' + afterItem.label
+        : change.status == 'modified' && item.kind == 'android-permission' && beforeItem != null && afterItem != null
+            && (('protectionLevel' in beforeItem.data ? beforeItem.data.protectionLevel : null)
+                != ('protectionLevel' in afterItem.data ? afterItem.data.protectionLevel : null))
+          ? 'Potential external exposure: permission protectionLevel changed on ' + afterItem.label
+          : change.status == 'modified' && item.kind == 'android-application' && beforeItem != null && afterItem != null
+              && (('permission' in beforeItem.data ? beforeItem.data.permission : null)
+                  != ('permission' in afterItem.data ? afterItem.data.permission : null))
+            ? 'Potential external exposure: application permission changed'
+            : null
+
+steps:
+  add:
+    - changes: annotation != null && annotation.risk == 'potential-external-exposure'
+      kind: restructure
+      place: start
+      summary: "'Potential external exposure changes (' + string(size(members)) + ')'"
+
+metadata:
+  values:
+    potentialExternalExposureChangeIds: >-
+      changes.filter(c, c.id in annotations && annotations[c.id] != null && annotations[c.id].risk == 'potential-external-exposure').map(c, c.id)

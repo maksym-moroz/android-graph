@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
+  "id": "android-gradle-modules-exploration",
+  "title": "Android Gradle module declarations (exploration)",
+  "description": "Best-effort static Gradle discovery mode emitting partial coverage diagnostics. Do NOT attach required negative rules to this projection.",
+  "extractor": {
+    "command": [
+      "android-graph",
+      "projections-emit",
+      "--extractor",
+      "modules",
+      "--contract",
+      "1",
+      "--projections-stdin"
+    ],
+    "access": "files",
+    "linkFree": ["windows"]
+  },
+  "renderer": "graph-horizontal",
+  "inputs": {
+    "completeness": "exploration"
+  },
+  "execution": {
+    "determinism": "pure",
+    "network": false
+  },
+  "presentation": {
+    "noun": {
+      "singular": "module",
+      "plural": "modules"
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
+  "id": "android-room-schema",
+  "title": "Android Room schema",
+  "description": "Static Room schema projection derived from exported Room schema JSON histories.",
+  "extractor": {
+    "command": [
+      "android-graph",
+      "projections-emit",
+      "--extractor",
+      "room-schema",
+      "--contract",
+      "1",
+      "--projections-stdin"
+    ],
+    "access": "files",
+    "linkFree": ["windows"]
+  },
+  "comparator": ".projections/android-room-schema/comparator.yaml",
+  "renderer": "database",
+  "execution": {
+    "determinism": "pure",
+    "network": false
+  },
+  "presentation": {
+    "noun": {
+      "singular": "schema object",
+      "plural": "schema objects"
+    }
+  }
+}

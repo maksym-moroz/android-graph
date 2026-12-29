@@ -1,0 +1,24 @@
+format: projections.rules
+version: 0
+rules:
+  - id: tables-have-primary-key
+    description: Non-virtual Room tables should declare at least one primary key column.
+    enforcement: advisory
+    must:
+      select:
+        kind: table
+        data:
+          virtual: false
+      expression: size(item.data.primaryKeyColumns) > 0
+      message: "'Table ' + item.label + ' has no declared primary key columns'"
+
+  - id: foreign-keys-have-index
+    description: Foreign keys should be supported by an ordered-prefix index or primary key to avoid full-table scans.
+    enforcement: advisory
+    must:
+      select:
+        kind: constraint
+        data:
+          type: foreign-key
+      expression: item.data.hasSupportingIndex == true
+      message: "'Foreign key ' + item.label + ' lacks a supporting ordered-prefix index'"

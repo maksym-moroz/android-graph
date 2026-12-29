@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+.android-graph/
+
+__pycache__/
+*.pyc

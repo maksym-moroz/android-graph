@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
+  "id": "android-gradle-modules",
+  "title": "Android Gradle module declarations (static)",
+  "description": "Strict static declaration projection of primary-build Gradle modules and project dependencies.",
+  "extractor": {
+    "command": [
+      "android-graph",
+      "projections-emit",
+      "--extractor",
+      "modules",
+      "--contract",
+      "1",
+      "--projections-stdin"
+    ],
+    "access": "files",
+    "linkFree": ["windows"]
+  },
+  "renderer": "graph-horizontal",
+  "inputs": {
+    "completeness": "strict"
+  },
+  "execution": {
+    "determinism": "pure",
+    "network": false
+  },
+  "presentation": {
+    "noun": {
+      "singular": "module",
+      "plural": "modules"
+    }
+  }
+}
