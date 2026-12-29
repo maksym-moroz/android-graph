@@ -17,6 +17,11 @@ All code, tests, fixtures, docs, benchmarks, and images must be strictly clean-r
 - Use synthetic minimal fixtures or public open-source Android repositories.
 - Do not commit proprietary code, internal repository names, URLs, credentials, or local `/Users/` paths.
 
+## Commits & Versioning
+
+- **Conventional Commits:** Use `type(optional-scope): concise summary` (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`), adding `!` or a `BREAKING CHANGE:` footer for breaking changes.
+- **Semantic Versioning:** Releases follow `MAJOR.MINOR.PATCH` tagged as `vX.Y.Z` (e.g., `v0.1.0`). `fix:` bumps `PATCH`; `feat:` (and breaking CLI/MCP/`projections`/`GRAMMAR.md` changes during `0.x.y`) bumps `MINOR`; standalone `docs:`, `chore:`, `test:`, or `ci:` changes do not bump the version. Pushing a `v*` tag triggers `.github/workflows/release.yml`.
+
 ## Local Verification
 
 Run before opening a pull request:
