@@ -4535,18 +4535,73 @@ fn classify_accessor_lookup<'b>(
             "ambiguous_project_accessor",
         ));
     }
+    let root_acc_opt = build
+        .root_project_name
+        .as_deref()
+        .filter(|name| is_valid_gradle_accessor_segment(name))
+        .map(gradle_segment_to_camel_case);
+    let root_rest_opt = root_acc_opt
+        .as_deref()
+        .and_then(|root_acc| accessor.strip_prefix(root_acc)?.strip_prefix('.'));
+
     match build.accessor_index.get(accessor) {
-        Some(AccessorEntry::Unique(path)) => Ok(path.as_str()),
+        Some(AccessorEntry::Unique(path)) => {
+            if let Some(rest) = root_rest_opt
+                && (has_acc_prefix_in_map(rest, &build.possible_rename_dest_acc_origins)
+                    || build.accessor_index.contains_key(rest))
+            {
+                return Err((
+                    ReasonCode::AmbiguousBinding,
+                    "ambiguous_accessor",
+                    "ambiguous_project_accessor",
+                ));
+            }
+            if root_acc_opt.as_deref() == Some(accessor) {
+                return Err((
+                    ReasonCode::AmbiguousBinding,
+                    "ambiguous_accessor",
+                    "ambiguous_project_accessor",
+                ));
+            }
+            Ok(path.as_str())
+        }
         Some(AccessorEntry::Ambiguous) => Err((
             ReasonCode::AmbiguousBinding,
             "ambiguous_accessor",
             "ambiguous_project_accessor",
         )),
-        None => Err((
-            ReasonCode::UnresolvedSymbol,
-            "unresolved_accessor",
-            "unresolved_project_accessor",
-        )),
+        None => {
+            if root_acc_opt.as_deref() == Some(accessor) && build.modules.contains_key(":") {
+                return Ok(":");
+            }
+            if let Some(rest) = root_rest_opt {
+                if has_acc_prefix_in_map(rest, &build.possible_rename_dest_acc_origins) {
+                    return Err((
+                        ReasonCode::AmbiguousBinding,
+                        "ambiguous_accessor",
+                        "ambiguous_project_accessor",
+                    ));
+                }
+                return match build.accessor_index.get(rest) {
+                    Some(AccessorEntry::Unique(path)) => Ok(path.as_str()),
+                    Some(AccessorEntry::Ambiguous) => Err((
+                        ReasonCode::AmbiguousBinding,
+                        "ambiguous_accessor",
+                        "ambiguous_project_accessor",
+                    )),
+                    None => Err((
+                        ReasonCode::UnresolvedSymbol,
+                        "unresolved_accessor",
+                        "unresolved_project_accessor",
+                    )),
+                };
+            }
+            Err((
+                ReasonCode::UnresolvedSymbol,
+                "unresolved_accessor",
+                "unresolved_project_accessor",
+            ))
+        }
     }
 }
 

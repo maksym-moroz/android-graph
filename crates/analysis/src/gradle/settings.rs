@@ -139,6 +139,7 @@ impl<'a> SettingsExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_kotlin_if(node, guards, role, in_version_catalogs, owner_err, depth + 1)

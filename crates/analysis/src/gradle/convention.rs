@@ -256,6 +256,7 @@ impl<'a> KotlinPluginExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "object_declaration" => {
                     let pkg_opt = match package {
@@ -532,6 +533,7 @@ impl<'a> KotlinPluginExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, project_param, in_deps, guards, owner_err, depth + 1);
@@ -614,6 +616,7 @@ impl<'a> KotlinPluginExtractor<'a> {
             self.any_relevant = true;
             return;
         }
+        let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => {
                 self.handle_apply_call(node, project_param, in_deps, guards, owner_err, depth + 1);

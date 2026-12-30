@@ -245,6 +245,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -356,6 +357,7 @@ impl<'a> KtsBuildExtractor<'a> {
     }
 
     fn walk_top_level_branch(&mut self, node: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_top_level_call(node, guards, owner_err),
             "assignment" => self.handle_top_level_assignment(node, guards, owner_err),
@@ -376,6 +378,7 @@ impl<'a> KtsBuildExtractor<'a> {
         guards: &[Guard],
         owner_err: bool,
     ) {
+        let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_dependency_call(node, source_set, guards, owner_err),
             "if_expression" => self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -653,6 +656,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -1148,6 +1152,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -2149,6 +2154,27 @@ pub fn parse_kotlin_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTarge
                     return (
                         GradleRawTargetKind::Unresolved {
                             reason: "empty_wrapper".to_string(),
+                        },
+                        outer_request.unwrap_or(TargetRequest::Default),
+                    );
+                }
+
+                // Gradle Kotlin DSL zero-arg built-in dependency helpers.
+                if is_kotlin_bare(callee)
+                    && lambda_opt.is_none()
+                    && args.is_empty()
+                    && matches!(cname.as_str(), "gradleApi" | "localGroovy" | "gradleTestKit")
+                {
+                    let artifact = match cname.as_str() {
+                        "gradleApi" => "gradle-api",
+                        "localGroovy" => "local-groovy",
+                        _ => "gradle-test-kit",
+                    };
+                    return (
+                        GradleRawTargetKind::ExternalCoord {
+                            group: "org.gradle".to_string(),
+                            artifact: artifact.to_string(),
+                            version: None,
                         },
                         outer_request.unwrap_or(TargetRequest::Default),
                     );
