@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
+### Fixed
+
+- **DI annotation, function-type, and variance precision (`EXTRACTOR_VERSION` `14` → `15`, `RESOLVER_VERSION` `14` → `15`):**
+  - Recognized annotation classes declared in fully parsed (`ParseStatus::Ok`) in-repo files carrying only known non-DI annotations with no conflicting DI meta-annotation in any source set as proven non-DI annotations, clearing false `Unresolved` exposures while keeping external annotations, unverified meta-annotations, and annotations from syntax-error files failing closed.
+  - Preserved whitespace before `(` in `clean_type_text` so `suspend () -> T` and `@JvmSuppressWildcards () -> T` never lose parameter boundaries, and updated `normalize_type_arg` to strip leading type annotations and `out`/`in` variance until fixed point.
+  - Added `parse_kotlin_function_type` and recursive resolution in `Lookup::expand_type` for `() -> T`, `(id: String, ...) -> R`, `suspend Recv.(A) -> R`, and JVM arity `kotlin.FunctionN` / `kotlin.coroutines.SuspendFunctionN` classifiers.
+  - Expanded standard public Kotlin/AndroidX/Compose/Media3/Java non-DI annotations and Kotlin default-import tables.
+- **Projections strict-mode failure diagnostics:** Added `WireFailure::from_unresolved_or_summary` and `wire_diagnostic_from_unresolved` so strict failures in `manifest`, `room-schema`, and `di --view graph` populate `failure.first` and `warnings` consistently with `android-gradle-modules`.
+- **Sentinel elimination & `doctor` diagnostic total:** Replaced the `"__scope_dsl_inherited__"` Koin scope fingerprint sentinel with `"inherited"`, replaced the `"__unverified__"` map-key sentinel in `store::query` with typed `VariantScope { dims, unverified }`, added `total_diagnostics` (`SELECT COUNT(*) FROM diagnostics`) so `doctor` no longer reports a truncated sum when `top_unresolved_reasons` is capped, and simplified `graph_status` edge-count grouping.
+
+### Changed
+
+- Scrubbed leftover internal development comments from production modules and fixed workspace production clippy polish findings (`redundant_clone`, `unused_qualifications`, `match_same_arms`, `trivially_copy_pass_by_ref`).
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
@@ -111,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/maksym-moroz/android-graph/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/maksym-moroz/android-graph/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/maksym-moroz/android-graph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...v0.3.0

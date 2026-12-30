@@ -163,7 +163,7 @@ pub fn fit_or_item_too_large(
     }
 }
 
-/// Prefix-safe continuation pagination matching `MASTER_SPEC.md` §8.2.
+/// Prefix-safe continuation pagination.
 ///
 /// Accepts pre-projected `projected_items` (1-to-1 with `items`) so items are projected and
 /// measured exactly once. Uses `2 * prefix_bytes[k]` as a strict mathematical lower bound on the

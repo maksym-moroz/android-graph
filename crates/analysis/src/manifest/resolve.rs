@@ -1844,9 +1844,9 @@ fn sub_string_attr(attr: &StringAttribute, placeholders: &BTreeMap<String, Strin
 }
 
 fn sub_merger_directives(
-    directives: &crate::model::manifest::MergerDirectives,
+    directives: &MergerDirectives,
     placeholders: &BTreeMap<String, String>,
-) -> crate::model::manifest::MergerDirectives {
+) -> MergerDirectives {
     let sub_refs = |refs: &[crate::model::manifest::MergerAttributeRef]| {
         refs.iter()
             .map(|r| crate::model::manifest::MergerAttributeRef {
@@ -1859,7 +1859,7 @@ fn sub_merger_directives(
             })
             .collect()
     };
-    crate::model::manifest::MergerDirectives {
+    MergerDirectives {
         node: directives.node.clone(),
         replace: sub_refs(&directives.replace),
         remove: sub_refs(&directives.remove),

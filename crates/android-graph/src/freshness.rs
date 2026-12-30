@@ -1,4 +1,4 @@
-//! Observational freshness assessment strictly OUTSIDE SQLite read transactions (Wave 2C #1).
+//! Observational freshness assessment strictly OUTSIDE SQLite read transactions.
 //!
 //! - When `opts.verify == true`: performs full symlink-safe two-pass inventory capture using the
 //!   exact same `DeclaredPathRef` resolution and [`compute_input_manifest_digest`] owner as

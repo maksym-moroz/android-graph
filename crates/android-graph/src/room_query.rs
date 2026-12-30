@@ -1,4 +1,4 @@
-//! Shared Room schema diff query helper used by both CLI and MCP (Wave 2C #1).
+//! Shared Room schema diff query helper used by both CLI and MCP.
 
 use analysis::model::room::{RoomDiffReport, RoomExportIssue, RoomSelection, VersionRange};
 use analysis::room::diff::try_diff_snapshots;

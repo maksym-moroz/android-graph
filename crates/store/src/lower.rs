@@ -540,7 +540,7 @@ fn canonical_sorted_json_list<T: serde::Serialize>(items: &[T]) -> Result<Vec<Ve
     let mut encoded = Vec::with_capacity(items.len());
     for item in items {
         encoded.push(
-            analysis::contracts::canonical_json_bytes(item)
+            canonical_json_bytes(item)
                 .map_err(|e| StoreError::CorruptIndex(e.to_string()))?,
         );
     }
@@ -911,8 +911,9 @@ fn string_attr_to_db(attr: &StringAttribute) -> Option<&str> {
         StringAttribute::Absent => None,
         StringAttribute::Empty => Some(""),
         StringAttribute::Literal { value } => Some(value.as_str()),
-        StringAttribute::Resource { raw } => Some(raw.as_str()),
-        StringAttribute::Placeholder { raw } => Some(raw.as_str()),
+        StringAttribute::Resource { raw } | StringAttribute::Placeholder { raw } => {
+            Some(raw.as_str())
+        }
     }
 }
 

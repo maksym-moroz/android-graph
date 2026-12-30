@@ -32,7 +32,7 @@ pub enum RepoPathError {
     EmptyPath,
 }
 
-/// Validated repository-relative POSIX raw UTF-8 path (per `MASTER_SPEC.md` §5.2).
+/// Validated repository-relative POSIX raw UTF-8 path.
 ///
 /// The empty string `""` represents the repository root (used by `project_dir`).
 /// Non-empty paths reject leading/trailing `/`, `//`, `.`, `..`, `\`, and control chars.

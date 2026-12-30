@@ -32,7 +32,7 @@ pub const META_GIT_COMMIT: &str = "git_commit";
 pub const META_GIT_DIRTY: &str = "git_dirty";
 pub const META_INDEXED_AT: &str = "indexed_at";
 
-/// Exact list of all 22 `STRICT` tables defined in `MASTER_SPEC.md` §6.
+/// Exact list of all 22 `STRICT` tables in the canonical SQLite schema.
 pub const EXPECTED_TABLES: &[&str] = &[
     "meta",
     "files",
@@ -58,7 +58,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "di_requests",
 ];
 
-/// Exact list of all 24 explicit indexes defined in `MASTER_SPEC.md` §6.
+/// Exact list of all 24 explicit indexes in the canonical SQLite schema.
 pub const EXPECTED_INDEXES: &[&str] = &[
     "edges_from_kind",
     "edges_to_kind",
@@ -99,7 +99,7 @@ const REQUIRED_PUBLISHED_META_KEYS: &[&str] = &[
     META_INDEXED_AT,
 ];
 
-/// 4-state database initialization lifecycle (per `MASTER_SPEC.md` §7.1).
+/// 4-state database initialization lifecycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DbState {
     Uninitialized,
