@@ -673,7 +673,7 @@ struct FileOwners {
     modules: BTreeMap<String, (DiModuleId, Purpose)>,
     implementations: BTreeMap<String, (NodeId, BindingFamily)>,
     binding_aliases: BTreeMap<String, Vec<String>>,
-    framework_targets: BTreeMap<String, NodeId>,
+    framework_targets: BTreeMap<String, (NodeId, BindingFamily)>,
     custom_dsls: BTreeSet<String>,
     custom_call_requests: Vec<crate::model::di::DiRawRequestFact>,
 }
@@ -1725,7 +1725,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
     }
 
     fn emit_framework_targets(&mut self, owners: &mut FileOwners) {
-        for (target_sym, kind_str, span) in &self.meta.non_reg_targets {
+        for (target_sym, kind_str, family, span) in &self.meta.non_reg_targets {
             let proj_mod = self
                 .owner
                 .module_id
@@ -1748,7 +1748,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             );
             owners
                 .framework_targets
-                .insert(target_sym.clone(), decl_id.as_node_id());
+                .insert(target_sym.clone(), (decl_id.as_node_id(), *family));
         }
     }
 
@@ -1784,8 +1784,8 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 && let Some(mod_proj) = self.graph.di_modules.get(mod_id.as_str())
             {
                 (mod_id.as_node_id(), mod_proj.binding_family)
-            } else if let Some(ft_id) = owners.framework_targets.get(&req.owner_symbol) {
-                (ft_id.clone(), BindingFamily::Dagger)
+            } else if let Some((ft_id, ft_fam)) = owners.framework_targets.get(&req.owner_symbol) {
+                (ft_id.clone(), *ft_fam)
             } else {
                 let proj_mod = self
                     .owner
@@ -2176,7 +2176,7 @@ struct FileMetaIndex {
     owner_type_params: BTreeMap<String, BTreeSet<String>>,
     koin_impl_expr_kinds: BTreeMap<String, String>,
     vararg_params: BTreeSet<(String, String)>,
-    non_reg_targets: Vec<(String, String, Span)>,
+    non_reg_targets: Vec<(String, String, BindingFamily, Span)>,
     service_locators: Vec<(String, String, Span)>,
     custom_dsls: Vec<(String, String, Span)>,
 }
@@ -2295,7 +2295,13 @@ impl FileMetaIndex {
                 }
                 META_NON_REG_TARGET => {
                     if let (Some(sym), Some(kind)) = (a.args.first(), a.args.get(1)) {
-                        idx.non_reg_targets.push((sym.clone(), kind.clone(), a.span));
+                        let fam = match a.args.get(2).map(String::as_str) {
+                            Some("metro") => BindingFamily::Metro,
+                            Some("koin") => BindingFamily::Koin,
+                            _ => BindingFamily::Dagger,
+                        };
+                        idx.non_reg_targets
+                            .push((sym.clone(), kind.clone(), fam, a.span));
                     }
                 }
                 META_KOIN_SERVICE_LOCATOR => {

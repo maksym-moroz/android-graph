@@ -3636,3 +3636,330 @@ interface AppComp {
     );
     let _ = host_mod;
 }
+
+#[test]
+fn koin_includes_ast_unwraps_factories_named_args_and_collections() {
+    let koin_src = r#"
+package com.example.di
+
+import org.koin.dsl.module
+import org.koin.dsl.lazyModule
+import com.example.sub.Holder
+
+val devMenuPresentationModule = module { }
+fun devMenuImplModule(variant: String) = module { }
+fun fooModule(bar: String, extra: Int = 0) = module { }
+val aModule = module { }
+fun bModule(n: Int) = module { }
+val dynamicA = module { }
+val dynamicB = module { }
+
+val rootModule = module {
+    includes(devMenuPresentationModule)
+    includes(devMenuImplModule(AppBuildVariant("prod")))
+    includes(fooModule(bar = "baz"))
+    includes(modules = fooModule(bar = "nested"))
+    includes(Holder.holderModule(x = 1))
+    includes(listOf(aModule, bModule(1)))
+    includes(if (true) dynamicA else dynamicB)
+}
+
+val lazyRoot = lazyModule {
+    includes(devMenuImplModule(AppBuildVariant("lazy")))
+}
+"#;
+    let holder_src = r#"
+package com.example.sub
+
+import org.koin.dsl.module
+
+object Holder {
+    fun holderModule(x: Int) = module { }
+}
+"#;
+    let f1 = parse_kt("app/src/main/kotlin/com/example/di/Modules.kt", koin_src);
+    let f2 = parse_kt("app/src/main/kotlin/com/example/sub/Holder.kt", holder_src);
+    let out = resolve_files(&[f1, f2], &GradleContextFacts::empty());
+
+    let includes_edges: Vec<&str> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind() == "includes")
+        .map(|e| e.to_id().as_str())
+        .collect();
+    for expected in [
+        "devMenuPresentationModule",
+        "devMenuImplModule",
+        "fooModule",
+        "holderModule",
+        "aModule",
+        "bModule",
+    ] {
+        assert!(
+            includes_edges.iter().any(|id| id.contains(expected)),
+            "missing includes edge for {expected}: {includes_edges:?}"
+        );
+    }
+
+    let unresolved_includes: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "koin_unresolved_include")
+        .collect();
+    assert_eq!(
+        unresolved_includes.len(),
+        1,
+        "only the conditional expression should remain unresolved: {unresolved_includes:?}"
+    );
+}
+
+#[test]
+fn metro_full_extraction_aggregation_wrappers_and_mixed_dagger() {
+    let metro_src = r#"
+package com.example.metro
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Assisted
+import dev.zacsweers.metro.AssistedFactory
+import dev.zacsweers.metro.AssistedInject
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.Binds
+import dev.zacsweers.metro.ClassKey
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesGraphExtension
+import dev.zacsweers.metro.ContributesIntoMap
+import dev.zacsweers.metro.ContributesIntoSet
+import dev.zacsweers.metro.ContributesTo
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.GraphExtension
+import dev.zacsweers.metro.Includes
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.IntKey
+import dev.zacsweers.metro.Named
+import dev.zacsweers.metro.Provider
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.Qualifier
+import dev.zacsweers.metro.Scope
+import dev.zacsweers.metro.SingleIn
+import dev.zacsweers.metro.StringKey
+import dev.zacsweers.metro.binding
+
+object ExtraScope
+object SubScope
+
+@Scope annotation class CustomMetroScope
+@Qualifier annotation class MetroQual
+
+interface Api
+interface Secondary
+interface Repo<T>
+interface Plugin
+interface Handler
+interface Activity
+interface DepA
+interface DepB
+interface DepC
+interface DepD
+interface DepE
+
+@BindingContainer
+interface BaseBindings {
+    @Provides fun provideBase(): DepA = error("stub")
+}
+
+@BindingContainer(includes = [BaseBindings::class])
+@ContributesTo(AppScope::class)
+interface NetBindings {
+    @Provides @SingleIn(AppScope::class) fun provideApi(): Api = error("stub")
+    @Provides val depB: DepB
+    @Binds fun RealRepo.bind(): Repo<String>
+    @Binds @receiver:Named("x") val RealRepo.qualifiedBind: Secondary
+    @Binds fun RealRepo.bindWithParam(impl: RealRepo): DepC
+}
+
+@DependencyGraph(
+    scope = AppScope::class,
+    additionalScopes = [ExtraScope::class],
+    bindingContainers = [NetBindings::class],
+    excludes = [ExcludedImpl::class],
+)
+interface AppGraph {
+    val api: Api
+    fun repo(): Repo<String>
+    fun lazyDep(): Lazy<DepA>
+    fun fnProvider(): () -> DepB
+    fun fnProviderOfLazy(): () -> Lazy<DepC>
+    fun metroProvider(): Provider<DepD>
+    fun nonProviderFn(): (String) -> DepE
+    fun suspendProviderFn(): suspend () -> DepE
+    fun inject(target: Activity)
+    fun helperWithBody(): String = "ignore"
+    val computedProp: String get() = "ignore"
+
+    @DependencyGraph.Factory fun interface Factory {
+        fun create(@Provides seed: String, @Includes base: BaseBindings): AppGraph
+    }
+}
+
+@GraphExtension(SubScope::class)
+interface ManualSubGraph {
+    val api: Api
+}
+
+@ContributesGraphExtension(SubScope::class)
+interface ContributedSubGraph {
+    val api: Api
+
+    @ContributesGraphExtension.Factory(AppScope::class)
+    interface Factory {
+        fun create(): ContributedSubGraph
+    }
+}
+
+@Inject
+@SingleIn(AppScope::class)
+@ContributesBinding(AppScope::class)
+class RealRepo(val api: Api) : Repo<String>
+
+@Inject
+class ZeroArgLogger
+
+@ContributesBinding(AppScope::class, binding = binding<Repo<Int>>(), replaces = [ProdImpl::class])
+@ContributesBinding(ExtraScope::class, binding = binding<Secondary>())
+class MultiImpl : Repo<Int>, Secondary
+
+@ContributesBinding(AppScope::class)
+class ExcludedImpl : Plugin
+
+@ContributesBinding(AppScope::class)
+class ProdImpl : Repo<Int>
+
+@ContributesBinding(AppScope::class)
+object SingletonObjPlugin : Plugin
+
+@ContributesBinding(AppScope::class)
+class AmbiguousImpl : Api, Secondary
+
+@ContributesIntoSet(AppScope::class)
+class SetPlugin : Plugin
+
+@ContributesIntoMap(AppScope::class)
+@StringKey("alpha")
+class StrHandler : Handler
+
+@ContributesIntoMap(AppScope::class)
+@IntKey(7)
+class IntHandler : Handler
+
+@ContributesIntoMap(AppScope::class)
+@ClassKey(Api::class)
+class ClsHandler : Handler
+
+@AssistedInject
+class AssistedWorker(@Assisted val id: String, val logger: ZeroArgLogger) {
+    @AssistedFactory
+    interface Factory {
+        fun create(id: String): AssistedWorker
+    }
+}
+"#;
+    let mixed_src = r#"
+package com.example.mixed
+
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import dagger.Module
+import dagger.Provides as DaggerProvides
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.AppScope
+
+interface Foo
+interface Bar
+
+@Module
+@InstallIn(SingletonComponent::class)
+object HiltMod {
+    @DaggerProvides fun provideFoo(): Foo = error("stub")
+    @DaggerProvides fun provideLazyBar(x: kotlin.Lazy<Foo>): Bar = error("stub")
+}
+
+@ContributesBinding(AppScope::class)
+class MetroFoo : Foo
+"#;
+
+    let f1 = parse_kt("app/src/main/kotlin/com/example/metro/Metro.kt", metro_src);
+    let f2 = parse_kt("app/src/main/kotlin/com/example/mixed/Mixed.kt", mixed_src);
+    let out = resolve_files(&[f1, f2], &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+
+    // Graphs, extensions, and binding containers.
+    assert!(dp.modules.iter().any(|m| m.kind == DiModuleKind::MetroGraph && m.scopes.len() == 2));
+    assert!(dp.modules.iter().any(|m| m.kind == DiModuleKind::MetroGraphExtension && !m.installed_in.is_empty()));
+    assert!(dp.modules.iter().any(|m| m.kind == DiModuleKind::MetroBindingContainer));
+
+    // Metro `@Includes` / `bindingContainers` edge resolved.
+    assert!(out.edges.iter().any(|e| e.kind() == "includes" && e.to_id().as_str().contains("BaseBindings")));
+    assert!(out.edges.iter().any(|e| e.kind() == "includes" && e.to_id().as_str().contains("NetBindings")));
+
+    // `@ContributesTo` / `@ContributesBinding` / `@ContributesGraphExtension.Factory` edges.
+    assert!(out.edges.iter().any(|e| e.kind() == "contributes_to" && e.from_id().as_str().contains("NetBindings") && e.to_id().as_str().contains("AppGraph")));
+    assert!(out.edges.iter().any(|e| e.kind() == "contributes_to" && e.from_id().as_str().contains("ContributedSubGraph") && e.to_id().as_str().contains("AppGraph")));
+    assert!(out.edges.iter().any(|e| e.kind() == "replaces" && e.to_id().as_str().contains("ProdImpl")));
+
+    // `excludes = [ExcludedImpl::class]` suppresses `contributes_to` into `AppGraph`.
+    assert!(
+        !out.edges.iter().any(|e| e.kind() == "contributes_to" && e.from_id().as_str().contains("ExcludedImpl") && e.to_id().as_str().contains("AppGraph")),
+        "ExcludedImpl must not contribute to AppGraph"
+    );
+
+    // Ambiguous multi-supertype `@ContributesBinding` fails loud.
+    assert!(
+        out.diagnostics.iter().any(|d| d.message_key == "metro_ambiguous_contributed_supertype"),
+        "expected metro_ambiguous_contributed_supertype diagnostic: {:?}",
+        out.diagnostics
+    );
+
+    // `@Binds` receiver fun/val, zero-arg `@Inject`, Kotlin object contribution, `@SingleIn`.
+    assert!(dp.bindings.iter().any(|b| b.scope_label.as_deref() == Some("SingleIn(AppScope)")));
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == "contributes_binding" && b.variant.binding_family() == BindingFamily::Metro));
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == "constructor" && b.node_id.as_str().contains("ZeroArgLogger")));
+    assert!(dp.exposes.iter().any(|e| e.declared_type == "Repo<String>"));
+    assert!(dp.exposes.iter().any(|e| e.declared_type == "Secondary"));
+    assert!(dp.exposes.iter().any(|e| e.type_lookup_key.contains("kotlin.reflect.KClass<*>")));
+    assert!(dp.exposes.iter().any(|e| e.declared_type == "kotlin.collections.Set<Plugin>" || e.type_lookup_key.contains("Set<com.example.metro.Plugin>")));
+
+    // Metro factory `@Provides seed: String` emitted as `instance_binding`.
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == "instance_binding" && b.variant.binding_family() == BindingFamily::Metro));
+
+    // Concrete helper method/property on graph NOT emitted as accessor requests.
+    assert!(
+        !dp.requests.iter().any(|r| r.requested_type == "String" && r.owner_node_id.as_str().contains("AppGraph")),
+        "concrete graph helpers must not emit EntryPoint requests"
+    );
+
+    // Wrapper unwrapping: Metro unwraps `kotlin.Lazy`, `() -> T`, `() -> Lazy<T>`, `metro.Provider`.
+    assert!(dp.requests.iter().any(|r| r.requested_type == "DepA" && r.request_kind == RequestKind::Lazy));
+    assert!(dp.requests.iter().any(|r| r.requested_type == "DepB" && r.request_kind == RequestKind::Provider));
+    assert!(dp.requests.iter().any(|r| r.requested_type == "DepC" && r.request_kind == RequestKind::ProviderOfLazy));
+    assert!(dp.requests.iter().any(|r| r.requested_type == "DepD" && r.request_kind == RequestKind::Provider));
+    // Non-zero-arg and suspend function types are NOT unwrapped.
+    assert!(dp.requests.iter().any(|r| r.requested_type.contains("(String) -> DepE") && r.request_kind == RequestKind::Direct));
+    assert!(
+        dp.requests.iter().any(|r| r.requested_type.contains("suspend() -> DepE") && r.request_kind == RequestKind::Direct),
+        "requests: {:?}",
+        dp.requests
+    );
+
+    // Dagger STILL refuses to unwrap `kotlin.Lazy` in mixed migration files!
+    let hilt_lazy_req = dp
+        .requests
+        .iter()
+        .find(|r| r.owner_node_id.as_str().contains("provideLazyBar"))
+        .expect("Hilt provideLazyBar request");
+    assert_eq!(hilt_lazy_req.request_kind, RequestKind::Direct);
+    assert!(hilt_lazy_req.requested_type.contains("Lazy"));
+
+    // Mixed file preserves Hilt and Metro families cleanly without cross-contamination.
+    assert!(dp.bindings.iter().any(|b| b.node_id.as_str().contains("HiltMod") && b.variant.binding_family() == BindingFamily::Dagger));
+    assert!(dp.bindings.iter().any(|b| b.node_id.as_str().contains("MetroFoo") && b.variant.binding_family() == BindingFamily::Metro));
+}

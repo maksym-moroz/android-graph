@@ -3739,3 +3739,76 @@ fn corpus_nowinandroid_and_thunderbird_projections_cli_e2e() {
         validate_with_projections(pb, out_dir.path(), &tbird_di_graph_path, None);
     }
 }
+
+#[test]
+fn metro_strict_and_discovery_projections_validate_with_upstream_cli() {
+    let proj_bin = find_projections_bin();
+    let repo = TempDir::new("metro_cli_e2e");
+    repo.write("settings.gradle.kts", "include(\":app\")\n");
+    repo.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    repo.write(
+        "app/src/main/kotlin/com/example/Metro.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesTo
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.SingleIn
+
+interface Api
+interface Repo
+
+@BindingContainer
+@ContributesTo(AppScope::class)
+interface NetBindings {
+    @Provides @SingleIn(AppScope::class) fun provideApi(): Api = error("stub")
+}
+
+@DependencyGraph(AppScope::class)
+interface AppGraph {
+    val repo: Repo
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+class RealRepo(val api: Api) : Repo
+"#,
+    );
+    let out_dir = TempDir::new("metro_cli_out");
+    for (view, file_name, expected_schema) in [
+        ("di", "metro-di.json", "architecture/v0"),
+        ("graph", "metro-graph.json", "graph/v0"),
+    ] {
+        let out_path = out_dir.path().join(file_name);
+        let res = run_agm_standalone(&[
+            "projections-emit",
+            "--extractor",
+            "di",
+            "--view",
+            view,
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ]);
+        assert!(
+            res.status.success(),
+            "projections-emit --view {view} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_valid_extraction_envelope(&doc);
+        assert_eq!(doc["schema"], expected_schema);
+        if let Some(ref pb) = proj_bin {
+            validate_with_projections(pb, out_dir.path(), &out_path, None);
+        }
+    }
+}

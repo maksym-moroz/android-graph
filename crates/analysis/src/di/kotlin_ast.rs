@@ -796,15 +796,28 @@ pub fn function_return_type(fn_node: Node<'_>, source: &str) -> Option<String> {
         .map(|b| b.start_byte())
         .unwrap_or(fn_node.end_byte());
     let mut cursor = fn_node.walk();
+    let mut saw_suspend = false;
     for child in fn_node.children(&mut cursor) {
-        if child.start_byte() >= params_end
-            && child.end_byte() <= body_start
-            && matches!(
+        if child.start_byte() >= params_end && child.end_byte() <= body_start {
+            if matches!(child.kind(), "type_modifiers" | "modifiers")
+                && node_text(child, source)
+                    .split_whitespace()
+                    .any(|w| w == "suspend")
+            {
+                saw_suspend = true;
+                continue;
+            }
+            if matches!(
                 child.kind(),
                 "user_type" | "nullable_type" | "type" | "function_type" | "parenthesized_type"
-            )
-        {
-            return Some(clean_type_text(node_text(child, source)));
+            ) {
+                let ty = clean_type_text(node_text(child, source));
+                return Some(if saw_suspend && !ty.starts_with("suspend") {
+                    format!("suspend {ty}")
+                } else {
+                    ty
+                });
+            }
         }
     }
     None
@@ -814,12 +827,26 @@ pub fn function_return_type(fn_node: Node<'_>, source: &str) -> Option<String> {
 pub fn property_declared_type(prop_node: Node<'_>, source: &str) -> Option<String> {
     let var_decl = first_child_of_kind(prop_node, "variable_declaration")?;
     let mut cursor = var_decl.walk();
+    let mut saw_suspend = false;
     for child in var_decl.children(&mut cursor) {
+        if matches!(child.kind(), "type_modifiers" | "modifiers")
+            && node_text(child, source)
+                .split_whitespace()
+                .any(|w| w == "suspend")
+        {
+            saw_suspend = true;
+            continue;
+        }
         if matches!(
             child.kind(),
             "user_type" | "nullable_type" | "type" | "function_type" | "parenthesized_type"
         ) {
-            return Some(clean_type_text(node_text(child, source)));
+            let ty = clean_type_text(node_text(child, source));
+            return Some(if saw_suspend && !ty.starts_with("suspend") {
+                format!("suspend {ty}")
+            } else {
+                ty
+            });
         }
     }
     // Check sibling after variable_declaration (before `=` or `by`).

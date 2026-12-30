@@ -1731,6 +1731,18 @@ fn extract_constructor_injection(
     };
 
     if let Some(owner_kind) = excluded_owner_kind {
+        let (owner_family, _) = ctx.family_and_origin_for_decl(class_anns);
+        if owner_family == BindingFamily::Metro {
+            out.meta_annotations.push(make_meta(
+                META_NON_REG_TARGET,
+                vec![
+                    class_symbol.to_string(),
+                    owner_kind.as_str().to_string(),
+                    owner_family.as_str().to_string(),
+                ],
+                span,
+            ));
+        }
         for p in params {
             if p.annotations.iter().any(|a| ctx.is_assisted_param(a)) {
                 continue;

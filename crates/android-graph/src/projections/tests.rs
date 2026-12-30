@@ -2081,3 +2081,132 @@ fn gradle_projections_emit_relation_edges_and_extended_plugin_kinds() {
         "missing produces-profile edge: {rels:?}"
     );
 }
+
+#[test]
+fn metro_projections_strict_and_discovery_and_rejections() {
+    let tmp = TempDir::new("metro_proj");
+    tmp.write("settings.gradle.kts", "include(\":app\")\n");
+    tmp.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    tmp.write(
+        "app/src/main/kotlin/com/example/Metro.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesTo
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.SingleIn
+
+interface Api
+interface Repo
+
+@BindingContainer
+@ContributesTo(AppScope::class)
+interface NetBindings {
+    @Provides @SingleIn(AppScope::class) fun provideApi(): Api = error("stub")
+}
+
+@DependencyGraph(AppScope::class)
+interface AppGraph {
+    val repo: Repo
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+class RealRepo(val api: Api) : Repo
+"#,
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/kotlin/com/example/Metro.kt",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let make_ctx = |view: ExtractorView, id: &str| {
+        let req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+            "protocolVersion": 0,
+            "projection": { "id": id, "definition": {} },
+            "repository": {
+                "mode": "in-place",
+                "root": tmp.path().to_str().unwrap(),
+                "revision": "HEAD",
+                "files": { "file": file_list.to_str().unwrap() }
+            },
+            "capabilities": { "trusted": true, "network": false }
+        }))
+        .unwrap();
+        let opts = ProjectionsEmitOptions {
+            extractor: ExtractorKind::Di,
+            view: Some(view),
+            contract: 1,
+            completeness: Some("exploration".to_string()),
+            projections_stdin: true,
+            repo_root: None,
+            out_path: None,
+            gradle_settings: Default::default(),
+        };
+        ProjectionsContext::from_request(req, &opts).unwrap()
+    };
+
+    let ctx_di = make_ctx(ExtractorView::Di, "android-di");
+    let repo_di = ctx_di.extract_repository().unwrap();
+    let strict_out = crate::projections::di::emit(&ctx_di, &repo_di, ExtractorView::Di)
+        .expect("strict android-di should accept fully wired Metro graph");
+    assert_eq!(strict_out.schema, "architecture/v0");
+    assert!(strict_out.entities.iter().any(|e| e.kind == "registration"));
+
+    let ctx_g = make_ctx(ExtractorView::Graph, "android-di-discovery");
+    let repo_g = ctx_g.extract_repository().unwrap();
+    let graph_out = crate::projections::di::emit(&ctx_g, &repo_g, ExtractorView::Graph).unwrap();
+    assert_eq!(graph_out.schema, "graph/v0");
+    assert!(graph_out.relationships.iter().any(|r| r.kind == "contributes_to"));
+
+    // Unattached Metro @BindingContainer must fail strict `android-di`.
+    tmp.write(
+        "app/src/main/kotlin/com/example/Orphan.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.Provides
+
+interface Orphan
+
+@BindingContainer
+interface OrphanBindings {
+    @Provides fun provideOrphan(): Orphan = error("stub")
+}
+"#,
+    );
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/kotlin/com/example/Metro.kt",
+            "app/src/main/kotlin/com/example/Orphan.kt",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let ctx_bad = make_ctx(ExtractorView::Di, "android-di");
+    let repo_bad = ctx_bad.extract_repository().unwrap();
+    let err = crate::projections::di::emit(&ctx_bad, &repo_bad, ExtractorView::Di).unwrap_err();
+    assert!(
+        err.summary.contains("uninstalled Metro @BindingContainer"),
+        "unexpected error: {}",
+        err.summary
+    );
+}

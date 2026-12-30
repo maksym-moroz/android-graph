@@ -3994,3 +3994,200 @@ fn boundary_sqlite_glob_checks_and_room_version_selectors() {
     assert!(matches!(ok.selection, RoomSelection::NoExports));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn schema_v2_metro_round_trip_family_diag_isolation_and_legacy_v1_rejection() {
+    use analysis::id::{DiModuleId, DiRegistrationId, DiServiceId, DiagnosticId};
+    use analysis::provenance::{Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity};
+
+    let dir = temp_dir("metro_v2");
+    let db = dir.join("graph.sqlite");
+    let b = BuildId::root();
+    let m_app = ModuleId::new(&b, ":app");
+    let g_id = DiModuleId::new("metro", &b, m_app.as_str(), "main", "app.AppGraph", 0);
+    let r_id = DiRegistrationId::new(g_id.as_str(), "provideApi()", 0);
+    let s_id = DiServiceId::new("metro", "app.Api", "absent");
+    let e_id = EdgeId::new("exposes", &s_id.as_node_id(), &r_id.as_node_id(), "primary");
+
+    let mut w = open_writer(&db, "/repo").unwrap();
+    publish(
+        &mut w,
+        &PublicationPlan {
+            root_project_name: Some("MetroDemo".to_string()),
+            upserted_files: vec![mk_file("app/Graph.kt", 1, ParseStatus::Ok, Vec::new())],
+            affected_domains: vec![
+                empty_domain(DomainKind::Gradle, [1u8; 32]),
+                empty_domain(DomainKind::Room, [2u8; 32]),
+                empty_domain(DomainKind::Manifest, [3u8; 32]),
+                DomainOutput {
+                    domain: DomainKind::Di,
+                    input_digest: [4u8; 32],
+                    nodes: vec![
+                        NodeRecord::new_source_backed(g_id.as_node_id(), DomainKind::Di, "di_module", "app.AppGraph", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 1, 1)]).unwrap(),
+                        NodeRecord::new_source_backed(r_id.as_node_id(), DomainKind::Di, "di_registration", "provideApi()", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap(),
+                        NodeRecord::new_source_backed(s_id.as_node_id(), DomainKind::Di, "di_service", "app.Api", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap(),
+                    ],
+                    edges: vec![EdgeRecord::new_source_backed(e_id.clone(), DomainKind::Di, "exposes", s_id.as_node_id(), r_id.as_node_id(), Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap()],
+                    diagnostics: vec![
+                        Diagnostic {
+                            id: DiagnosticId::new("di", "UNSUPPORTED_DSL", "koin", 0),
+                            domain: DiagnosticScope::Di,
+                            severity: DiagnosticSeverity::Warning,
+                            reason_code: ReasonCode::UnsupportedDsl,
+                            message_key: "koin_custom_dsl".to_string(),
+                            params: BTreeMap::new(),
+                            location: DiagnosticLocation::Source { path: RepoPath::new_non_empty("app/Graph.kt").unwrap(), span: Span::point(1, 1).unwrap() },
+                            related_node_id: None,
+                        },
+                        Diagnostic {
+                            id: DiagnosticId::new("di", "UNRESOLVED_SYMBOL", "metro", 0),
+                            domain: DiagnosticScope::Di,
+                            severity: DiagnosticSeverity::Warning,
+                            reason_code: ReasonCode::UnresolvedSymbol,
+                            message_key: "metro_unresolved_include".to_string(),
+                            params: BTreeMap::new(),
+                            location: DiagnosticLocation::Source { path: RepoPath::new_non_empty("app/Graph.kt").unwrap(), span: Span::point(1, 1).unwrap() },
+                            related_node_id: None,
+                        },
+                    ],
+                    projections: DomainProjections::Di(DiProjections {
+                        modules: vec![DiModuleProjection {
+                            node_id: g_id.clone(),
+                            binding_family: BindingFamily::Metro,
+                            kind: DiModuleKind::MetroGraph,
+                            build_id: b.clone(),
+                            gradle_project_id: None,
+                            source_set: "main".to_string(),
+                            purpose: Purpose::Production,
+                            installed_in: Vec::new(),
+                            replaces: Vec::new(),
+                            scopes: vec!["app.AppScope".to_string()],
+                            excludes: vec!["app.FakeImpl".to_string()],
+                            implements_expect_id: None,
+                        }],
+                        bindings: vec![DiBindingProjection {
+                            node_id: r_id.clone(),
+                            variant: DiBindingVariant::Metro,
+                            owner: BindingOwner::Module { id: g_id },
+                            gradle_project_id: None,
+                            build_id: b,
+                            source_set: "main".to_string(),
+                            purpose: Purpose::Production,
+                            binding_kind: "provider".to_string(),
+                            lifetime: Some(Lifetime::Singleton),
+                            scope_label: Some("SingleIn(AppScope)".to_string()),
+                            multibinding_kind: None,
+                        }],
+                        exposes: vec![DiExposeProjection {
+                            edge_id: e_id,
+                            service_id: s_id,
+                            reg_id: r_id,
+                            is_primary: true,
+                            type_lookup_key: "app.Api".to_string(),
+                            qualifier_key: "absent".to_string(),
+                            registry_key: None,
+                            declared_type: "app.Api".to_string(),
+                            declared_qualifier: QualifierRef::Absent,
+                        }],
+                        requests: Vec::new(),
+                    }),
+                },
+            ],
+            ..base_plan()
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    drop(w);
+
+    // Verify `scopes_json` and `excludes_json` round-tripped in SQLite schema v2.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (fam, scopes_json, excludes_json): (String, String, String) = conn
+        .query_row(
+            "SELECT binding_family, scopes_json, excludes_json FROM di_modules LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(fam, "metro");
+    assert_eq!(scopes_json, r#"["app.AppScope"]"#);
+    assert_eq!(excludes_json, r#"["app.FakeImpl"]"#);
+    drop(conn);
+
+    let qe = QueryEngine::open(&db, "/repo", false).unwrap();
+    // Metro query finds Metro binding.
+    let metro_res = qe
+        .find_di_binding(&FindDiBindingRequest {
+            type_query: "app.Api".to_string(),
+            match_mode: "exact_fqn".to_string(),
+            qualifier_filter: None,
+            build_id: None,
+            gradle_project: None,
+            source_set: None,
+            family: Some(BindingFamily::Metro),
+            include_tests: false,
+            include_multibindings: true,
+            include_unresolved: true,
+            limit: 10,
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(metro_res.distinct_match_count, 1);
+
+    // Diagnostic family isolation: Metro-only blind spot marks Metro Missing->Indeterminate,
+    // while Koin blind spot does NOT poison Dagger and Metro blind spot does NOT poison Dagger!
+    let dagger_missing = qe
+        .find_di_binding(&FindDiBindingRequest {
+            type_query: "app.Unbound".to_string(),
+            match_mode: "exact_fqn".to_string(),
+            qualifier_filter: None,
+            build_id: None,
+            gradle_project: None,
+            source_set: None,
+            family: Some(BindingFamily::Dagger),
+            include_tests: false,
+            include_multibindings: true,
+            include_unresolved: true,
+            limit: 10,
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(dagger_missing.lookup_outcome, LookupOutcome::Missing);
+
+    let metro_missing = qe
+        .find_di_binding(&FindDiBindingRequest {
+            type_query: "app.Unbound".to_string(),
+            match_mode: "exact_fqn".to_string(),
+            qualifier_filter: None,
+            build_id: None,
+            gradle_project: None,
+            source_set: None,
+            family: Some(BindingFamily::Metro),
+            include_tests: false,
+            include_multibindings: true,
+            include_unresolved: true,
+            limit: 10,
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(metro_missing.lookup_outcome, LookupOutcome::Indeterminate);
+
+    // Explicit legacy PRAGMA user_version = 1 DB -> IncompatibleVersion / IncompatibleSchema.
+    let old_db = dir.join("legacy_v1.sqlite");
+    {
+        let c = rusqlite::Connection::open(&old_db).unwrap();
+        c.execute_batch("CREATE TABLE dummy(x INTEGER); PRAGMA user_version = 1;")
+            .unwrap();
+        assert_eq!(crate::schema::inspect_db_state(&c).unwrap(), DbState::IncompatibleVersion(1));
+    }
+    assert!(matches!(
+        QueryEngine::open(&old_db, "/repo", false),
+        Err(QueryError::IncompatibleSchema)
+    ));
+    assert!(matches!(
+        read_plan_snapshot(&old_db, "/repo"),
+        Err(StoreError::IncompatibleSchema(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

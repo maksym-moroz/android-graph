@@ -2828,3 +2828,76 @@ fn matrix_final_diff_assertions(ctx: &MatrixCtx<'_>, v1_db: &Path, v2_db: &Path)
     let diff_md = run_cli_text(&["diff", "--base-db", v1, "--head-db", v2, "--format", "markdown"]);
     assert!(diff_md.contains("|") && diff_md.contains("ADDED") && diff_md.contains("REMOVED"), "{diff_md}");
 }
+
+#[test]
+fn golden_metro_cli_query_and_incremental_reindex() {
+    let dir = TempDir::new("metro_golden");
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("graph.sqlite");
+    fs::create_dir_all(&repo).unwrap();
+    write_file(&repo, "settings.gradle.kts", "include(\":app\")\n");
+    write_file(
+        &repo,
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    write_file(
+        &repo,
+        "app/src/main/kotlin/com/example/Metro.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+
+interface Api
+
+@DependencyGraph(AppScope::class)
+interface AppGraph {
+    val api: Api
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+class RealApi : Api
+"#,
+    );
+
+    let r_str = repo.to_str().unwrap();
+    let db_str = db.to_str().unwrap();
+    let idx1 = run_cli_json(&["index", "--repo", r_str, "--db", db_str, "--format", "json"]);
+    assert_eq!(idx1["was_noop"], Value::Bool(false));
+
+    let di1 = run_cli_json(&[
+        "query", "--repo", r_str, "--db", db_str, "--format", "json", "di", "Api", "--family",
+        "metro",
+    ]);
+    assert_eq!(di1["distinct_match_count"].as_u64(), Some(1), "{di1}");
+
+    // Add a second Metro binding incrementally and verify CLI query updates cleanly.
+    write_file(
+        &repo,
+        "app/src/main/kotlin/com/example/AltApi.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.Inject
+
+@Inject
+@ContributesBinding(AppScope::class)
+class AltApi : Api
+"#,
+    );
+    let idx2 = run_cli_json(&["index", "--repo", r_str, "--db", db_str, "--format", "json"]);
+    assert_eq!(idx2["reparsed_files"].as_u64(), Some(1), "{idx2}");
+
+    let di2 = run_cli_json(&[
+        "query", "--repo", r_str, "--db", db_str, "--format", "json", "di", "Api", "--family",
+        "metro",
+    ]);
+    assert_eq!(di2["distinct_match_count"].as_u64(), Some(2), "{di2}");
+}
