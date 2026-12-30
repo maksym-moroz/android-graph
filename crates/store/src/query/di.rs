@@ -78,8 +78,6 @@ pub struct FindDiBindingResponse {
     pub page: IndexedPage<DiBindingItem>,
 }
 
-// --- 3. room_schema_diff DTOs ---
-
 impl FindDiBindingRequest {
     /// Computes the canonical `effective_params_hash` bound into `find_di_binding` cursors.
     pub fn cursor_params_hash(&self) -> Result<[u8; 32], QueryError> {

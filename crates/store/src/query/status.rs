@@ -25,6 +25,7 @@ pub struct GraphStatusStoreData {
     pub edge_counts_by_domain: BTreeMap<DomainKind, u64>,
     pub knowledge_counts: BTreeMap<String, u64>,
     pub top_unresolved_reasons: Vec<LimitationCount>,
+    pub total_diagnostics: u64,
 }
 
 impl QueryEngine {
@@ -65,9 +66,7 @@ impl QueryEngine {
             let mut edge_counts_by_domain = BTreeMap::new();
             {
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT domain, knowledge, COUNT(*) FROM edges GROUP BY domain, knowledge",
-                    )
+                    .prepare("SELECT domain, COUNT(*) FROM edges GROUP BY domain")
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let mut rows = stmt
                     .query([])
@@ -77,14 +76,18 @@ impl QueryEngine {
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?
                 {
                     let d_str: String = r.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let _kn_str: String = r.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let count_i64: i64 = r.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let count_i64: i64 = r.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                     let count = u64::try_from(count_i64).unwrap_or(0);
                     let dom = DomainKind::from_db_str(&d_str)
                         .ok_or_else(|| QueryError::CorruptIndex(format!("unknown domain '{d_str}'")))?;
                     *edge_counts_by_domain.entry(dom).or_insert(0) += count;
                 }
             }
+
+            let total_diagnostics: u64 = conn
+                .query_row("SELECT COUNT(*) FROM diagnostics", [], |r| r.get::<_, i64>(0))
+                .map_err(|e| QueryError::from(map_sqlite_error(e)))
+                .map(|c| u64::try_from(c).unwrap_or(0))?;
 
             let mut top_unresolved_reasons = Vec::new();
             if req.include_top_unresolved && unresolved_limit > 0 {
@@ -159,6 +162,7 @@ impl QueryEngine {
                 edge_counts_by_domain,
                 knowledge_counts,
                 top_unresolved_reasons,
+                total_diagnostics,
             })
         })
     }

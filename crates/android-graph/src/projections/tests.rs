@@ -2262,3 +2262,25 @@ interface OrphanBindings {
         err.summary
     );
 }
+
+#[test]
+fn strict_failure_from_unresolved_populates_first_and_warnings() {
+    let unresolved = vec![serde_json::json!({
+        "code": "PLACEHOLDER_UNRESOLVED",
+        "reason": "manifest_placeholder_unresolved",
+        "source": "app/src/main/AndroidManifest.xml",
+        "line": 12,
+        "column": 9
+    })];
+    let fail = crate::projections::protocol::WireFailure::from_unresolved_or_summary(
+        "strict manifest failed",
+        &unresolved,
+    );
+    let first = fail.first.expect("failure.first must be populated");
+    assert_eq!(first.code.as_deref(), Some("PLACEHOLDER_UNRESOLVED"));
+    assert_eq!(first.message, "manifest_placeholder_unresolved");
+    assert_eq!(first.path.as_deref(), Some("app/src/main/AndroidManifest.xml"));
+    assert_eq!(first.line, Some(12));
+    assert_eq!(first.column, Some(9));
+    assert_eq!(fail.warnings.len(), 1);
+}

@@ -2090,6 +2090,7 @@ mod tests {
             edge_counts_by_domain: BTreeMap::new(),
             knowledge_counts: BTreeMap::new(),
             top_unresolved_reasons: Vec::new(),
+            total_diagnostics: 0,
         };
         let rot_fresh =
             resolve_freshness_from_status(&report.head.identity, Ok(rot_data), "/repo-b", ts)

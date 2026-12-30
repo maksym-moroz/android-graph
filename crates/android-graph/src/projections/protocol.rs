@@ -270,6 +270,18 @@ impl WireFailure {
         self
     }
 
+    pub fn from_unresolved_or_summary(summary: impl Into<String>, unresolved: &[Value]) -> Self {
+        let diags: Vec<WireDiagnostic> = unresolved
+            .iter()
+            .filter_map(wire_diagnostic_from_unresolved)
+            .collect();
+        if let Some(first) = diags.first().cloned() {
+            Self::with_first(summary, first).with_warnings(diags)
+        } else {
+            Self::summary_only(summary)
+        }
+    }
+
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let mut obj = Map::new();
         obj.insert("protocolVersion".to_string(), Value::from(PROTOCOL_VERSION));
@@ -978,7 +990,7 @@ impl ProjectionsContext {
                     captured_bytes.insert(nf.path.clone(), bytes);
                 }
                 all_refs.extend(collect_declared_refs(std::iter::once(&intr)));
-                by_path.insert(nf.path.clone(), intr);
+                by_path.insert(nf.path, intr);
             }
             if !discovered_new {
                 break (finalized.inventory, refs_vec);
@@ -1594,6 +1606,39 @@ pub fn publish_failure(
         .map_err(|e| AppError::Io(format!("failed writing failure report to stdout: {e}")))?;
     eprintln!("android-graph: {}", failure.summary);
     Ok(1)
+}
+
+/// Converts an `unresolved` entry produced by [`diag_to_unresolved_entry`] into a [`WireDiagnostic`].
+pub fn wire_diagnostic_from_unresolved(entry: &Value) -> Option<WireDiagnostic> {
+    let obj = entry.as_object()?;
+    let msg = obj
+        .get("reason")
+        .or_else(|| obj.get("message"))
+        .and_then(Value::as_str)?;
+    let path = obj
+        .get("source")
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let line = obj
+        .get("line")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let column = obj
+        .get("column")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(WireDiagnostic {
+        message: sanitize_message(msg),
+        path,
+        line,
+        column,
+        code,
+    })
 }
 
 /// Formats `DomainOutput` unresolved summary safely for `metadata.unresolved`.

@@ -51,8 +51,9 @@ pub(super) fn emit_discovery_graph(
         if ctx.completeness == crate::projections::protocol::Completeness::Strict
             && !unresolved.is_empty()
         {
-            return Err(WireFailure::summary_only(
+            return Err(WireFailure::from_unresolved_or_summary(
                 "strict DI discovery extraction failed: unresolved DI diagnostics or parse errors present; use completeness=exploration",
+                &unresolved,
             ));
         }
         let mut metadata = Map::new();
@@ -307,8 +308,9 @@ pub(super) fn emit_discovery_graph(
     if ctx.completeness == crate::projections::protocol::Completeness::Strict
         && !unresolved.is_empty()
     {
-        return Err(WireFailure::summary_only(
+        return Err(WireFailure::from_unresolved_or_summary(
             "strict DI discovery extraction failed: unresolved DI diagnostics or parse errors present; use completeness=exploration",
+            &unresolved,
         ));
     }
 

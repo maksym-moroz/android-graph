@@ -102,8 +102,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         if ctx.completeness == crate::projections::protocol::Completeness::Strict
             && !unresolved.is_empty()
         {
-            return Err(WireFailure::summary_only(
+            return Err(WireFailure::from_unresolved_or_summary(
                 "strict AndroidManifest extraction failed: unresolved manifest diagnostics present; use completeness=exploration",
+                &unresolved,
             ));
         }
         metadata.insert("unresolved".to_string(), Value::Array(unresolved));
@@ -269,7 +270,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
             let app_id = format!("android-application:{}", pct_enc(&rel_path));
             let (app_enabled, app_enabled_res) = interpret_enabled(&app.enabled);
             let mut app_data = Map::new();
-            app_data.insert("manifestPath".to_string(), Value::String(rel_path.clone()));
+            app_data.insert("manifestPath".to_string(), Value::String(rel_path));
             if let Some(ref name) = app.name {
                 app_data.insert("name".to_string(), Value::String(name.clone()));
             }
@@ -754,8 +755,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     if ctx.completeness == crate::projections::protocol::Completeness::Strict
         && !unresolved.is_empty()
     {
-        return Err(WireFailure::summary_only(
+        return Err(WireFailure::from_unresolved_or_summary(
             "strict AndroidManifest extraction failed: unresolved manifest diagnostics present; use completeness=exploration",
+            &unresolved,
         ));
     }
 

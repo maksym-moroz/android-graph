@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Completeness, CursorKind, CursorValue, EdgeApplicability, IndexedPage, KeyedItem,
-    LimitationCount, MAX_BLAST_RELAXATIONS, QueryEngine, QueryError, VariantMerge,
-    cmp_cursor_tuples, combine_variant_dims_detailed, decode_cursor, format_variant_dims,
-    hash_params, interpret_gradle_edge_applicability, paginate_keyed, parse_knowledge,
-    resolve_module_target, validate_cursor_binding, validate_limit,
+    LimitationCount, MAX_BLAST_RELAXATIONS, QueryEngine, QueryError, VariantMerge, VariantScope,
+    cmp_cursor_tuples, combine_variant_dims_detailed, decode_cursor, hash_params,
+    interpret_gradle_edge_applicability, paginate_keyed, parse_knowledge, resolve_module_target,
+    validate_cursor_binding, validate_limit,
 };
 use crate::schema::map_sqlite_error;
 
@@ -457,11 +457,11 @@ fn propagate_blast(
     max_depth: Option<u32>,
 ) -> BlastPropagation {
         // 4-channel lattice propagation: absent(0) < heuristic(1) < exact(2).
-        // State key: (module_id, component_kind, variant_dims).
+        // State key: (module_id, component_kind, variant_scope).
         let seed_state = BlastState {
             module_id: target_id.to_string(),
             component_kind: "main".to_string(),
-            variant_dims: BTreeMap::new(),
+            variant_scope: VariantScope::default(),
         };
         let mut states: BTreeMap<BlastState, ChannelRank> = BTreeMap::new();
         let mut min_depth_by_mod: BTreeMap<String, u32> = BTreeMap::new();
@@ -520,9 +520,9 @@ fn propagate_blast(
                     // Enforce accumulated variant compatibility BEFORE mutating applicability
                     // or configuration limitations so proven-incompatible branches never turn
                     // an otherwise complete blast-radius result partial.
-                    let (combined_dims, entered_unverified) =
+                    let (combined_scope, entered_unverified) =
                         match combine_variant_dims_detailed(
-                            &cur_state.variant_dims,
+                            &cur_state.variant_scope,
                             &edge.applicability.variant_dims,
                         ) {
                             VariantMerge::Compatible(merged) => (merged, false),
@@ -549,7 +549,7 @@ fn propagate_blast(
                     let next_state = BlastState {
                         module_id: edge.consumer_module.clone(),
                         component_kind: edge.component_kind.clone(),
-                        variant_dims: combined_dims,
+                        variant_scope: combined_scope,
                     };
                     let next_depth = depth.saturating_add(1);
 
@@ -636,7 +636,7 @@ fn propagate_blast(
                         export_runtime: er,
                     };
                     let entry = states.entry(next_state.clone()).or_default();
-                    let improved = entry.join_from(&derived);
+                    let improved = entry.join_from(derived);
                     if derived.max_rank() > 0 {
                         min_depth_by_mod
                             .entry(next_state.module_id.clone())
@@ -645,7 +645,7 @@ fn propagate_blast(
                     }
                     if improved && (derived.export_compile > 0 || derived.export_runtime > 0) {
                         let nf = next_frontier.entry(next_state).or_default();
-                        nf.join_from(&derived);
+                        nf.join_from(derived);
                     }
                 }
                 if budget_limited {
@@ -754,20 +754,16 @@ fn materialize_blast_items(
 struct BlastState {
     module_id: String,
     component_kind: String,
-    variant_dims: BTreeMap<String, String>,
+    variant_scope: VariantScope,
 }
 
 impl BlastState {
     fn unverified_variant(&self) -> bool {
-        self.variant_dims.contains_key("__unverified__")
+        self.variant_scope.unverified
     }
 
     fn variant_scope_string(&self) -> String {
-        if self.unverified_variant() {
-            "variant_unverified".to_string()
-        } else {
-            format_variant_dims(&self.variant_dims)
-        }
+        self.variant_scope.format_scope()
     }
 }
 
@@ -780,14 +776,14 @@ struct ChannelRank {
 }
 
 impl ChannelRank {
-    fn max_rank(&self) -> u8 {
+    fn max_rank(self) -> u8 {
         self.owner_compile
             .max(self.owner_runtime)
             .max(self.export_compile)
             .max(self.export_runtime)
     }
 
-    fn join_from(&mut self, other: &Self) -> bool {
+    fn join_from(&mut self, other: Self) -> bool {
         let mut changed = false;
         if other.owner_compile > self.owner_compile {
             self.owner_compile = other.owner_compile;
@@ -952,11 +948,11 @@ fn record_best(
                     && depth == existing.1
                     && (
                         state.unverified_variant(),
-                        state.variant_dims.len(),
+                        state.variant_scope.dims.len(),
                         state,
                     ) < (
                         existing.2.unverified_variant(),
-                        existing.2.variant_dims.len(),
+                        existing.2.variant_scope.dims.len(),
                         &existing.2,
                     ));
             if better {
@@ -969,5 +965,5 @@ fn record_best(
     }
 }
 
-// --- Trace BFS helpers (O49 two-pass) ---
+// --- Trace BFS helpers ---
 

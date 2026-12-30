@@ -1,4 +1,4 @@
-//! Repository & environment doctor diagnostics (Wave 2C #1).
+//! Repository & environment doctor diagnostics.
 
 use std::path::Path;
 
@@ -152,11 +152,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
                     drop(qe);
                     let node_total: u64 = status.node_counts_by_domain.values().sum();
                     let edge_total: u64 = status.edge_counts_by_domain.values().sum();
-                    let diag_total: u64 = status
-                        .top_unresolved_reasons
-                        .iter()
-                        .map(|l| l.count as u64)
-                        .sum();
+                    let diag_total = status.total_diagnostics;
                     unresolved_total = Some(diag_total);
 
                     checks.push(DoctorCheck {
