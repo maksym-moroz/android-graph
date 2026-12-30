@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use analysis::contracts::{DomainOutput, DomainProjections, IntrinsicFile, ParserKind};
 use analysis::id::pct_enc;
 use analysis::model::di::{
-    BindingFamily, BindingOwner, DiBindingVariant, DiModuleProjection, KoinScope, Lifetime,
-    Purpose, RequestOwnerKind,
+    BindingFamily, BindingOwner, DiBindingVariant, DiModuleKind, DiModuleProjection, KoinScope,
+    Lifetime, Purpose, RequestOwnerKind,
 };
 use analysis::provenance::{DiagnosticSeverity, Knowledge};
 use serde_json::{Map, Value};
@@ -123,7 +123,100 @@ fn emit_di_vocabulary(
         .map(|m| (m.node_id.as_str(), m))
         .collect();
 
-    // 1. Validate Dagger/Hilt module installations (uninstalled OR multi-component both rejected!).
+    // Build Metro graph-membership map from `includes` (graph -> container) and
+    // `contributes_to` (container/binding -> graph) edges, propagating transitively across
+    // nested `@BindingContainer(includes = [...])`.
+    let metro_graph_ids: BTreeSet<&str> = dp
+        .modules
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                DiModuleKind::MetroGraph | DiModuleKind::MetroGraphExtension
+            )
+        })
+        .map(|m| m.node_id.as_str())
+        .collect();
+    let mut metro_graphs_for_node: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for gid in &metro_graph_ids {
+        metro_graphs_for_node.entry(*gid).or_default().insert(*gid);
+    }
+    let mut metro_parent_links: Vec<(&str, &str)> = Vec::new();
+    for edge in &domain_out.edges {
+        match edge.kind() {
+            "contributes_to" => {
+                if metro_graph_ids.contains(edge.to_id().as_str()) {
+                    metro_graphs_for_node
+                        .entry(edge.from_id().as_str())
+                        .or_default()
+                        .insert(edge.to_id().as_str());
+                }
+            }
+            "includes" => {
+                // `from` includes `to`: `to` inherits all owning graphs of `from`.
+                metro_parent_links.push((edge.from_id().as_str(), edge.to_id().as_str()));
+            }
+            _ => {}
+        }
+    }
+    for _ in 0..=metro_parent_links.len() {
+        let mut changed = false;
+        for &(parent, child) in &metro_parent_links {
+            let Some(parent_graphs) = metro_graphs_for_node.get(parent).cloned() else {
+                continue;
+            };
+            let entry = metro_graphs_for_node.entry(child).or_default();
+            for g in parent_graphs {
+                if entry.insert(g) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Map Metro alias target service IDs -> union of owning graphs so class-level `@Inject`
+    // constructors referenced by `@ContributesBinding` or `@Binds` inherit graph ownership.
+    let mut alias_targets_by_reg: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &domain_out.edges {
+        if edge.kind() == "aliases" {
+            alias_targets_by_reg
+                .entry(edge.from_id().as_str())
+                .or_default()
+                .push(edge.to_id().as_str());
+        }
+    }
+    let mut metro_graphs_for_service: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for b in &dp.bindings {
+        if b.variant.binding_family() != BindingFamily::Metro || b.binding_kind != "alias" {
+            continue;
+        }
+        let owner_graphs: BTreeSet<&str> = match &b.owner {
+            BindingOwner::Module { id } => metro_graphs_for_node
+                .get(id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            BindingOwner::Class { .. } => metro_graphs_for_node
+                .get(b.node_id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if owner_graphs.is_empty() {
+            continue;
+        }
+        if let Some(targets) = alias_targets_by_reg.get(b.node_id.as_str()) {
+            for svc in targets {
+                let entry = metro_graphs_for_service.entry(*svc).or_default();
+                for g in &owner_graphs {
+                    entry.insert(*g);
+                }
+            }
+        }
+    }
+
+    // 1. Validate Dagger/Hilt module & Metro binding-container installations
+    //    (uninstalled OR multi-component both rejected!).
     let mut modules_with_bindings: BTreeSet<&str> = BTreeSet::new();
     for b in &dp.bindings {
         if let BindingOwner::Module { ref id } = b.owner {
@@ -149,6 +242,30 @@ fn emit_di_vocabulary(
                     format!(
                         "android-di rejected multi-component Hilt/Dagger module installed in {} components; use android-di-discovery (--view graph)",
                         m.installed_in.len()
+                    ),
+                    "MULTI_COMPONENT_MODULE",
+                ));
+            }
+        } else if m.kind == DiModuleKind::MetroBindingContainer
+            && modules_with_bindings.contains(m.node_id.as_str())
+        {
+            let owner_count = metro_graphs_for_node
+                .get(m.node_id.as_str())
+                .map_or(0, BTreeSet::len);
+            if owner_count == 0 {
+                return Err(fail_at_node(
+                    ctx,
+                    node_by_id.get(m.node_id.as_str()).copied(),
+                    "android-di rejected uninstalled Metro @BindingContainer; use android-di-discovery (--view graph)",
+                    "UNINSTALLED_MODULE",
+                ));
+            }
+            if owner_count > 1 {
+                return Err(fail_at_node(
+                    ctx,
+                    node_by_id.get(m.node_id.as_str()).copied(),
+                    format!(
+                        "android-di rejected multi-graph Metro @BindingContainer attached to {owner_count} graphs; use android-di-discovery (--view graph)"
                     ),
                     "MULTI_COMPONENT_MODULE",
                 ));
@@ -203,8 +320,67 @@ fn emit_di_vocabulary(
 
     // 4. Reject unsupported binding kinds, multibindings, unknown component ownership,
     //    unknown Koin scope, or unresolved bindings.
+    let mut resolved_metro_component_by_reg: BTreeMap<&str, String> = BTreeMap::new();
     for b in &dp.bindings {
-        if matches!(b.owner, BindingOwner::Class { .. }) && b.binding_kind == "constructor" {
+        if b.variant.binding_family() == BindingFamily::Metro {
+            let owning_graphs: BTreeSet<&str> = match &b.owner {
+                BindingOwner::Module { id } => metro_graphs_for_node
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
+                BindingOwner::Class { .. } => {
+                    let direct = metro_graphs_for_node
+                        .get(b.node_id.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    if !direct.is_empty() {
+                        direct
+                    } else if b.binding_kind == "constructor" {
+                        let mut via_alias = BTreeSet::new();
+                        if let Some(exps) = exposures_by_reg.get(b.node_id.as_str()) {
+                            for exp in exps {
+                                if let Some(gs) =
+                                    metro_graphs_for_service.get(exp.service_id.as_str())
+                                {
+                                    via_alias.extend(gs.iter().copied());
+                                }
+                            }
+                        }
+                        via_alias
+                    } else {
+                        BTreeSet::new()
+                    }
+                }
+            };
+            if owning_graphs.is_empty() {
+                return Err(fail_at_node(
+                    ctx,
+                    node_by_id.get(b.node_id.as_str()).copied(),
+                    "android-di rejected Metro binding without established owning graph; use android-di-discovery (--view graph)",
+                    "UNKNOWN_COMPONENT_OWNERSHIP",
+                ));
+            }
+            if owning_graphs.len() > 1 {
+                return Err(fail_at_node(
+                    ctx,
+                    node_by_id.get(b.node_id.as_str()).copied(),
+                    format!(
+                        "android-di rejected Metro binding attached to {} graphs; use android-di-discovery (--view graph)",
+                        owning_graphs.len()
+                    ),
+                    "MULTI_COMPONENT_MODULE",
+                ));
+            }
+            if let Some(&gid) = owning_graphs.iter().next() {
+                let comp_label = module_by_id
+                    .get(gid)
+                    .and_then(|m| m.scopes.first().map(String::as_str))
+                    .or_else(|| node_by_id.get(gid).map(|n| n.label()))
+                    .unwrap_or(gid)
+                    .to_string();
+                resolved_metro_component_by_reg.insert(b.node_id.as_str(), comp_label);
+            }
+        } else if matches!(b.owner, BindingOwner::Class { .. }) && b.binding_kind == "constructor" {
             return Err(fail_at_node(
                 ctx,
                 node_by_id.get(b.node_id.as_str()).copied(),
@@ -227,7 +403,14 @@ fn emit_di_vocabulary(
         if b.multibinding_kind.is_some()
             || !matches!(
                 b.binding_kind.as_str(),
-                "provider" | "provides" | "factory" | "koin_factory" | "alias" | "instance_binding" | "constructor"
+                "provider"
+                    | "provides"
+                    | "factory"
+                    | "koin_factory"
+                    | "alias"
+                    | "instance_binding"
+                    | "contributes_binding"
+                    | "constructor"
             )
         {
             return Err(fail_at_node(
@@ -438,7 +621,12 @@ fn emit_di_vocabulary(
         };
         let component_name = owner_mod
             .and_then(|m| m.installed_in.first())
-            .map(String::as_str);
+            .map(String::as_str)
+            .or_else(|| {
+                resolved_metro_component_by_reg
+                    .get(reg_id)
+                    .map(String::as_str)
+            });
 
         let mut reg_data = Map::new();
         // `@Reusable` omits `lifetime` and preserves `scope: "Reusable"`.
@@ -468,7 +656,7 @@ fn emit_di_vocabulary(
         let reg_kind = match b.binding_kind.as_str() {
             "alias" => "alias",
             "provider" | "provides" | "factory" | "koin_factory" => "factory",
-            "instance_binding" => "instance",
+            "instance_binding" | "contributes_binding" => "instance",
             "constructor" => "type",
             _ => unreachable!("checked above"),
         };

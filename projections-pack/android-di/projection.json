@@ -2,7 +2,7 @@
   "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
   "id": "android-di",
   "title": "Android dependency injection",
-  "description": "Strict single-card DI projection for supported static Dagger/Hilt bindings using dependency-injection/v0.",
+  "description": "Strict single-card DI projection for supported static Dagger/Hilt and Metro bindings using dependency-injection/v0.",
   "extractor": {
     "command": [
       "android-graph",

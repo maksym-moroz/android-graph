@@ -2,7 +2,7 @@
   "$schema": "https://schemas.projections.githubnext.com/definition/v0.json",
   "id": "android-di-discovery",
   "title": "Android DI discovery graph",
-  "description": "Lossless unified Hilt/Dagger/JSR-330 and Koin discovery graph with unresolved items retained as graph content.",
+  "description": "Lossless unified Hilt/Dagger/JSR-330, Metro, and Koin discovery graph with unresolved items retained as graph content.",
   "extractor": {
     "command": [
       "android-graph",

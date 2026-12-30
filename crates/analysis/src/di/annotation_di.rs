@@ -8,8 +8,8 @@ use crate::di::kotlin_ast::{
     AnnotationOrigin, annotation_short_name, children_of_kind, clean_type_text,
     extract_annotations, extract_class_supertypes, extract_receiver_annotations,
     extract_type_param_names, first_child_of_kind, function_receiver_type, function_return_type,
-    has_modifier, parse_kclass_list_arg_checked, property_declared_type, property_name,
-    property_receiver_type, resolve_di_annotation,
+    has_modifier, parse_kclass_list_arg_checked, property_declared_type, property_initializer,
+    property_name, property_receiver_type, resolve_di_annotation,
 };
 use crate::di::metro;
 use crate::di::types::{
@@ -598,7 +598,11 @@ pub fn extract_annotation_di(
                             else {
                                 continue;
                             };
-                            if anns.iter().any(|a| ctx.is_framework_ann(a, "Module")) {
+                            if anns.iter().any(|a| {
+                                ctx.is_framework_ann(a, "Module")
+                                    || ctx.is_metro_ann(a, "BindingContainer")
+                                    || ctx.is_metro_ann(a, "ContributesTo")
+                            }) {
                                 let prev_owner_len = owner_chain.len();
                                 let prev_tp_len = type_params_stack.len();
                                 if let Some(nested_body) = process_object_decl(
@@ -2477,6 +2481,7 @@ fn extract_metro_graph_members(
     replaces: &mut Vec<String>,
     out: &mut AnnotationExtractResult,
 ) {
+    let mut pending_anns: Vec<DiRawAnnotation> = Vec::new();
     let mut c = body.walk();
     for ch in body.children(&mut c) {
         let member = if ch.kind() == "class_member_declaration" {
@@ -2485,8 +2490,53 @@ fn extract_metro_graph_members(
         } else {
             ch
         };
+        if crate::di::kotlin_ast::is_kotlin_comment(member) {
+            continue;
+        }
         match member.kind() {
+            "annotated_expression" => {
+                let (mut anns, tail) =
+                    crate::di::kotlin_ast::flatten_annotated_expression(syntax, member, source);
+                if tail.is_none() {
+                    pending_anns.extend(anns);
+                    continue;
+                }
+                let Some(recovered) =
+                    crate::di::kotlin_ast::recover_annotated_type_decl(syntax, member, source)
+                else {
+                    pending_anns.clear();
+                    continue;
+                };
+                let mut full_anns = std::mem::take(&mut pending_anns);
+                full_anns.append(&mut anns);
+                full_anns.extend(recovered.anns);
+                let is_graph_factory = full_anns.iter().any(|a| {
+                    ctx.is_metro_ann(a, "DependencyGraph.Factory")
+                        || ctx.is_metro_ann(a, "GraphExtension.Factory")
+                        || ctx.is_metro_ann(a, "ContributesGraphExtension.Factory")
+                });
+                if is_graph_factory {
+                    for fa in &full_anns {
+                        if ctx.is_metro_ann(fa, "ContributesGraphExtension.Factory") {
+                            let cts = metro::parse_contributes_to_ann(fa);
+                            installed_in.extend(cts.scopes);
+                            replaces.extend(cts.replaces);
+                        }
+                    }
+                    extract_metro_factory_members(
+                        ctx,
+                        syntax,
+                        recovered.body,
+                        source,
+                        graph_symbol,
+                        enclosing_type_params,
+                        includes,
+                        out,
+                    );
+                }
+            }
             "companion_object" => {
+                pending_anns.clear();
                 if let Some(comp_body) = first_child_of_kind(member, "class_body") {
                     let metro_marker = [DiRawAnnotation {
                         name: "dev.zacsweers.metro.DependencyGraph".to_string(),
@@ -2507,7 +2557,8 @@ fn extract_metro_graph_members(
                 }
             }
             "class_declaration" => {
-                let cls_anns = extract_annotations(syntax, member, source);
+                let mut cls_anns = std::mem::take(&mut pending_anns);
+                cls_anns.extend(extract_annotations(syntax, member, source));
                 let is_graph_factory = cls_anns.iter().any(|a| {
                     ctx.is_metro_ann(a, "DependencyGraph.Factory")
                         || ctx.is_metro_ann(a, "GraphExtension.Factory")
@@ -2536,7 +2587,8 @@ fn extract_metro_graph_members(
                 }
             }
             "function_declaration" => {
-                let anns = extract_annotations(syntax, member, source);
+                let mut anns = std::mem::take(&mut pending_anns);
+                anns.extend(extract_annotations(syntax, member, source));
                 let is_binding = anns.iter().any(|a| {
                     ctx.is_framework_ann(a, "Provides")
                         || ctx.is_framework_ann(a, "Binds")
@@ -2555,7 +2607,10 @@ fn extract_metro_graph_members(
                         OriginTag::Metro,
                         out,
                     );
-                } else if !has_modifier(member, source, "private") {
+                } else if !has_modifier(member, source, "private")
+                    && !has_modifier(member, source, "override")
+                    && first_child_of_kind(member, "function_body").is_none()
+                {
                     let params = extract_fn_params(syntax, member, source);
                     let ret = function_return_type(member, source);
                     let name = member
@@ -2597,7 +2652,8 @@ fn extract_metro_graph_members(
                 }
             }
             "property_declaration" => {
-                let anns = extract_annotations(syntax, member, source);
+                let mut anns = std::mem::take(&mut pending_anns);
+                anns.extend(extract_annotations(syntax, member, source));
                 let is_binding = anns.iter().any(|a| {
                     ctx.is_framework_ann(a, "Provides")
                         || ctx.is_framework_ann(a, "Binds")
@@ -2616,6 +2672,9 @@ fn extract_metro_graph_members(
                         out,
                     );
                 } else if !has_modifier(member, source, "private")
+                    && !has_modifier(member, source, "override")
+                    && property_initializer(member).is_none()
+                    && first_child_of_kind(member, "getter").is_none()
                     && let Some(ty) = property_declared_type(member, source)
                 {
                     let name = property_name(member, source);
@@ -2636,7 +2695,9 @@ fn extract_metro_graph_members(
                     );
                 }
             }
-            _ => {}
+            _ => {
+                pending_anns.clear();
+            }
         }
     }
 }
