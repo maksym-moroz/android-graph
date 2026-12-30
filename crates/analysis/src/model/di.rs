@@ -582,7 +582,7 @@ pub enum DiRawKoinScope {
 impl DiRawKoinScope {
     pub fn fingerprint_part(&self) -> String {
         match self {
-            Self::Inherited => "__scope_dsl_inherited__".to_string(),
+            Self::Inherited => "inherited".to_string(),
             Self::Unknown => "unknown".to_string(),
             Self::Qualifier(q) => q.fingerprint_part(),
         }
@@ -606,6 +606,8 @@ pub struct DiTypeDecl {
     pub kind: DiTypeDeclKind,
     pub jvm_binary_name: String,
     pub span: Span,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_only_non_di_annotations: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

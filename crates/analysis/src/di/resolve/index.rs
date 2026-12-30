@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::GraphAccumulator;
-use crate::contracts::IntrinsicFile;
+use crate::contracts::{IntrinsicFile, ParseStatus};
 use crate::di::types::{
     extract_source_set_from_path, fallback_build_id, is_gradle_build_logic_path,
     is_test_source_set, make_di_diagnostic, module_or_root_key, point_span,
 };
 use crate::id::{BuildId, DiModuleId, ModuleId};
 use crate::model::di::{
-    DiFileFacts, DiMetaAnnotationKind, DiModuleKind, DiRawImport, Purpose,
+    DiFileFacts, DiMetaAnnotationKind, DiModuleKind, DiRawImport, DiTypeDeclKind, Purpose,
 };
 use crate::model::gradle::{ApplicabilityKind, ComponentKind, GradleContextFacts};
 use crate::provenance::{DiagnosticLocation, DiagnosticSeverity, ReasonCode};
@@ -80,6 +80,11 @@ pub(super) struct SymbolIndex<'a> {
     pub scope_fqcns: BTreeMap<String, BTreeSet<String>>,
     /// Declared `@MapKey` annotations (FQCN -> `[(unwrap_value, source_set)]`).
     pub map_key_fqcns: BTreeMap<String, Vec<(bool, String)>>,
+    /// Annotation classes declared in fully parsed (`ParseStatus::Ok`) in-repo files carrying
+    /// only known non-DI annotations -> source sets.
+    pub declared_annotations: BTreeMap<String, BTreeSet<String>>,
+    /// Annotation FQCNs declared in any partially parsed file or carrying unverified annotations.
+    pub unsafe_annotation_fqcns: BTreeSet<String>,
     /// Enum FQCN -> EnumInfos (preserving variant/source-set ownership).
     pub enums: BTreeMap<String, Vec<EnumInfo>>,
     /// `(package, const_name)` -> `(literal_value, source_set)`.
@@ -224,6 +229,19 @@ impl<'a> RepositoryIndex<'a> {
                         fqcn: td.fqcn.clone(),
                         source_set: owner.source_set.clone(),
                     });
+                if td.kind == DiTypeDeclKind::Annotation {
+                    if intrinsic.parse_status == ParseStatus::Ok
+                        && td.has_only_non_di_annotations
+                    {
+                        symbols
+                            .declared_annotations
+                            .entry(td.fqcn.clone())
+                            .or_default()
+                            .insert(owner.source_set.clone());
+                    } else {
+                        symbols.unsafe_annotation_fqcns.insert(td.fqcn.clone());
+                    }
+                }
             }
             for ma in &di.meta_annotations {
                 match ma.kind {

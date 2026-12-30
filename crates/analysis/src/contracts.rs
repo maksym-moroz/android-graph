@@ -22,9 +22,9 @@ use crate::source::{
 use crate::syntax::{ParsedSyntax, grammar_for};
 
 /// Phase A extraction + discovery policy version.
-pub const EXTRACTOR_VERSION: u32 = 14;
+pub const EXTRACTOR_VERSION: u32 = 15;
 /// Phase B resolution + IDs + semantic_hash version.
-pub const RESOLVER_VERSION: u32 = 14;
+pub const RESOLVER_VERSION: u32 = 15;
 /// Query, traversal, sorting, and cursor semantics version (independent of `RESOLVER_VERSION`).
 pub const QUERY_SEMANTICS_VERSION: u32 = 7;
 /// `githubnext/projections` comparison-semantic contract version (`--contract <N>`).
@@ -1271,7 +1271,7 @@ pub fn compute_diagnostic_semantic_hash(diag: &Diagnostic) -> Result<[u8; 32], A
 }
 
 /// Computes the Phase A `facts_hash` strictly as SHA-256 over canonical sorted-key JSON of
-/// `(parser_kind, parse_status, facts, file_diagnostics)` (per `MASTER_SPEC.md` §5.3).
+/// `(parser_kind, parse_status, facts, file_diagnostics)`.
 pub fn compute_facts_hash(
     parser_kind: ParserKind,
     parse_status: ParseStatus,
