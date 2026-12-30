@@ -1798,5 +1798,50 @@ android {
             srcs.iter().any(|s| s.source_set_name == "debug"),
             "expected chained sourceSets.getByName(\"debug\").manifest: {srcs:?}"
         );
+
+        let agp_cfg = r#"
+extensions.configure<TestExtension> {
+  namespace = "com.example.bench"
+  sourceSets.getByName("main").manifest.srcFile("src/bench/AndroidManifest.xml")
+}
+extensions.configure<OtherExtension> {
+  namespace = "com.example.ignored"
+}
+configure<com.android.build.api.dsl.LibraryExtension> {
+  testNamespace = "com.example.lib.test"
+}
+extensions.configure<CommonExtension<*, *, *, *, *, *>> {
+  sourceSets.debug.manifest.srcFile("src/dbg/AndroidManifest.xml")
+}
+extensions.configure(TestExtension::class.java) {
+  sourceSets.release.manifest.srcFile("src/rel/AndroidManifest.xml")
+}
+"#;
+        let cfg_doc = extract_intrinsic(
+            SourceFile {
+                path: &RepoPath::new_non_empty("bench/build.gradle.kts").unwrap(),
+                bytes: agp_cfg.as_bytes(),
+            },
+            ParserKind::GradleKts,
+        )
+        .unwrap();
+        let cfg_mf = cfg_doc.facts.manifest.as_ref().unwrap();
+        let ns_vals: Vec<_> = cfg_mf
+            .gradle_namespaces
+            .iter()
+            .filter_map(|n| n.namespace.as_deref())
+            .collect();
+        assert_eq!(ns_vals, vec!["com.example.bench", "com.example.lib.test"]);
+        let src_sets: Vec<_> = cfg_mf
+            .gradle_src_files
+            .iter()
+            .map(|s| s.source_set_name.as_str())
+            .collect();
+        assert!(
+            src_sets.contains(&"main")
+                && src_sets.contains(&"debug")
+                && src_sets.contains(&"release"),
+            "expected sourceSets from all AGP configure forms: {src_sets:?}"
+        );
     }
 }

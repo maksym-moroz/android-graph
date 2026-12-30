@@ -8790,3 +8790,122 @@ fn slice3_gradle_non_runtime_groovy_globs_kmp_conventions_and_settings() {
         .collect();
     assert_eq!(custom_args, vec![":safe"], "unsafe args leaked into custom_include_calls.string_args: {custom_args:?}");
 }
+
+#[test]
+fn catalog_empty_library_version_and_agp_typed_configure() {
+    // 1. `[libraries]` allows `version = ""` as unversioned (BOM-managed / substituted),
+    //    while `[plugins]` `version = ""`, whitespace `"   "`, and `{ require = "" }` remain rejected.
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "include(\":app\", \":bench\")\n",
+        ),
+        parse_file(
+            "gradle/libs.versions.toml",
+            ParserKind::Toml,
+            r#"
+[libraries]
+bom-lib = { group = "org.demo", name = "bom-lib", version = "" }
+sub-lib = { module = "org.demo:sub-lib", version = "" }
+bad-ws = { module = "org.demo:bad-ws", version = "   " }
+bad-tbl = { module = "org.demo:bad-tbl", version = { require = "" } }
+
+[bundles]
+core = ["bom-lib", "sub-lib"]
+
+[plugins]
+bad-plugin = { id = "org.demo.plugin", version = "" }
+"#,
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            r#"
+dependencies {
+    implementation(libs.bom.lib)
+    implementation(libs.bundles.core)
+}
+"#,
+        ),
+        parse_file(
+            "bench/build.gradle.kts",
+            ParserKind::GradleKts,
+            r#"
+plugins {
+    id("com.android.test")
+}
+extensions.configure<TestExtension> {
+    targetProjectPath = ":app"
+}
+extensions.configure<OtherExtension> {
+    targetProjectPath = ":ignored"
+}
+extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+    sourceSets {
+        getByName("main") {
+            manifest.srcFile("src/alt/AndroidManifest.xml")
+        }
+    }
+}
+configure<ApplicationExtension> {
+    targetProjectPath = ":app"
+}
+extensions.configure<CommonExtension<*, *, *, *, *, *>> {
+    targetProjectPath = ":app"
+}
+extensions.configure(TestExtension::class.java) {
+    targetProjectPath = ":app"
+}
+"#,
+        ),
+        parse_file("app/src/main/AndroidManifest.xml", ParserKind::Xml, "<manifest/>"),
+    ];
+    let cat = files[1].facts.gradle.as_ref().unwrap().catalog.as_ref().unwrap();
+    assert_eq!(cat.libraries.get("bom.lib").and_then(|e| e.version.as_ref()), None);
+    assert!(cat.libraries.contains_key("bom.lib"));
+    assert!(cat.libraries.contains_key("sub.lib"));
+    assert!(!cat.libraries.contains_key("bad.ws"));
+    assert!(!cat.libraries.contains_key("bad.tbl"));
+    assert!(!cat.plugins.contains_key("bad.plugin"));
+    assert!(
+        files[1]
+            .file_diagnostics
+            .iter()
+            .any(|d| d.message_key == "catalog_plugin_entry_unsupported")
+    );
+
+    let (out, _) = run_resolve(&files, &inv_from_files(&files));
+    assert!(
+        !out.diagnostics.iter().any(|d| matches!(
+            d.message_key.as_str(),
+            "catalog_alias_absent" | "bundle_member_unresolved"
+        )),
+        "empty library version must not cascade: {:?}",
+        out.diagnostics
+    );
+
+    let test_targets: Vec<_> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind() == "test_target")
+        .collect();
+    assert_eq!(
+        test_targets.len(),
+        4,
+        "expected 4 AGP configure test_target edges (excluding OtherExtension): {test_targets:?}"
+    );
+    assert!(test_targets.iter().all(|e| e.to_id().as_str().contains("%3Aapp")));
+
+    let bench_bf = files[3].facts.gradle.as_ref().unwrap().build_file.as_ref().unwrap();
+    assert!(
+        bench_bf.relations.iter().all(|r| r.target_path.as_deref() != Some(":ignored")),
+        "non-AGP OtherExtension must be ignored: {:?}",
+        bench_bf.relations
+    );
+    let mf = files[3].facts.manifest.as_ref().unwrap();
+    assert!(
+        mf.gradle_src_files.iter().any(|s| s.source_set_name == "main"),
+        "expected sourceSets inside AGP configure<LibraryExtension>: {mf:?}"
+    );
+}

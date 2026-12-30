@@ -685,6 +685,50 @@ fn walk_kotlin(
             {
                 continue;
             }
+            "binary_expression"
+                if matches!(ctx, BlockCtx::TopLevel)
+                    && let Some((root_ident, lambda_node)) =
+                        crate::gradle::match_kotlin_agp_configure(node, source) =>
+            {
+                if !root_ident_shadowed(
+                    &[PathSeg::Ident(root_ident)],
+                    shadowed,
+                    &arena,
+                    local_head,
+                ) {
+                    push_seq(
+                        &mut stack,
+                        lambda_node,
+                        BlockCtx::Android,
+                        conditional,
+                        shadowed,
+                        local_head,
+                    );
+                }
+                continue;
+            }
+            "call_expression"
+                if matches!(ctx, BlockCtx::TopLevel)
+                    && let Some((root_ident, lambda_node)) =
+                        crate::gradle::match_kotlin_agp_configure(node, source) =>
+            {
+                if !root_ident_shadowed(
+                    &[PathSeg::Ident(root_ident)],
+                    shadowed,
+                    &arena,
+                    local_head,
+                ) {
+                    push_seq(
+                        &mut stack,
+                        lambda_node,
+                        BlockCtx::Android,
+                        conditional,
+                        shadowed,
+                        local_head,
+                    );
+                }
+                continue;
+            }
             "call_expression"
                 if handle_kotlin_call(
                     source,

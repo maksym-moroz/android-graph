@@ -1994,3 +1994,90 @@ fn slice4_strict_completeness_and_absent_config_assumptions() {
     let di_ctx = ProjectionsContext::from_request(di_req, &di_opts).unwrap();
     assert_eq!(di_ctx.completeness, Completeness::Exploration);
 }
+
+#[test]
+fn gradle_projections_emit_relation_edges_and_extended_plugin_kinds() {
+    let tmp = TempDir::new("gradle_rels_and_kinds");
+    tmp.write(
+        "settings.gradle.kts",
+        "include(\":app\", \":bench\", \":build-plugin\")\n",
+    );
+    tmp.write(
+        "app/build.gradle.kts",
+        "plugins {\n  id(\"com.android.application\")\n}\nbaselineProfile(project(\":bench\"))\n",
+    );
+    tmp.write(
+        "bench/build.gradle.kts",
+        "plugins {\n  id(\"com.android.test\")\n}\nextensions.configure<TestExtension> {\n  targetProjectPath = \":app\"\n}\n",
+    );
+    tmp.write(
+        "build-plugin/build.gradle.kts",
+        "plugins {\n  id(\"java-gradle-plugin\")\n}\n",
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "bench/build.gradle.kts",
+            "build-plugin/build.gradle.kts",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-gradle-modules-exploration", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Modules,
+        view: None,
+        contract: 1,
+        completeness: Some("exploration".to_string()),
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let ctx = ProjectionsContext::from_request(req, &opts).unwrap();
+    let repo = ctx.extract_repository().unwrap();
+    let out = crate::projections::gradle::emit(&ctx, &repo).unwrap();
+
+    let kind_of = |label: &str| {
+        out.entities
+            .iter()
+            .find(|e| e.label == label)
+            .and_then(|e| e.data.get("pluginKind"))
+            .and_then(Value::as_str)
+    };
+    assert_eq!(kind_of(":app"), Some("android-app"));
+    assert_eq!(kind_of(":bench"), Some("android-test"));
+    assert_eq!(kind_of(":build-plugin"), Some("gradle-plugin"));
+
+    let rels: std::collections::BTreeSet<(&str, &str, &str)> = out
+        .relationships
+        .iter()
+        .map(|r| {
+            let from_l = out.entities.iter().find(|e| e.id == r.from).unwrap().label.as_str();
+            let to_l = out.entities.iter().find(|e| e.id == r.to).unwrap().label.as_str();
+            (r.kind.as_str(), from_l, to_l)
+        })
+        .collect();
+    assert!(
+        rels.contains(&("tests-target", ":bench", ":app")),
+        "missing tests-target edge: {rels:?}"
+    );
+    assert!(
+        rels.contains(&("produces-profile", ":app", ":bench")),
+        "missing produces-profile edge: {rels:?}"
+    );
+}

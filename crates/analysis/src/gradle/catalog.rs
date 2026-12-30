@@ -93,7 +93,7 @@ pub fn extract_catalog(path: &RepoPath, source: &str) -> ExtractionOutput<Gradle
                     continue;
                 }
                 let norm = normalize_catalog_alias(k);
-                let val_opt = match extract_version_fields(Some(v)) {
+                let val_opt = match extract_version_fields(Some(v), false) {
                     Some((Some(s), None)) => Some(s),
                     _ => None,
                 };
@@ -281,7 +281,7 @@ fn parse_library_entry(val: &toml::Value, span: Span) -> Option<GradleCatalogEnt
             if !is_valid_maven_module_coord(&format!("{group}:{artifact}")) {
                 return None;
             }
-            let (version, version_ref) = extract_version_fields(tbl.get("version"))?;
+            let (version, version_ref) = extract_version_fields(tbl.get("version"), true)?;
             Some(GradleCatalogEntry {
                 group: Some(group),
                 artifact: Some(artifact),
@@ -327,7 +327,7 @@ fn parse_plugin_entry(val: &toml::Value, span: Span) -> Option<GradleCatalogEntr
             if !is_valid_gradle_plugin_id(&id) {
                 return None;
             }
-            let (version, version_ref) = extract_version_fields(tbl.get("version"))?;
+            let (version, version_ref) = extract_version_fields(tbl.get("version"), false)?;
             Some(GradleCatalogEntry {
                 group: None,
                 artifact: None,
@@ -342,9 +342,16 @@ fn parse_plugin_entry(val: &toml::Value, span: Span) -> Option<GradleCatalogEntr
 }
 
 /// Returns `Some((version, version_ref))` for omitted or valid versions, and `None` for invalid/unsupported fields.
-fn extract_version_fields(val: Option<&toml::Value>) -> Option<(Option<String>, Option<String>)> {
+///
+/// When `allow_empty_string` is `true` (used for `[libraries]` entries), `version = ""` is treated
+/// as an unversioned library (BOM-managed or substituted by an included build).
+fn extract_version_fields(
+    val: Option<&toml::Value>,
+    allow_empty_string: bool,
+) -> Option<(Option<String>, Option<String>)> {
     match val {
         None => Some((None, None)),
+        Some(toml::Value::String(s)) if allow_empty_string && s.is_empty() => Some((None, None)),
         Some(toml::Value::String(s)) if is_valid_external_version(s) => {
             Some((Some(s.clone()), None))
         }

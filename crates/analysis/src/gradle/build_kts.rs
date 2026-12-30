@@ -12,7 +12,7 @@ use crate::gradle::ast_util::{
     first_child_by_kind, is_valid_gradle_configuration_name, is_valid_gradle_plugin_id,
     is_valid_gradle_project_path, is_valid_gradle_source_set_name, is_valid_jvm_class_name,
     is_valid_kotlin_plain_identifier, kotlin_assignment_is_plain_eq, kotlin_bool_literal,
-    kotlin_string_literal, make_guard,
+    kotlin_string_literal, make_guard, match_kotlin_agp_configure,
     node_has_error, node_span, node_text, parse_validated_external_coord, redact_when_guard_ast,
     semantic_named_children, strict_ident_chain, unwrap_kotlin_expr,
 };
@@ -269,6 +269,15 @@ impl<'a> KtsBuildExtractor<'a> {
                 "call_expression" => {
                     self.handle_top_level_call(node, guards, owner_err);
                 }
+                "binary_expression" => {
+                    if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+                        let header_err = owner_err || call_header_has_error(node, self.parsed);
+                        let prev = self.in_top_level_walk;
+                        self.in_top_level_walk = false;
+                        self.walk_android_block(body, guards, header_err);
+                        self.in_top_level_walk = prev;
+                    }
+                }
                 "function_declaration" | "class_declaration" | "object_declaration" => {}
                 _ => {}
             }
@@ -360,6 +369,15 @@ impl<'a> KtsBuildExtractor<'a> {
         let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_top_level_call(node, guards, owner_err),
+            "binary_expression" => {
+                if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+                    let header_err = owner_err || call_header_has_error(node, self.parsed);
+                    let prev = self.in_top_level_walk;
+                    self.in_top_level_walk = false;
+                    self.walk_android_block(body, guards, header_err);
+                    self.in_top_level_walk = prev;
+                }
+            }
             "assignment" => self.handle_top_level_assignment(node, guards, owner_err),
             "if_expression" => self.handle_if(node, guards, owner_err, |this, n, g, e| {
                 this.walk_top_level_branch(n, g, e)
@@ -485,13 +503,20 @@ impl<'a> KtsBuildExtractor<'a> {
     }
 
     fn handle_top_level_call(&mut self, node: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let header_err = owner_err || call_header_has_error(node, self.parsed);
+        if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+            let prev = self.in_top_level_walk;
+            self.in_top_level_walk = false;
+            self.walk_android_block(body, guards, header_err);
+            self.in_top_level_walk = prev;
+            return;
+        }
         let (callee_opt, args_opt, lambda_opt) = decompose_kotlin_call(node);
         let Some(callee) = callee_opt else {
             return;
         };
         let cname = callee_node_simple_name(callee, self.source);
         let span = node_span(node, self.line_index);
-        let header_err = owner_err || call_header_has_error(node, self.parsed);
 
         // Strict receiver matching: NEVER fall through on failed navigation decomposition
         // (e.g. `anotherProject().dependencies { ... }`!).
