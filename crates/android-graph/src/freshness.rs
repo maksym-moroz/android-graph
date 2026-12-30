@@ -336,6 +336,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let canon = std::fs::canonicalize(&repo).unwrap();
@@ -473,6 +474,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let canon = std::fs::canonicalize(&repo).unwrap();
@@ -547,6 +549,7 @@ room {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let canon = std::fs::canonicalize(&repo).unwrap();
@@ -669,6 +672,7 @@ room {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let (meta2, stored2) = load_status(&repo, &db);

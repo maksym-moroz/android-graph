@@ -617,6 +617,7 @@ pub struct ProjectionsContext {
     pub project: RepoPath,
     pub inputs: Map<String, Value>,
     pub completeness: Completeness,
+    pub resolution_opts: ResolutionOptions,
     resolved_scope: Option<Vec<String>>,
     declared_scope: Option<GlobSet>,
     declared_scope_raw: Option<Vec<String>>,
@@ -814,12 +815,27 @@ impl ProjectionsContext {
         };
 
         let completeness = resolve_completeness(opts, &inputs)?;
+        let mut resolution_opts = ResolutionOptions::v1_default();
+        if let Some(vals) = parse_optional_string_list_input(&inputs, "settingsIncludeCalls")? {
+            resolution_opts.gradle_settings.include_calls.extend(vals);
+        }
+        if let Some(vals) = parse_optional_string_list_input(&inputs, "settingsTreeCalls")? {
+            resolution_opts
+                .gradle_settings
+                .include_tree_calls
+                .extend(vals);
+        }
+        if let Some(vals) = parse_optional_string_list_input(&inputs, "settingsIgnoreDirs")? {
+            resolution_opts.gradle_settings.ignore_dirs.extend(vals);
+        }
+        resolution_opts.gradle_settings.merge(&opts.gradle_settings);
 
         Ok(Self {
             reader,
             project,
             inputs,
             completeness,
+            resolution_opts,
             resolved_scope,
             declared_scope,
             declared_scope_raw,
@@ -843,11 +859,17 @@ impl ProjectionsContext {
             Some(raw) => Completeness::parse(raw)?,
             None => default_completeness(opts.extractor),
         };
+        let mut resolution_opts = ResolutionOptions::v1_default();
+        let repo_cfg = crate::config::load_repo_config(repo_root)
+            .map_err(|e| WireFailure::summary_only(e.to_string()))?;
+        resolution_opts.gradle_settings = repo_cfg.gradle.settings;
+        resolution_opts.gradle_settings.merge(&opts.gradle_settings);
         Ok(Self {
             reader,
             project: RepoPath::root(),
             inputs: Map::new(),
             completeness,
+            resolution_opts,
             resolved_scope: None,
             declared_scope: None,
             declared_scope_raw: None,
@@ -1029,9 +1051,37 @@ impl ProjectionsContext {
             [0u8; 32],
             &pairs,
             &repo.inventory,
-            &ResolutionOptions::v1_default(),
+            &self.resolution_opts,
         )
     }
+
+}
+
+fn parse_optional_string_list_input(
+    inputs: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, WireFailure> {
+    let Some(val) = inputs.get(key) else {
+        return Ok(None);
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        WireFailure::summary_only(format!(
+            "invalid projection definition: inputs.{key} must be an array of non-empty strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            WireFailure::summary_only(format!(
+                "invalid projection definition: inputs.{key} must contain only non-empty strings"
+            ))
+        })?;
+        out.push(s.to_string());
+    }
+    Ok(Some(out))
+}
+
+impl ProjectionsContext {
 
     /// Collects intrinsic `ParseStatus::Error` (and optionally `ParseStatus::Partial` tree-sitter
     /// `syntax_error_node` / `syntax_missing_node` warnings) matching a predicate.
@@ -1541,6 +1591,7 @@ mod tests {
             repo_root: Some(dir.clone()),
             out_path: None,
             completeness: None,
+            gradle_settings: Default::default(),
         };
         let ctx = ProjectionsContext::from_standalone_repo(&opts).unwrap();
         let extracted = ctx.extract_repository().unwrap();
@@ -1572,6 +1623,7 @@ mod tests {
             repo_root: Some(dir.clone()),
             out_path: None,
             completeness: None,
+            gradle_settings: Default::default(),
         };
         let ctx = ProjectionsContext::from_standalone_repo(&opts).unwrap();
         let initial = ctx.reader.discover_initial().unwrap();
@@ -1615,6 +1667,7 @@ mod tests {
             repo_root: Some(dir.clone()),
             out_path: None,
             completeness: None,
+            gradle_settings: Default::default(),
         };
         let ctx = ProjectionsContext::from_standalone_repo(&opts).unwrap();
         let initial = ctx.reader.discover_initial().unwrap();

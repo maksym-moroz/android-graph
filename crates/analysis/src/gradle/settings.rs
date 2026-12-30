@@ -12,8 +12,9 @@ use crate::gradle::ast_util::{
     strict_ident_chain, unwrap_kotlin_expr,
 };
 use crate::model::gradle::{
-    BuildRole, GradleBuildInclusionSite, GradleCatalogDeclSite, GradleIncludeSite,
-    GradleSettingsFacts, GradleSubstitutionSite, Guard, GuardBranch,
+    BuildRole, GradleBuildInclusionSite, GradleCatalogDeclSite, GradleCustomSettingsCall,
+    GradleIncludeSite, GradlePluginApplySite, GradleSettingsFacts, GradleSubstitutionSite, Guard,
+    GuardBranch,
 };
 use crate::provenance::{Diagnostic, DiagnosticSeverity, LineIndex, ReasonCode, Span};
 use crate::source::{DeclaredLiteral, DeclaredPathKind, DeclaredPathRef, RepoPath};
@@ -84,6 +85,8 @@ fn empty_settings_facts() -> GradleSettingsFacts {
         typesafe_accessors_enabled: false,
         typesafe_accessors_dynamic: false,
         includes: Vec::new(),
+        custom_include_calls: Vec::new(),
+        settings_plugins: Vec::new(),
         project_dir_overrides: Vec::new(),
         project_renames: Vec::new(),
         build_file_name_overrides: Vec::new(),
@@ -471,19 +474,32 @@ impl<'a> SettingsExtractor<'a> {
                     }
                 }
             }
-            "pluginManagement" => {
+            "plugins" => {
                 if let Some(body) = lambda_opt {
-                    self.walk_kotlin_statements(body, guards, BuildRole::PluginBuild, false, has_err, depth + 1);
+                    self.walk_kotlin_plugins_block(body, guards, has_err);
                 }
             }
-            "dependencyResolutionManagement" => {
-                if let Some(body) = lambda_opt {
-                    self.walk_kotlin_statements(body, guards, role, false, has_err, depth + 1);
-                }
-            }
-            "versionCatalogs" => {
-                if let Some(body) = lambda_opt {
-                    self.walk_kotlin_statements(body, guards, role, true, has_err, depth + 1);
+            "pluginManagement" | "dependencyResolutionManagement" | "versionCatalogs"
+            | "buildCache" | "gradleEnterprise" | "develocity" | "buildscript" | "gradle"
+            | "settings" | "rootProject" | "project" | "repositories" => {
+                // Standard settings DSL blocks without custom module inclusion semantics.
+                match callee_name.as_str() {
+                    "pluginManagement" => {
+                        if let Some(body) = lambda_opt {
+                            self.walk_kotlin_statements(body, guards, BuildRole::PluginBuild, false, has_err, depth + 1);
+                        }
+                    }
+                    "dependencyResolutionManagement" => {
+                        if let Some(body) = lambda_opt {
+                            self.walk_kotlin_statements(body, guards, role, false, has_err, depth + 1);
+                        }
+                    }
+                    "versionCatalogs" => {
+                        if let Some(body) = lambda_opt {
+                            self.walk_kotlin_statements(body, guards, role, true, has_err, depth + 1);
+                        }
+                    }
+                    _ => {}
                 }
             }
             "create" | "register" if in_version_catalogs => {
@@ -599,7 +615,172 @@ impl<'a> SettingsExtractor<'a> {
                     span,
                 });
             }
+            "includeFlat" | "apply" => {}
+            other if !in_version_catalogs && role == BuildRole::CompositeBuild => {
+                if let Some(body) = lambda_opt {
+                    self.walk_kotlin_custom_settings_block(body, other, guards, has_err, depth + 1);
+                } else if let Some(args) = args_opt {
+                    let (string_args, has_dynamic_arg) =
+                        extract_kotlin_custom_string_args(args, self.source, has_err);
+                    if !string_args.is_empty() || has_dynamic_arg {
+                        self.facts.custom_include_calls.push(GradleCustomSettingsCall {
+                            block_name: None,
+                            call_name: other.to_string(),
+                            string_args,
+                            has_dynamic_arg,
+                            conditional: !guards.is_empty(),
+                            span,
+                        });
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn walk_kotlin_plugins_block(&mut self, container: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let mut cursor = container.walk();
+        for node in container.children(&mut cursor) {
+            if !node.is_named() {
+                continue;
+            }
+            let node = unwrap_kotlin_expr(node);
+            match node.kind() {
+                "block" | "statements" | "control_structure_body" | "lambda_literal"
+                | "annotated_lambda" => {
+                    self.walk_kotlin_plugins_block(node, guards, owner_err);
+                }
+                "infix_expression" => {
+                    if let Some(first) = node.named_child(0) {
+                        let base = unwrap_kotlin_expr(first);
+                        if base.kind() == "call_expression" {
+                            self.handle_kotlin_plugin_entry(base, guards, owner_err);
+                        }
+                    }
+                }
+                "call_expression" => {
+                    self.handle_kotlin_plugin_entry(node, guards, owner_err);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_kotlin_plugin_entry(&mut self, node: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let (callee_opt, args_opt, _) = decompose_kotlin_call(node);
+        let Some(callee) = callee_opt else {
+            return;
+        };
+        if !is_kotlin_bare(callee) {
+            return;
+        }
+        let cname = callee_node_simple_name(callee, self.source);
+        let span = node_span(node, self.line_index);
+        let has_err = owner_err || enclosing_has_error(node, self.parsed);
+        if cname == "id" {
+            let plugin_id = args_opt
+                .and_then(|a| kotlin_value_args(a).into_iter().next())
+                .and_then(|arg| match kotlin_string_literal(unwrap_kotlin_expr(arg), self.source) {
+                    StringExpr::Literal(s) if !has_err => Some(s),
+                    _ => None,
+                });
+            self.facts.settings_plugins.push(GradlePluginApplySite {
+                plugin_id,
+                catalog_alias: None,
+                constant_ref: None,
+                apply_false: false,
+                guards: guards.to_vec(),
+                span,
+            });
+        } else if cname == "alias" {
+            let catalog_alias = args_opt
+                .and_then(|a| kotlin_value_args(a).into_iter().next())
+                .and_then(|arg| {
+                    strict_ident_chain(unwrap_kotlin_expr(arg), self.source)
+                        .map(|segs| segs.join("."))
+                });
+            self.facts.settings_plugins.push(GradlePluginApplySite {
+                plugin_id: None,
+                catalog_alias,
+                constant_ref: None,
+                apply_false: false,
+                guards: guards.to_vec(),
+                span,
+            });
+        }
+    }
+
+    fn walk_kotlin_custom_settings_block(
+        &mut self,
+        container: Node<'_>,
+        block_name: &str,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+    ) {
+        if depth >= MAX_CONDITIONAL_DEPTH {
+            return;
+        }
+        let mut cursor = container.walk();
+        for node in container.children(&mut cursor) {
+            if !node.is_named() {
+                continue;
+            }
+            let node = unwrap_kotlin_expr(node);
+            match node.kind() {
+                "block" | "statements" | "control_structure_body" | "lambda_literal"
+                | "annotated_lambda" => {
+                    self.walk_kotlin_custom_settings_block(
+                        node,
+                        block_name,
+                        guards,
+                        owner_err,
+                        depth + 1,
+                    );
+                }
+                "if_expression" | "when_expression" => {
+                    let mut cond_guards = guards.to_vec();
+                    cond_guards.push(Guard {
+                        expr_span: node_span(node, self.line_index),
+                        branch: GuardBranch::Then,
+                        summary: "custom_settings_cond".to_string(),
+                    });
+                    self.walk_kotlin_custom_settings_block(
+                        node,
+                        block_name,
+                        &cond_guards,
+                        owner_err,
+                        depth + 1,
+                    );
+                }
+                "call_expression" => {
+                    let (callee_opt, args_opt, lambda_opt) = decompose_kotlin_call(node);
+                    let Some(callee) = callee_opt else {
+                        continue;
+                    };
+                    if !is_kotlin_bare_or_receiver(callee, self.source, block_name) {
+                        continue;
+                    }
+                    let cname = callee_node_simple_name(callee, self.source);
+                    let has_err = owner_err || enclosing_has_error(node, self.parsed);
+                    let span = node_span(node, self.line_index);
+                    let (string_args, has_dynamic_arg) = match args_opt {
+                        Some(args) => extract_kotlin_custom_string_args(args, self.source, has_err),
+                        None => (Vec::new(), lambda_opt.is_some()),
+                    };
+                    if !string_args.is_empty() || has_dynamic_arg {
+                        self.facts.custom_include_calls.push(GradleCustomSettingsCall {
+                            block_name: Some(block_name.to_string()),
+                            call_name: cname,
+                            string_args,
+                            has_dynamic_arg,
+                            conditional: !guards.is_empty(),
+                            span,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -851,6 +1032,11 @@ impl<'a> SettingsExtractor<'a> {
                     }
                 }
             }
+            "plugins" => {
+                if let Some(cl) = closure_opt {
+                    self.walk_groovy_plugins_block(cl, guards, has_err);
+                }
+            }
             "pluginManagement" => {
                 if let Some(cl) = closure_opt {
                     self.walk_groovy_statements(cl, guards, BuildRole::PluginBuild, false, has_err, depth + 1);
@@ -965,9 +1151,185 @@ impl<'a> SettingsExtractor<'a> {
                     span,
                 });
             }
+            "buildCache" | "gradleEnterprise" | "develocity" | "buildscript" | "gradle"
+            | "settings" | "rootProject" | "project" | "includeFlat" | "apply" | "repositories" => {}
+            other if !in_version_catalogs && role == BuildRole::CompositeBuild => {
+                if let Some(cl) = closure_opt {
+                    self.walk_groovy_custom_settings_block(cl, other, guards, has_err, depth + 1);
+                } else if !args.is_empty() {
+                    let (string_args, has_dynamic_arg) =
+                        extract_groovy_custom_string_args(&args, self.source, has_err);
+                    if !string_args.is_empty() || has_dynamic_arg {
+                        self.facts.custom_include_calls.push(GradleCustomSettingsCall {
+                            block_name: None,
+                            call_name: other.to_string(),
+                            string_args,
+                            has_dynamic_arg,
+                            conditional: !guards.is_empty(),
+                            span,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
+
+    fn walk_groovy_plugins_block(&mut self, container: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let mut cursor = container.walk();
+        for node in container.children(&mut cursor) {
+            if !node.is_named() {
+                continue;
+            }
+            match node.kind() {
+                "expression_statement" | "block" | "closure" => {
+                    self.walk_groovy_plugins_block(node, guards, owner_err);
+                }
+                "command_chain" | "method_invocation" => {
+                    let (recv_opt, name, args, _) =
+                        decompose_groovy_call_with_receiver(node, self.source);
+                    if recv_opt.is_some() {
+                        continue;
+                    }
+                    let span = node_span(node, self.line_index);
+                    let has_err = owner_err || enclosing_has_error(node, self.parsed);
+                    if name == "id" {
+                        let plugin_id = args.first().and_then(|arg| match groovy_string_literal(*arg, self.source) {
+                            StringExpr::Literal(s) if !has_err => Some(s),
+                            _ => None,
+                        });
+                        self.facts.settings_plugins.push(GradlePluginApplySite {
+                            plugin_id,
+                            catalog_alias: None,
+                            constant_ref: None,
+                            apply_false: false,
+                            guards: guards.to_vec(),
+                            span,
+                        });
+                    } else if name == "alias" {
+                        let catalog_alias = args.first().map(|arg| node_text(*arg, self.source).trim().to_string());
+                        self.facts.settings_plugins.push(GradlePluginApplySite {
+                            plugin_id: None,
+                            catalog_alias,
+                            constant_ref: None,
+                            apply_false: false,
+                            guards: guards.to_vec(),
+                            span,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_groovy_custom_settings_block(
+        &mut self,
+        container: Node<'_>,
+        block_name: &str,
+        guards: &[Guard],
+        owner_err: bool,
+        depth: usize,
+    ) {
+        if depth >= MAX_CONDITIONAL_DEPTH {
+            return;
+        }
+        let mut cursor = container.walk();
+        for node in container.children(&mut cursor) {
+            if !node.is_named() {
+                continue;
+            }
+            match node.kind() {
+                "expression_statement" | "block" | "closure" => {
+                    self.walk_groovy_custom_settings_block(
+                        node,
+                        block_name,
+                        guards,
+                        owner_err,
+                        depth + 1,
+                    );
+                }
+                "if_statement" => {
+                    let mut cond_guards = guards.to_vec();
+                    cond_guards.push(Guard {
+                        expr_span: node_span(node, self.line_index),
+                        branch: GuardBranch::Then,
+                        summary: "custom_settings_cond".to_string(),
+                    });
+                    self.walk_groovy_custom_settings_block(
+                        node,
+                        block_name,
+                        &cond_guards,
+                        owner_err,
+                        depth + 1,
+                    );
+                }
+                "command_chain" | "method_invocation" => {
+                    let (recv_opt, name, args, closure_opt) =
+                        decompose_groovy_call_with_receiver(node, self.source);
+                    if recv_opt.is_some_and(|r| r != block_name) {
+                        continue;
+                    }
+                    let has_err = owner_err || enclosing_has_error(node, self.parsed);
+                    let span = node_span(node, self.line_index);
+                    let (string_args, has_dynamic_arg) = if !args.is_empty() {
+                        extract_groovy_custom_string_args(&args, self.source, has_err)
+                    } else {
+                        (Vec::new(), closure_opt.is_some())
+                    };
+                    if !string_args.is_empty() || has_dynamic_arg {
+                        self.facts.custom_include_calls.push(GradleCustomSettingsCall {
+                            block_name: Some(block_name.to_string()),
+                            call_name: name,
+                            string_args,
+                            has_dynamic_arg,
+                            conditional: !guards.is_empty(),
+                            span,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn extract_kotlin_custom_string_args(
+    args_node: Node<'_>,
+    source: &str,
+    has_err: bool,
+) -> (Vec<String>, bool) {
+    let mut string_args = Vec::new();
+    let mut has_dynamic_arg = has_err;
+    if has_err {
+        return (string_args, true);
+    }
+    for arg in kotlin_value_args(args_node) {
+        match kotlin_string_literal(unwrap_kotlin_expr(arg), source) {
+            StringExpr::Literal(s) => string_args.push(s),
+            _ => has_dynamic_arg = true,
+        }
+    }
+    (string_args, has_dynamic_arg)
+}
+
+fn extract_groovy_custom_string_args(
+    args: &[Node<'_>],
+    source: &str,
+    has_err: bool,
+) -> (Vec<String>, bool) {
+    let mut string_args = Vec::new();
+    let mut has_dynamic_arg = has_err;
+    if has_err {
+        return (string_args, true);
+    }
+    for arg in args {
+        match groovy_string_literal(*arg, source) {
+            StringExpr::Literal(s) => string_args.push(s),
+            _ => has_dynamic_arg = true,
+        }
+    }
+    (string_args, has_dynamic_arg)
 }
 
 fn kotlin_subtree_has_settings_include_call(root: Node<'_>, source: &str) -> bool {

@@ -1,6 +1,7 @@
 //! `android-graph` unified CLI binary entrypoint.
 
 mod cli;
+mod config;
 mod diff;
 mod doctor;
 mod freshness;

@@ -8329,3 +8329,84 @@ fn gradle_kotlin_dsl_builtin_dependency_calls_do_not_emit_unresolved() {
         out.diagnostics
     );
 }
+
+#[test]
+fn custom_settings_plugin_fails_loud_until_configured_and_respects_ignore_dirs() {
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\nplugins { id(\"demo.settings\") }\nrootProject.name = \"demo\"\ndemoSettings {\n  includeModules(\"app\", \"data\")\n  includeModuleTrees(\"feature\", \"core\")\n}\n",
+        ),
+        parse_file(
+            "build-logic/settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"build-logic\"\ninclude(\":settings\")\n",
+        ),
+        parse_file("build-logic/settings/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("app/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(project(\":feature:home\")) }\n"),
+        parse_file("data/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("feature/home/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(project(\":core:ui\")) }\n"),
+        parse_file("feature/screenshots/sample/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("core/ui/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let inv = inv_from_files(&files);
+
+    // 1. Unconfigured -> MUST fail loud with unindexed_build_scripts.
+    let (out_unconf, _) = crate::gradle::resolve(
+        [0u8; 32],
+        &files
+            .iter()
+            .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+            .collect::<Vec<_>>(),
+        &inv,
+        &ResolutionOptions::v1_default(),
+    );
+    assert!(
+        out_unconf
+            .diagnostics
+            .iter()
+            .any(|d| d.message_key == "unindexed_build_scripts"),
+        "expected unindexed_build_scripts when unconfigured: {:?}",
+        out_unconf.diagnostics
+    );
+
+    // 2. Configured -> discovers all declared modules, skips ignored screenshots & build-logic.
+    let mut opts = ResolutionOptions::v1_default();
+    opts.gradle_settings.include_calls.insert("includeModules".to_string());
+    opts.gradle_settings
+        .include_tree_calls
+        .insert("includeModuleTrees".to_string());
+    opts.gradle_settings.ignore_dirs.insert("screenshots".to_string());
+
+    let (out_conf, _) = crate::gradle::resolve(
+        [0u8; 32],
+        &files
+            .iter()
+            .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+            .collect::<Vec<_>>(),
+        &inv,
+        &opts,
+    );
+    assert!(
+        !out_conf
+            .diagnostics
+            .iter()
+            .any(|d| d.message_key == "unindexed_build_scripts"),
+        "unexpected unindexed_build_scripts when configured: {:?}",
+        out_conf.diagnostics
+    );
+    let mod_labels: BTreeSet<&str> = out_conf
+        .nodes
+        .iter()
+        .filter(|n| n.kind() == "module")
+        .map(|n| n.label())
+        .collect();
+    for expected in [":", ":app", ":data", ":feature:home", ":core:ui"] {
+        assert!(mod_labels.contains(expected), "missing {expected} in {mod_labels:?}");
+    }
+    assert!(
+        !mod_labels.iter().any(|l| l.contains("screenshots")),
+        "ignored screenshots dir leaked into modules: {mod_labels:?}"
+    );
+}

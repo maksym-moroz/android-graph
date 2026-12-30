@@ -290,12 +290,41 @@ impl<'a> ExtractionInput<'a> {
     }
 }
 
+/// Declarative configuration for custom Gradle settings-plugin module discovery DSLs.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradleSettingsConfig {
+    #[serde(default)]
+    pub include_calls: BTreeSet<String>,
+    #[serde(default)]
+    pub include_tree_calls: BTreeSet<String>,
+    #[serde(default)]
+    pub ignore_dirs: BTreeSet<String>,
+}
+
+impl GradleSettingsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.include_calls.is_empty()
+            && self.include_tree_calls.is_empty()
+            && self.ignore_dirs.is_empty()
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.include_calls.extend(other.include_calls.iter().cloned());
+        self.include_tree_calls
+            .extend(other.include_tree_calls.iter().cloned());
+        self.ignore_dirs.extend(other.ignore_dirs.iter().cloned());
+    }
+}
+
 /// Options controlling Phase B domain resolution and invalidation hashing.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResolutionOptions {
     pub include_convention_plugins: bool,
     pub include_unresolved_placeholders: bool,
     pub extra_flags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "GradleSettingsConfig::is_empty")]
+    pub gradle_settings: GradleSettingsConfig,
 }
 
 impl ResolutionOptions {
@@ -304,6 +333,7 @@ impl ResolutionOptions {
             include_convention_plugins: true,
             include_unresolved_placeholders: true,
             extra_flags: BTreeMap::new(),
+            gradle_settings: GradleSettingsConfig::default(),
         }
     }
 

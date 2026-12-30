@@ -217,6 +217,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let canon = std::fs::canonicalize(&repo).unwrap();
@@ -232,6 +233,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let qe = QueryEngine::open(&db, canon.to_str().unwrap(), false).unwrap();
@@ -248,6 +250,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let qe = QueryEngine::open(&db, canon.to_str().unwrap(), false).unwrap();
@@ -271,6 +274,7 @@ mod tests {
             repo_root: repo,
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let qe = QueryEngine::open(&db, canon.to_str().unwrap(), false).unwrap();
