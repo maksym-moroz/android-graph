@@ -1514,6 +1514,8 @@ mod tests {
                     purpose: Purpose::Production,
                     installed_in: Vec::new(),
                     replaces: Vec::new(),
+                    scopes: Vec::new(),
+                    excludes: Vec::new(),
                     implements_expect_id: None,
                 }],
                 bindings: vec![

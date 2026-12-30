@@ -13,6 +13,7 @@ use crate::provenance::Span;
 pub enum BindingFamily {
     Dagger,
     Koin,
+    Metro,
 }
 
 impl BindingFamily {
@@ -20,7 +21,16 @@ impl BindingFamily {
         match self {
             Self::Dagger => "dagger",
             Self::Koin => "koin",
+            Self::Metro => "metro",
         }
+    }
+
+    pub const fn is_annotation_driven(self) -> bool {
+        matches!(self, Self::Dagger | Self::Metro)
+    }
+
+    pub const fn is_runtime_ordered(self) -> bool {
+        matches!(self, Self::Koin)
     }
 }
 
@@ -31,6 +41,7 @@ pub enum OriginTag {
     Dagger,
     Jsr330,
     Koin,
+    Metro,
 }
 
 impl OriginTag {
@@ -40,6 +51,7 @@ impl OriginTag {
             Self::Dagger => "dagger",
             Self::Jsr330 => "jsr330",
             Self::Koin => "koin",
+            Self::Metro => "metro",
         }
     }
 }
@@ -94,6 +106,7 @@ pub enum DiBindingVariant {
         source_order: Option<u32>,
         declared_override: KoinDeclaredOverride,
     },
+    Metro,
 }
 
 impl DiBindingVariant {
@@ -101,6 +114,7 @@ impl DiBindingVariant {
         match self {
             Self::Dagger { .. } => BindingFamily::Dagger,
             Self::Koin { .. } => BindingFamily::Koin,
+            Self::Metro => BindingFamily::Metro,
         }
     }
 
@@ -116,19 +130,27 @@ impl DiBindingVariant {
                 origin_tag: DaggerOriginTag::Jsr330,
             } => OriginTag::Jsr330,
             Self::Koin { .. } => OriginTag::Koin,
+            Self::Metro => OriginTag::Metro,
         }
     }
 
     pub const fn source_order(&self) -> Option<u32> {
         match self {
-            Self::Dagger { .. } => None,
+            Self::Dagger { .. } | Self::Metro => None,
             Self::Koin { source_order, .. } => *source_order,
+        }
+    }
+
+    pub const fn koin_scope_kind_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Dagger { .. } | Self::Metro => None,
+            Self::Koin { koin_scope, .. } => Some(koin_scope.kind_str()),
         }
     }
 
     pub const fn declared_override_str(&self) -> &'static str {
         match self {
-            Self::Dagger { .. } => "not_applicable",
+            Self::Dagger { .. } | Self::Metro => "not_applicable",
             Self::Koin {
                 declared_override, ..
             } => declared_override.as_str(),
@@ -273,6 +295,9 @@ pub enum DiModuleKind {
     KoinModule,
     KoinModuleExtension,
     ExpectModuleRef,
+    MetroGraph,
+    MetroGraphExtension,
+    MetroBindingContainer,
 }
 
 impl DiModuleKind {
@@ -282,6 +307,9 @@ impl DiModuleKind {
             Self::KoinModule => "koin_module",
             Self::KoinModuleExtension => "koin_module_extension",
             Self::ExpectModuleRef => "expect_module_ref",
+            Self::MetroGraph => "metro_graph",
+            Self::MetroGraphExtension => "metro_graph_extension",
+            Self::MetroBindingContainer => "metro_binding_container",
         }
     }
 }
@@ -371,6 +399,10 @@ pub struct DiRawModuleFact {
     pub installed_in: Vec<String>,
     pub replaces: Vec<String>,
     pub includes: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
     pub span: Span,
 }
 
@@ -397,6 +429,12 @@ pub struct DiRawBindingFact {
     pub declared_override_raw: Option<bool>,
     pub exposures: Vec<DiRawExposureFact>,
     pub alias_target: Option<String>,
+    #[serde(default)]
+    pub alias_qualifier_raw: Option<String>,
+    #[serde(default)]
+    pub contributes_to: Vec<String>,
+    #[serde(default)]
+    pub replaces: Vec<String>,
     pub span: Span,
 }
 
@@ -480,6 +518,10 @@ pub struct DiModuleProjection {
     pub purpose: Purpose,
     pub installed_in: Vec<String>,
     pub replaces: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
     pub implements_expect_id: Option<DiModuleId>,
 }
 

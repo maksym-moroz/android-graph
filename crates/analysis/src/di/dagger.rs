@@ -583,6 +583,8 @@ fn process_class_decl<'tree>(
             installed_in,
             replaces,
             includes,
+            scopes: Vec::new(),
+            excludes: Vec::new(),
             span: decl_span,
         });
         if let Some(body) = body {
@@ -776,6 +778,8 @@ fn process_object_decl<'tree>(
             installed_in,
             replaces,
             includes,
+            scopes: Vec::new(),
+            excludes: Vec::new(),
             span: decl_span,
         });
         if let Some(body) = body {
@@ -988,6 +992,9 @@ fn extract_module_property(
             span,
         }],
         alias_target: None,
+        alias_qualifier_raw: None,
+        contributes_to: Vec::new(),
+        replaces: Vec::new(),
         span,
     });
 }
@@ -1183,6 +1190,9 @@ fn extract_module_function(
         declared_override_raw: None,
         exposures: vec![exposure],
         alias_target,
+        alias_qualifier_raw: None,
+        contributes_to: Vec::new(),
+        replaces: Vec::new(),
         span,
     });
 
@@ -1279,6 +1289,9 @@ fn extract_binds_instance_method(
                 span,
             }],
             alias_target: None,
+            alias_qualifier_raw: None,
+            contributes_to: Vec::new(),
+            replaces: Vec::new(),
             span,
         });
         return;
@@ -1331,6 +1344,9 @@ fn extract_binds_instance_method(
                 span: p.span,
             }],
             alias_target: None,
+            alias_qualifier_raw: None,
+            contributes_to: Vec::new(),
+            replaces: Vec::new(),
             span: p.span,
         });
     }
@@ -1451,6 +1467,9 @@ fn extract_constructor_injection(
             span,
         }],
         alias_target: None,
+        alias_qualifier_raw: None,
+        contributes_to: Vec::new(),
+        replaces: Vec::new(),
         span,
     });
 

@@ -275,6 +275,7 @@ impl DiMatchModeArg {
 pub enum DiFamilyArg {
     Dagger,
     Koin,
+    Metro,
 }
 
 impl From<DiFamilyArg> for BindingFamily {
@@ -282,6 +283,7 @@ impl From<DiFamilyArg> for BindingFamily {
         match value {
             DiFamilyArg::Dagger => Self::Dagger,
             DiFamilyArg::Koin => Self::Koin,
+            DiFamilyArg::Metro => Self::Metro,
         }
     }
 }

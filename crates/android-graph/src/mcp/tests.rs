@@ -341,6 +341,8 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
                     purpose: Purpose::Production,
                     installed_in: vec!["SingletonComponent".to_string()],
                     replaces: Vec::new(),
+                    scopes: Vec::new(),
+                    excludes: Vec::new(),
                     implements_expect_id: None,
                 },
                 DiModuleProjection {
@@ -353,6 +355,8 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
                     purpose: Purpose::TestReplacement,
                     installed_in: vec!["SingletonComponent".to_string()],
                     replaces: vec!["AppModule".to_string()],
+                    scopes: Vec::new(),
+                    excludes: Vec::new(),
                     implements_expect_id: None,
                 },
             ],

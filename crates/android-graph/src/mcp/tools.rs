@@ -117,6 +117,7 @@ pub struct ModuleBlastRadiusArgs {
 pub enum BindingFamilyArg {
     Dagger,
     Koin,
+    Metro,
 }
 
 impl From<BindingFamilyArg> for BindingFamily {
@@ -124,6 +125,7 @@ impl From<BindingFamilyArg> for BindingFamily {
         match value {
             BindingFamilyArg::Dagger => Self::Dagger,
             BindingFamilyArg::Koin => Self::Koin,
+            BindingFamilyArg::Metro => Self::Metro,
         }
     }
 }
@@ -172,7 +174,7 @@ pub struct FindDiBindingArgs {
     /// Optional source set filter (e.g. "main").
     #[serde(default)]
     pub source_set: Option<String>,
-    /// Optional DI family filter: "dagger" or "koin".
+    /// Optional DI family filter: "dagger", "koin", or "metro".
     #[serde(default)]
     pub family: Option<BindingFamilyArg>,
     /// Include test and @TestInstallIn bindings (default: false).

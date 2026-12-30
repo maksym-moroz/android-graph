@@ -723,6 +723,7 @@ pub(super) fn parse_binding_family(s: &str) -> Result<BindingFamily, QueryError>
     match s {
         "dagger" => Ok(BindingFamily::Dagger),
         "koin" => Ok(BindingFamily::Koin),
+        "metro" => Ok(BindingFamily::Metro),
         _ => Err(QueryError::CorruptIndex(format!("unknown binding_family '{s}'"))),
     }
 }

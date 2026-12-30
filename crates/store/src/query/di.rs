@@ -538,16 +538,23 @@ fn is_di_diag_relevant(
     // Recognise real resolver blind-spot diagnostics that can hide bindings of the queried type.
     if matches!(
         message_key,
-        "java_di_binding_unsupported"
-            | "coverage_gap_java_di_bindings"
-            | "koin_custom_dsl"
-            | "koin_unresolved_include"
-            | "koin_unresolved_extension"
+        "java_di_binding_unsupported" | "coverage_gap_java_di_bindings"
     ) {
-        if message_key.starts_with("java_di") || message_key == "coverage_gap_java_di_bindings" {
-            return Ok(req.family != Some(BindingFamily::Koin));
-        }
-        return Ok(req.family != Some(BindingFamily::Dagger));
+        return Ok(matches!(req.family, None | Some(BindingFamily::Dagger)));
+    }
+    if matches!(
+        message_key,
+        "koin_custom_dsl" | "koin_unresolved_include" | "koin_unresolved_extension"
+    ) {
+        return Ok(matches!(req.family, None | Some(BindingFamily::Koin)));
+    }
+    if matches!(
+        message_key,
+        "metro_ambiguous_contributed_supertype"
+            | "metro_unresolved_include"
+            | "metro_unsupported_contribution"
+    ) {
+        return Ok(matches!(req.family, None | Some(BindingFamily::Metro)));
     }
     // 1. Check explicit classifier in params_json FIRST.
     //    - Explicit mismatch rejects immediately (prevents global unrelated poisoning).

@@ -8,7 +8,7 @@ use analysis::contracts::{
     canonical_json_object_string, compute_diagnostic_semantic_hash,
 };
 use analysis::id::{ManifestIntentFilterId, RoomColumnId, RoomIndexId, RoomTableId};
-use analysis::model::di::{DiProjections, KoinScope};
+use analysis::model::di::DiProjections;
 use analysis::model::gradle::GradleProjections;
 use analysis::model::manifest::{ManifestProjections, StringAttribute};
 use analysis::model::room::{OrdersState, RoomForeignKey, RoomProjections};
@@ -925,13 +925,16 @@ fn lower_di_projections(
         .prepare(
             "INSERT INTO di_modules (
                 node_id, binding_family, kind, build_id, gradle_project_id,
-                source_set, purpose, installed_in_json, replaces_json, implements_expect_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_set, purpose, installed_in_json, replaces_json,
+                scopes_json, excludes_json, implements_expect_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(map_sqlite_error)?;
     for m in &dp.modules {
         let installed_in_json = to_canonical_json_string(&m.installed_in)?;
         let replaces_json = to_canonical_json_string(&m.replaces)?;
+        let scopes_json = to_canonical_json_string(&m.scopes)?;
+        let excludes_json = to_canonical_json_string(&m.excludes)?;
         mod_stmt
             .execute(params![
                 m.node_id.as_str(),
@@ -943,6 +946,8 @@ fn lower_di_projections(
                 m.purpose.as_str(),
                 installed_in_json,
                 replaces_json,
+                scopes_json,
+                excludes_json,
                 m.implements_expect_id.as_ref().map(|id| id.as_str()),
             ])
             .map_err(map_sqlite_error)?;
@@ -960,21 +965,7 @@ fn lower_di_projections(
         .map_err(map_sqlite_error)?;
     for b in &dp.bindings {
         let owner_node_id = b.owner.node_id();
-        let koin_scope_kind = match &b.variant {
-            analysis::model::di::DiBindingVariant::Dagger { .. } => None,
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Root,
-                ..
-            } => Some("root"),
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Qualified { .. },
-                ..
-            } => Some("qualified"),
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Unknown,
-                ..
-            } => Some("unknown"),
-        };
+        let koin_scope_kind = b.variant.koin_scope_kind_str();
         bind_stmt
             .execute(params![
                 b.node_id.as_str(),

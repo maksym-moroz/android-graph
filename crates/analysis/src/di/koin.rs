@@ -274,6 +274,8 @@ fn make_module_fact(
         installed_in: Vec::new(),
         replaces: Vec::new(),
         includes: Vec::new(),
+        scopes: Vec::new(),
+        excludes: Vec::new(),
         span,
     }
 }
@@ -812,17 +814,13 @@ impl<'a, 'src> KoinModule<'a, 'src> {
         let source = self.file.source;
         let callee_name = d.callee_name.as_str();
 
-        // `includes(a, b, ...)`
+        // `includes(a, b, ...)` — inspect AST nodes directly instead of splitting raw text on `=`.
         if callee_name == "includes" {
             if let Some(vargs) = d.value_args_node {
                 for va in children_of_kind(vargs, "value_argument") {
-                    let raw = node_text(va, source).trim();
-                    let cleaned = raw
-                        .split_once('=')
-                        .map(|(_, r)| r.trim())
-                        .unwrap_or(raw);
-                    if !cleaned.is_empty() {
-                        self.module.includes.push(cleaned.to_string());
+                    let (_, expr_opt) = crate::di::kotlin_ast::split_value_arg(va, source);
+                    if let Some(expr) = expr_opt {
+                        collect_koin_include_refs(expr, source, &mut self.module.includes);
                     }
                 }
             }
@@ -1098,6 +1096,9 @@ impl<'a, 'src> KoinModule<'a, 'src> {
             declared_override_raw: options.declared_override,
             exposures,
             alias_target: None,
+            alias_qualifier_raw: None,
+            contributes_to: Vec::new(),
+            replaces: Vec::new(),
             span,
         });
         self.order += 1;
@@ -2124,4 +2125,134 @@ fn find_first_lambda_literal(root: Node<'_>) -> Option<Node<'_>> {
         }
     }
     None
+}
+
+fn extract_clean_ref_chain(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = node;
+    let mut segments = Vec::new();
+    loop {
+        match cur.kind() {
+            "identifier" | "simple_identifier" => {
+                let txt = node_text(cur, source).trim();
+                if txt.is_empty() {
+                    return None;
+                }
+                segments.push(txt.to_string());
+                break;
+            }
+            "navigation_expression" => {
+                let mut named = Vec::new();
+                let mut c = cur.walk();
+                for ch in cur.children(&mut c) {
+                    if ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(ch) {
+                        named.push(ch);
+                    }
+                }
+                if named.len() != 2 {
+                    return None;
+                }
+                let rhs = named[1];
+                if !matches!(rhs.kind(), "identifier" | "simple_identifier") {
+                    return None;
+                }
+                let rhs_txt = node_text(rhs, source).trim();
+                if rhs_txt.is_empty() {
+                    return None;
+                }
+                segments.push(rhs_txt.to_string());
+                cur = named[0];
+            }
+            _ => return None,
+        }
+    }
+    segments.reverse();
+    (!segments.is_empty()).then(|| segments.join("."))
+}
+
+fn collect_koin_include_refs(expr: Node<'_>, source: &str, out: &mut Vec<String>) {
+    let mut cur = expr;
+    loop {
+        match cur.kind() {
+            "parenthesized_expression" => {
+                let mut c = cur.walk();
+                let inner = cur
+                    .children(&mut c)
+                    .find(|ch| ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(*ch));
+                if let Some(next) = inner {
+                    cur = next;
+                } else {
+                    return;
+                }
+            }
+            "prefix_expression" => {
+                let txt = node_text(cur, source).trim();
+                if txt.starts_with('*') {
+                    let mut c = cur.walk();
+                    if let Some(inner) = cur
+                        .children(&mut c)
+                        .find(|ch| ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(*ch))
+                    {
+                        cur = inner;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    match cur.kind() {
+        "call_expression" => {
+            if let Some(callee) = cur.named_child(0)
+                && let Some(ref_chain) = extract_clean_ref_chain(callee, source)
+            {
+                let (is_collection_factory, is_valid_collection_recv) =
+                    match ref_chain.rsplit_once('.') {
+                        Some((recv, short)) => (
+                            matches!(short, "listOf" | "arrayOf" | "mutableListOf"),
+                            recv == "kotlin.collections",
+                        ),
+                        None => (
+                            matches!(ref_chain.as_str(), "listOf" | "arrayOf" | "mutableListOf"),
+                            true,
+                        ),
+                    };
+                if is_collection_factory && is_valid_collection_recv {
+                    if let Some(vargs) = first_child_of_kind(cur, "value_arguments") {
+                        for va in children_of_kind(vargs, "value_argument") {
+                            let (_, arg_expr) =
+                                crate::di::kotlin_ast::split_value_arg(va, source);
+                            if let Some(ae) = arg_expr {
+                                collect_koin_include_refs(ae, source, out);
+                            }
+                        }
+                    }
+                    return;
+                }
+                out.push(ref_chain);
+            } else {
+                let raw = node_text(cur, source).trim();
+                if !raw.is_empty() {
+                    out.push(raw.to_string());
+                }
+            }
+        }
+        "identifier" | "simple_identifier" | "navigation_expression" => {
+            if let Some(ref_chain) = extract_clean_ref_chain(cur, source) {
+                out.push(ref_chain);
+            } else {
+                let raw = node_text(cur, source).trim();
+                if !raw.is_empty() {
+                    out.push(raw.to_string());
+                }
+            }
+        }
+        _ => {
+            let raw = node_text(cur, source).trim();
+            if !raw.is_empty() {
+                out.push(raw.to_string());
+            }
+        }
+    }
 }

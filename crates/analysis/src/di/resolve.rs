@@ -612,7 +612,10 @@ impl<'a> RepositoryIndex<'a> {
                             .or_default()
                             .push(entry);
                     }
-                    DiModuleKind::DaggerModule => {}
+                    DiModuleKind::DaggerModule
+                    | DiModuleKind::MetroGraph
+                    | DiModuleKind::MetroGraphExtension
+                    | DiModuleKind::MetroBindingContainer => {}
                 }
             }
         }
@@ -856,6 +859,9 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     declared_override_raw: call.declared_override_raw,
                     exposures,
                     alias_target: None,
+                    alias_qualifier_raw: None,
+                    contributes_to: Vec::new(),
+                    replaces: Vec::new(),
                     span: call.span,
                 };
                 let emitted_keys = self.emit_binding(&binding, owners, binding_ordinals);
@@ -971,6 +977,8 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     purpose,
                     installed_in: m.installed_in.clone(),
                     replaces: m.replaces.clone(),
+                    scopes: m.scopes.clone(),
+                    excludes: m.excludes.clone(),
                     implements_expect_id: implements_expect_id.clone(),
                 },
             );
@@ -1172,7 +1180,9 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 origin_tag: match b.origin_tag {
                     OriginTag::Hilt => DaggerOriginTag::Hilt,
                     OriginTag::Dagger => DaggerOriginTag::Dagger,
-                    OriginTag::Jsr330 | OriginTag::Koin => DaggerOriginTag::Jsr330,
+                    OriginTag::Jsr330 | OriginTag::Koin | OriginTag::Metro => {
+                        DaggerOriginTag::Jsr330
+                    }
                 },
             },
             BindingFamily::Koin => DiBindingVariant::Koin {
@@ -1184,6 +1194,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     None => KoinDeclaredOverride::Omitted,
                 },
             },
+            BindingFamily::Metro => DiBindingVariant::Metro,
         };
 
         let is_deferred_callable = self.meta.deferred_callables.contains(meta_owner_key);
@@ -3572,6 +3583,27 @@ fn resolve_koin_module_target(
             }
             if let Some(cands) = sym.koin_modules_by_symbol.get(&imp.path) {
                 return pick_best_module_candidate(cands, owner_mod, owner_ss);
+            }
+        }
+    }
+
+    if let Some((head, tail)) = cleaned.split_once('.') {
+        for imp in imports {
+            if imp.is_wildcard {
+                continue;
+            }
+            let eff = imp
+                .alias
+                .as_deref()
+                .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
+            if eff == head {
+                let qualified = format!("{}.{tail}", imp.path);
+                if let Some(exp_id) = sym.expect_modules.get(&qualified) {
+                    return Some((exp_id.clone(), Knowledge::Derived, None));
+                }
+                if let Some(cands) = sym.koin_modules_by_symbol.get(&qualified) {
+                    return pick_best_module_candidate(cands, owner_mod, owner_ss);
+                }
             }
         }
     }

@@ -723,6 +723,8 @@ fn deferred_fk_preserves_cross_domain_edge_and_restrict_blocks_file_delete() {
                 purpose: Purpose::Production,
                 installed_in: vec!["SingletonComponent".to_string()],
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![DiBindingProjection {
@@ -1418,6 +1420,8 @@ fn codex_turn1_regressions_room_malformed_latest_and_di_certainty() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![
@@ -1964,6 +1968,8 @@ fn codex_turn2_settlement_gate_all_7_counterexamples() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![DiBindingProjection {
@@ -2435,7 +2441,7 @@ fn codex_turn3_final_settlement_regressions() {
                 ],
                 diagnostics: vec![unrel_diag, test_diag],
                 projections: DomainProjections::Di(DiProjections {
-                    modules: vec![DiModuleProjection { node_id: dm.clone(), binding_family: BindingFamily::Dagger, kind: DiModuleKind::DaggerModule, build_id: b.clone(), gradle_project_id: Some(m_app.clone()), source_set: "main".to_string(), purpose: Purpose::Production, installed_in: Vec::new(), replaces: Vec::new(), implements_expect_id: None }],
+                    modules: vec![DiModuleProjection { node_id: dm.clone(), binding_family: BindingFamily::Dagger, kind: DiModuleKind::DaggerModule, build_id: b.clone(), gradle_project_id: Some(m_app.clone()), source_set: "main".to_string(), purpose: Purpose::Production, installed_in: Vec::new(), replaces: Vec::new(), scopes: Vec::new(), excludes: Vec::new(), implements_expect_id: None }],
                     bindings: vec![
                         DiBindingProjection { node_id: reg_prod.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
                         DiBindingProjection { node_id: reg_test.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm }, gradle_project_id: Some(m_app), build_id: b, source_set: "test".to_string(), purpose: Purpose::Test, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
@@ -2562,6 +2568,8 @@ fn di_room_and_manifest_query_engines() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![
