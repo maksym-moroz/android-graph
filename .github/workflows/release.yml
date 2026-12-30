@@ -102,7 +102,7 @@ jobs:
             test -f "dist/${archive}"
             test -f "dist/${checksum}"
             (cd dist && sha256sum -c "${checksum}")
-            tar -tzf "dist/${archive}" | grep -q "/projections-pack/README.md$"
+            tar -tzf "dist/${archive}" | grep -E '/projections-pack/README\.md$' >/dev/null
           done
       - name: Create or update GitHub Release
         env:
