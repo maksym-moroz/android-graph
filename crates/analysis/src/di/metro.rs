@@ -187,10 +187,8 @@ pub(super) fn parse_contribution_ann(
                     spec.replaces.extend(parsed);
                     spec.has_unsupported |= bad;
                 }
-                "ignoreQualifier" => {
-                    if v.trim() == "true" {
-                        spec.ignore_qualifier = true;
-                    }
+                "ignoreQualifier" if v.trim() == "true" => {
+                    spec.ignore_qualifier = true;
                 }
                 _ => {}
             }

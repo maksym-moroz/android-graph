@@ -278,12 +278,40 @@ object DispatchersModule {
 - Keep Hilt/Dagger modules in **Kotlin** (Java DI bindings and consumers are not parsed into full binding graphs in v1 and emit coverage-gap diagnostics).
 - Keep `@Module` classes installed in a **single component** when targeting the strict `android-di` projection.
 
+### 4.3 Metro (`dev.zacsweers.metro`)
+
+```kotlin
+@DependencyGraph(
+    scope = AppScope::class,
+    bindingContainers = [NetworkBindings::class],
+)
+interface AppGraph {
+    val repository: UserRepository
+
+    @DependencyGraph.Factory
+    fun interface Factory {
+        fun create(@Provides baseUrl: String): AppGraph
+    }
+}
+
+@Inject
+@SingleIn(AppScope::class)
+@ContributesBinding(AppScope::class)
+class RealUserRepository(
+    val api: UserApi,
+) : UserRepository
+```
+
+- When a contributed class implements multiple supertypes, pass an explicit bound type with `binding = binding<UserRepository>()` (otherwise `android-graph` fails loud with `metro_ambiguous_contributed_supertype`).
+- `kotlin.Lazy<T>` and zero-arg non-suspend `() -> T` are unwrapped automatically for Metro graphs/bindings, while remaining untouched for Hilt/Dagger during mixed migrations.
+- Query directly with `android-graph query di UserRepository --family metro` or visualize with `android-di` / `android-di-discovery`.
+
 ### Choosing `android-di` vs. `android-di-discovery`
 
 | Projection | Schema | Use when |
 | --- | --- | --- |
-| `android-di` (`--view di`) | `architecture/v0` + `dependency-injection/v0` | Small, clean, single-component Kotlin Dagger/Hilt graphs with zero multi-service exposures (`bind`/`binds`), zero duplicates, and zero analyzer warnings. |
-| `android-di-discovery` (`--view graph`) | `graph/v0` | Almost all real-world Koin and multi-module Hilt repos. Preserves lossless discovery, internal `knowledge`/`reasonCode`, and unresolved items as graph content. |
+| `android-di` (`--view di`) | `architecture/v0` + `dependency-injection/v0` | Small, clean, single-component Kotlin Dagger/Hilt or single-graph Metro projects with zero multi-service exposures (`bind`/`binds`), zero duplicates, and zero analyzer warnings. |
+| `android-di-discovery` (`--view graph`) | `graph/v0` | Almost all real-world Koin, multi-module Hilt, and multi-graph Metro repos. Preserves lossless discovery, internal `knowledge`/`reasonCode`, and unresolved items as graph content. |
 
 ---
 

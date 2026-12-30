@@ -3925,10 +3925,10 @@ fn resolve_metro_container_target(
             .alias
             .as_deref()
             .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
-        if eff == cleaned {
-            if let Some(cands) = sym.metro_containers_by_symbol.get(&imp.path) {
-                return pick_best_module_candidate(cands, owner_mod, owner_ss);
-            }
+        if eff == cleaned
+            && let Some(cands) = sym.metro_containers_by_symbol.get(&imp.path)
+        {
+            return pick_best_module_candidate(cands, owner_mod, owner_ss);
         }
         if let Some((head, tail)) = cleaned.split_once('.')
             && eff == head

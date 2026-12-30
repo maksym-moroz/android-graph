@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- **Metro (`dev.zacsweers.metro`) DI support:** Full Phase A/B extraction and resolution for `@DependencyGraph`, `@GraphExtension`, `@ContributesGraphExtension`, `@BindingContainer`, `@ContributesTo`, `@ContributesBinding`, `@ContributesIntoSet`, `@ContributesIntoMap`, `@SingleIn`, `@Includes`, `@DependencyGraph.Factory` / `@GraphExtension.Factory` / `@ContributesGraphExtension.Factory` (including `@Provides` and `@Includes` params), class-level `@Inject` (with or without `constructor`), zero-arg `@Inject` classes, `@Binds` extension-receiver functions and properties (with receiver qualifiers), repeatable contributions, explicit `binding = binding<T>()` generics, `replaces`, `excludes`, `additionalScopes`, `bindingContainers`, Metro `@StringKey`/`@IntKey`/`@LongKey`/`@ClassKey` (`kotlin.reflect.KClass<*>`), `dev.zacsweers.metro.Provider<T>`, `kotlin.Lazy<T>`, and zero-arg non-suspend `() -> T` / `() -> Lazy<T>` wrappers.
+- **Unified capability-driven DI architecture (ADR-0007):** Refactored `dagger.rs` into shared `annotation_di.rs` + focused `metro.rs` dialect helpers with package-aware `AnnotationOrigin` resolution (`Metro | Hilt | Dagger | Jsr330 | Unqualified | Contradicted`), typed `scopes`/`excludes`/`contributes_to`/`replaces`/`alias_qualifier_raw`/`DiRawDiag` fields, and `BindingFamily::{is_annotation_driven, is_runtime_ordered}` capability helpers. Mixed Hilt/Dagger + Metro migration files preserve clean origin separation (Dagger continues refusing to unwrap `kotlin.Lazy<T>`).
+- **CLI, MCP, and Projections Metro support:** Added `metro` to `query di --family`, MCP `find_di_binding.family`, and both `android-di` (`--view di`, strict single-graph ownership validation) and `android-di-discovery` (`--view graph`, lossless).
+- Added [`docs/adr/0007-di-models-orthogonal-capabilities-across-annotation-and-dsl-frameworks.md`](./docs/adr/0007-di-models-orthogonal-capabilities-across-annotation-and-dsl-frameworks.md).
+
+### Changed
+
+- **SQLite schema v2 (breaking cache upgrade):** Bumped `PRAGMA user_version` `1` → `2` (plus `EXTRACTOR_VERSION` `12` → `13`, `RESOLVER_VERSION` `12` → `13`, `QUERY_SEMANTICS_VERSION` `5` → `6`). Generalized `di_modules` (`binding_family`, `kind`, `scopes_json`, `excludes_json`) and `di_bindings` (3-way `CHECK` adding `metro`). Existing v1 index databases fail cleanly with `IncompatibleSchema` and should be rebuilt with `android-graph index --full` (or deleting the cached DB).
+
+### Fixed
+
+- **Koin `includes(...)` AST unwrapping:** Replaced raw-text `split_once('=')` in `koin.rs` with `split_value_arg` AST inspection that unwraps parameterized factory calls (`fooModule(arg)`, `fooModule(bar = baz)`, `Holder.fooModule(x = 1)`), outer named arguments (`includes(modules = ...)`), and `listOf`/`arrayOf`/`mutableListOf` collections to their callee symbol without evaluating runtime arguments, while leaving complex conditional/chained expressions honestly unresolved. Added qualified-import prefix lookup in `resolve_koin_module_target`.
+- **DI diagnostic family isolation:** Replaced binary negation checks in `store/src/query/di.rs::is_di_diag_relevant` with explicit per-family matching so Java/Koin blind-spot diagnostics never poison Metro queries and Metro blind-spot diagnostics never poison Dagger or Koin queries.
+- **Metro graph accessor precision:** Ignored concrete default/helper/override methods and properties on `@DependencyGraph` / `@GraphExtension` interfaces, preserved `suspend()` return types in `kotlin_ast.rs`, and routed `@AssistedInject` Metro classes to `BindingFamily::Metro`.
+
 ## [0.4.1] - 2026-12-30
 
 ### Fixed
@@ -96,7 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/maksym-moroz/android-graph/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/maksym-moroz/android-graph/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/maksym-moroz/android-graph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...v0.2.0

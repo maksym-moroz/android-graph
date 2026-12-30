@@ -1,10 +1,10 @@
 # android-graph
 
-Static analyzer for Android architecture graphs—Gradle module dependencies, Room schemas and source declarations, pre-merger `AndroidManifest.xml` entrypoints, and Hilt/Dagger/JSR-330 & Koin DI—built on a canonical `STRICT` SQLite store with source provenance and explicit knowledge classifications.
+Static analyzer for Android architecture graphs—Gradle module dependencies, Room schemas and source declarations, pre-merger `AndroidManifest.xml` entrypoints, and Hilt/Dagger/JSR-330, Metro, & Koin DI—built on a canonical `STRICT` SQLite store with source provenance and explicit knowledge classifications.
 
 Runs without invoking Gradle, the JVM, KSP/kapt, or the network (local indexing invokes `git --no-optional-locks rev-parse`/`status` only to record optional repository metadata when `.git` is present). Feeds three frontends: a unified CLI, a read-only local stdio MCP server (`rmcp`), and a stateless [`githubnext/projections`](https://github.com/githubnext/projections) `v0` Android Pack.
 
-- **Version:** `0.4.0` (Rust edition `2024`; `rust-version = "1.90"`, verified locally on Rust `1.100.1`, checked on `1.90.0` in CI)
+- **Version:** `0.5.0` (Rust edition `2024`; `rust-version = "1.90"`, verified locally on Rust `1.100.1`, checked on `1.90.0` in CI)
 - **License:** Dual-licensed under [`MIT`](./LICENSE-MIT) or [`Apache-2.0`](./LICENSE-APACHE) · [Android Setup Guide](./docs/ANDROID_SETUP.md) · [Now in Android Examples](./examples/nowinandroid/README.md) · [Conventions](./docs/CONVENTIONS.md) · [ADRs](./docs/adr/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
 
 ---
@@ -39,7 +39,7 @@ flowchart LR
 ```
 
 - **`crates/analysis`**: Pure static extraction and domain resolution with zero filesystem I/O, SQLite, networking, or process spawning.
-- **`crates/store`**: Canonical `STRICT` SQLite WAL schema (`PRAGMA user_version = 1`), incremental `canonical_digest` publication, coverage-aware DB-to-DB diff, and cursor-bound pagination.
+- **`crates/store`**: Canonical `STRICT` SQLite WAL schema (`PRAGMA user_version = 2`), incremental `canonical_digest` publication, coverage-aware DB-to-DB diff, and cursor-bound pagination.
 - **`crates/android-graph`**: Unified binary owning `SafeFsReader` (`64 MiB` per-file cap), the `index` publishing orchestrator (`rayon` parallel extraction + optional `git` metadata capture), observational freshness checks, and all three frontends.
 
 ---
@@ -53,7 +53,7 @@ flowchart LR
 | **Gradle** | `settings.gradle[.kts]`, `build.gradle[.kts]`, `*.versions.toml` catalogs, `gradle.properties` key names only, direct project deps, config roles/scopes | Convention plugins with partial static visibility, conditional guards/substitutions, dynamic DSL expressions | Gradle/JVM execution, variant evaluation, runtime dependency resolution, external Maven coordinate trace nodes |
 | **Room** | Exported Room schema JSON histories (`*.json`), tables, FTS4 metadata, columns, indices, PKs, FKs, ordered-prefix `hasSupportingIndex`, intra-snapshot diffs; plus `@Database`, DAO, and migration source-declaration analysis | Non-numeric stray files in history dirs emit classified export issues; missing declared schema roots can produce `presence: "absent"` in `projections` when no histories or unresolved export issues remain | Source-only schema reconstruction from `@Entity`/`@Database` without exported JSON, runtime `Migration` code execution |
 | **Manifest** | Pre-merger source `AndroidManifest.xml` components (`activity`, `activity-alias`, `service`, `receiver`, `provider`), intent filters, paired `<data>` attrs, permissions, `tools:node` directives; in the `projections` frontend, `missing-required-api31` and `provider-legacy-default` are classified internally as `declared` (wire `authoritative`) | In the `projections` frontend, `resource`, `placeholder`, `invalid`, and unknown `android:exported` states (`exportedResolution: "unresolved"`) are classified internally as `unresolved` (wire `inferred`) | Full merged-manifest simulation, `android:protectionLevel` XML diffs (surfaced in `metadata.limitations` when unavailable) |
-| **DI** | Kotlin Hilt/Dagger/JSR-330 & Koin declarations, qualifiers, bindings, requests, provenance spans (uninstalled/multi-component modules can still be exact declarations even when strict single-card projection rejects them) | Conditional/ambiguous/duplicate registrations, unresolved `@Binds` aliases, Java DI coverage gaps | Bytecode/KSP/kapt generated graphs, full JVM type resolution, generic type queries (e.g. `Foo<Bar>`), backtick-escaped identifier queries |
+| **DI** | Kotlin Hilt/Dagger/JSR-330, Metro (`dev.zacsweers.metro`), & Koin declarations, qualifiers, bindings, requests, scope contributions, provenance spans (uninstalled/multi-component modules or containers can still be exact declarations even when strict single-card projection rejects them) | Conditional/ambiguous/duplicate registrations, multi-supertype `@ContributesBinding` without `binding<T>()`, unresolved `@Binds` aliases, Java DI coverage gaps | Bytecode/KSP/kapt generated graphs, full JVM type resolution, generic type queries (e.g. `Foo<Bar>`), backtick-escaped identifier queries |
 
 ### Security & Trust Model
 
@@ -97,7 +97,7 @@ android-graph query --repo /path/to/android-app blast-radius :core:ui
 android-graph query --repo /path/to/android-app blast-radius :core:ui \
   --target-kind module --section compile-abi --max-depth 3 --include-tests --limit 50
 
-# 3. DI binding lookup (Hilt/Dagger/JSR-330 or Koin)
+# 3. DI binding lookup (Hilt/Dagger/JSR-330, Metro, or Koin)
 android-graph query --repo /path/to/android-app di AnalyticsHelper \
   --match-mode simple-name --family dagger --include-tests
 
