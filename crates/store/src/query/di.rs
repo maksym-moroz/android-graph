@@ -263,10 +263,11 @@ impl QueryEngine {
 
                 let binding_kn = parse_knowledge(&binding_kn_str)?;
                 let edge_kn = parse_knowledge(&edge_kn_str)?;
-                let _ = svc_kn_str;
-                // Do not fold shared `di_service` node knowledge into binding certainty:
-                // unrelated test/wildcard consumers must not poison exact production bindings.
-                let exposure_kn = weakest_knowledge(binding_kn, edge_kn);
+                let svc_kn = parse_knowledge(&svc_kn_str)?;
+                // `di/resolve.rs` retains best-case knowledge on shared `di_service` key nodes,
+                // so unrelated test/wildcard consumers cannot poison exact production bindings,
+                // while exact `Derived` vs `Declared` semantics stay intact.
+                let exposure_kn = weakest_knowledge(weakest_knowledge(binding_kn, edge_kn), svc_kn);
                 let effective_kn = if is_unresolved_qualifier || is_unresolved_type {
                     Knowledge::Unresolved
                 } else {

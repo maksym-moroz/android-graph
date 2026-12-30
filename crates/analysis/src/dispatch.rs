@@ -194,34 +194,10 @@ pub fn extract_intrinsic(
     }
 
     // Deduplicate identical file diagnostics and re-sequence ordinals centrally per
-    // `(reason_code, owner_key)` so syntax diagnostics and extractor diagnostics can never
-    // collide on `diagnostics.id PRIMARY KEY`.
-    file_diagnostics.sort_by(|a, b| {
-        (
-            a.reason_code.as_str(),
-            a.severity,
-            a.message_key.as_str(),
-            &a.location,
-            &a.params,
-            &a.related_node_id,
-        )
-            .cmp(&(
-                b.reason_code.as_str(),
-                b.severity,
-                b.message_key.as_str(),
-                &b.location,
-                &b.params,
-                &b.related_node_id,
-            ))
-    });
-    file_diagnostics.dedup_by(|a, b| {
-        a.reason_code == b.reason_code
-            && a.severity == b.severity
-            && a.message_key == b.message_key
-            && a.location == b.location
-            && a.params == b.params
-            && a.related_node_id == b.related_node_id
-    });
+    // `reason_code` so syntax diagnostics and extractor diagnostics can never collide on
+    // `diagnostics.id PRIMARY KEY` while preserving distinct diagnostics at the same span.
+    file_diagnostics.sort();
+    file_diagnostics.dedup();
     let mut next_ord: std::collections::BTreeMap<crate::provenance::ReasonCode, usize> =
         std::collections::BTreeMap::new();
     for diag in &mut file_diagnostics {

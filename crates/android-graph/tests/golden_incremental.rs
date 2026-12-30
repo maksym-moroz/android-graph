@@ -1912,7 +1912,7 @@ fn golden_di_hilt_and_koin() {
             "absent".to_string(),
             "production".to_string(),
             "main".to_string(),
-            "derived".to_string(),
+            "declared".to_string(),
             "core/data/src/main/kotlin/com/golden/di/Contracts.kt".to_string(),
         )
     );

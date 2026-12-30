@@ -405,71 +405,80 @@ pub(super) fn resolve_module_target(
         }
     }
     if target_kind == "file" || target_kind == "auto" {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, semantic_json
-                 FROM nodes
-                 WHERE domain = 'gradle' AND kind = 'module'
-                 ORDER BY id COLLATE BINARY ASC",
-            )
-            .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        let file_exists: bool = conn
+            .query_row("SELECT 1 FROM files WHERE path = ?1 LIMIT 1", [target], |_| {
+                Ok(true)
+            })
+            .optional()
             .map_err(|e| QueryError::from(map_sqlite_error(e)))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+            .unwrap_or(false);
+        if file_exists {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, semantic_json
+                     FROM nodes
+                     WHERE domain = 'gradle' AND kind = 'module'
+                     ORDER BY id COLLATE BINARY ASC",
+                )
+                .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| QueryError::from(map_sqlite_error(e)))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
 
-        let mut script_matches: Vec<String> = Vec::new();
-        let mut best_prefix_len: Option<usize> = None;
-        let mut prefix_matches: Vec<String> = Vec::new();
-        for (id, sem_json) in rows {
-            let Ok(val) = parse_json_no_dup_keys(&sem_json) else {
-                continue;
-            };
-            if val.get("build_script").and_then(|v| v.as_str()) == Some(target) {
-                script_matches.push(id.clone());
-                continue;
-            }
-            if let Some(dir) = val.get("project_dir").and_then(|v| v.as_str()) {
-                let matches_dir = if dir.is_empty() {
-                    !target.is_empty()
-                } else {
-                    target == dir || target.starts_with(&format!("{dir}/"))
+            let mut script_matches: Vec<String> = Vec::new();
+            let mut best_prefix_len: Option<usize> = None;
+            let mut prefix_matches: Vec<String> = Vec::new();
+            for (id, sem_json) in rows {
+                let Ok(val) = parse_json_no_dup_keys(&sem_json) else {
+                    continue;
                 };
-                if matches_dir {
-                    let len = dir.len();
-                    match best_prefix_len {
-                        None => {
-                            best_prefix_len = Some(len);
-                            prefix_matches.clear();
-                            prefix_matches.push(id);
+                if val.get("build_script").and_then(|v| v.as_str()) == Some(target) {
+                    script_matches.push(id.clone());
+                    continue;
+                }
+                if let Some(dir) = val.get("project_dir").and_then(|v| v.as_str()) {
+                    let matches_dir = if dir.is_empty() {
+                        !target.is_empty()
+                    } else {
+                        target == dir || target.starts_with(&format!("{dir}/"))
+                    };
+                    if matches_dir {
+                        let len = dir.len();
+                        match best_prefix_len {
+                            None => {
+                                best_prefix_len = Some(len);
+                                prefix_matches.clear();
+                                prefix_matches.push(id);
+                            }
+                            Some(best) if len > best => {
+                                best_prefix_len = Some(len);
+                                prefix_matches.clear();
+                                prefix_matches.push(id);
+                            }
+                            Some(best) if len == best => {
+                                prefix_matches.push(id);
+                            }
+                            Some(_) => {}
                         }
-                        Some(best) if len > best => {
-                            best_prefix_len = Some(len);
-                            prefix_matches.clear();
-                            prefix_matches.push(id);
-                        }
-                        Some(best) if len == best => {
-                            prefix_matches.push(id);
-                        }
-                        Some(_) => {}
                     }
                 }
             }
-        }
-        let chosen = if !script_matches.is_empty() {
-            script_matches
-        } else {
-            prefix_matches
-        };
-        match chosen.as_slice() {
-            [single] => return Ok(single.clone()),
-            [_, ..] => {
-                return Err(QueryError::InvalidInput(format!(
-                    "ambiguous file owner for '{target}'; specify exact ModuleId"
-                )));
+            let chosen = if !script_matches.is_empty() {
+                script_matches
+            } else {
+                prefix_matches
+            };
+            match chosen.as_slice() {
+                [single] => return Ok(single.clone()),
+                [_, ..] => {
+                    return Err(QueryError::InvalidInput(format!(
+                        "ambiguous file owner for '{target}'; specify exact ModuleId"
+                    )));
+                }
+                [] => {}
             }
-            [] => {}
         }
     }
     Err(QueryError::NotFound(format!("target '{target}'")))
