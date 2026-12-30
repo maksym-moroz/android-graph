@@ -55,7 +55,17 @@ dependencyResolutionManagement {
 
 - `gradle/libs.versions.toml` is picked up automatically as the implicit `libs` catalog.
 - Explicit custom catalogs declared with `create("<alias>")` or `register("<alias>")` and a literal `files("<path>.versions.toml")` are also resolved.
-- Type-safe accessors (`projects.core.model`) require `enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")` and omit any leading root-project name prefix.
+- Type-safe accessors (`projects.core.model` and root-prefixed `projects.myAndroidApp.core.model`) require `enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")`. Root-prefixed accessors fail closed as ambiguous if shadowed by a top-level subproject with the same name.
+- Repositories using a custom settings plugin block (for example `customSettings { includeModules(...); includeModuleTrees(...) }`) trigger `unindexed_build_scripts` by default so incomplete graphs never pass silently. Opt in declaratively with `.android-graph.toml` (or `--settings-include-call` / `--settings-tree-call` / `--settings-ignore-dir`):
+
+```toml
+[gradle.settings]
+include_calls = ["includeModules"]
+include_tree_calls = ["includeModuleTrees"]
+ignore_dirs = ["screenshots"]
+```
+
+For `projections-emit --projections-stdin`, the same lists can be supplied under `inputs.settingsIncludeCalls`, `inputs.settingsTreeCalls`, and `inputs.settingsIgnoreDirs`.
 
 ### Avoid (emits `UNSUPPORTED_EXPRESSION` / `EXTERNAL_BUILD_UNAVAILABLE`)
 

@@ -597,7 +597,7 @@ pub fn format_blast_radius(
             let _ = writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{}",
-                i.module_id,
+                i.module_path.as_deref().unwrap_or(&i.module_id),
                 i.component_kind,
                 i.variant_scope,
                 i.bucket,
@@ -1800,6 +1800,9 @@ mod tests {
         let v2: serde_json::Value = serde_json::from_str(&p2.rendered).unwrap();
         assert!(v2["next_cursor"].is_null());
         assert_ne!(v1["items"][0]["module_id"], v2["items"][0]["module_id"]);
+        let p1_mp = v1["items"][0]["module_path"].as_str().expect("module_path");
+        let p2_mp = v2["items"][0]["module_path"].as_str().expect("module_path");
+        assert!(p1_mp.starts_with(':') && p2_mp.starts_with(':') && p1_mp != p2_mp);
 
         // Changed filter with prior cursor returns InvalidCursor.
         let bad_cur = run_query(vec![

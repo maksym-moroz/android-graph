@@ -58,6 +58,7 @@ pub struct BlastRadiusSummary {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BlastRadiusItem {
     pub module_id: String,
+    pub module_path: Option<String>,
     pub component_kind: String,
     pub variant_scope: String,
     pub bucket: String,
@@ -212,6 +213,7 @@ impl QueryEngine {
             }
 
             // 3-category unresolved cone classification.
+            let module_labels = load_module_labels(conn)?;
             let mut cone_modules = distinct_mods.clone();
             cone_modules.insert(target_id.clone());
             let mut on_blast_cone: u64 = 0;
@@ -228,6 +230,7 @@ impl QueryEngine {
                             ue.edge_id.clone(),
                             BlastRadiusItem {
                                 module_id: ue.from_id.clone(),
+                                module_path: module_labels.get(&ue.from_id).cloned(),
                                 component_kind: "unresolved".to_string(),
                                 variant_scope: "unknown".to_string(),
                                 bucket: "candidate_incoming".to_string(),
@@ -245,6 +248,7 @@ impl QueryEngine {
                             ue.edge_id.clone(),
                             BlastRadiusItem {
                                 module_id: ue.from_id.clone(),
+                                module_path: module_labels.get(&ue.from_id).cloned(),
                                 component_kind: "unresolved".to_string(),
                                 variant_scope: "unknown".to_string(),
                                 bucket: "on_blast_cone".to_string(),
@@ -302,6 +306,7 @@ impl QueryEngine {
                 &runtime_mods,
                 &test_codegen_buckets,
                 unresolved_items,
+                &module_labels,
             );
 
             // Sort strictly by the EXACT cursor_key tuple (zero ordering/seek mismatch!).
@@ -677,10 +682,33 @@ fn propagate_blast(
     }
 }
 
-fn resolved_blast_item(module_id: &str, bucket: &str, rk: u8, depth: u32, st: &BlastState) -> KeyedItem<BlastRadiusItem> {
+fn load_module_labels(tx: &Connection) -> Result<BTreeMap<String, String>, QueryError> {
+    let mut stmt = tx
+        .prepare("SELECT id, label FROM nodes WHERE kind = 'module'")
+        .map_err(|e| QueryError::CorruptIndex(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| QueryError::CorruptIndex(e.to_string()))?;
+    let mut labels = BTreeMap::new();
+    for r in rows {
+        let (id, label) = r.map_err(|e| QueryError::CorruptIndex(e.to_string()))?;
+        labels.insert(id, label);
+    }
+    Ok(labels)
+}
+
+fn resolved_blast_item(
+    module_id: &str,
+    bucket: &str,
+    rk: u8,
+    depth: u32,
+    st: &BlastState,
+    module_labels: &BTreeMap<String, String>,
+) -> KeyedItem<BlastRadiusItem> {
     blast_keyed_item(
         BlastRadiusItem {
             module_id: module_id.to_string(),
+            module_path: module_labels.get(module_id).cloned(),
             component_kind: st.component_kind.clone(),
             variant_scope: st.variant_scope_string(),
             bucket: bucket.to_string(),
@@ -698,21 +726,22 @@ fn materialize_blast_items(
     runtime_mods: &BTreeMap<String, (u8, u32, BlastState)>,
     test_codegen_buckets: &BTreeMap<String, BTreeMap<String, (u8, u32, BlastState)>>,
     unresolved_items: Vec<(String, BlastRadiusItem)>,
+    module_labels: &BTreeMap<String, String>,
 ) -> Vec<KeyedItem<BlastRadiusItem>> {
     match section {
         "summary" => Vec::new(),
         "compile_abi_impact" | "compile_classpath" => compile_abi_mods
             .iter()
-            .map(|(m, (rk, d, st))| resolved_blast_item(m, "compile_abi_impact", *rk, *d, st))
+            .map(|(m, (rk, d, st))| resolved_blast_item(m, "compile_abi_impact", *rk, *d, st, module_labels))
             .collect(),
         "runtime_impact" | "runtime_classpath" => runtime_mods
             .iter()
-            .map(|(m, (rk, d, st))| resolved_blast_item(m, "runtime_impact", *rk, *d, st))
+            .map(|(m, (rk, d, st))| resolved_blast_item(m, "runtime_impact", *rk, *d, st, module_labels))
             .collect(),
         "test_codegen_impact" => test_codegen_buckets
             .iter()
             .flat_map(|(bucket, mods)| {
-                mods.iter().map(move |(m, (rk, d, st))| resolved_blast_item(m, bucket, *rk, *d, st))
+                mods.iter().map(move |(m, (rk, d, st))| resolved_blast_item(m, bucket, *rk, *d, st, module_labels))
             })
             .collect(),
         "unresolved" => unresolved_items
@@ -723,7 +752,7 @@ fn materialize_blast_items(
             .get(specific)
             .map(|mods| {
                 mods.iter()
-                    .map(|(m, (rk, d, st))| resolved_blast_item(m, specific, *rk, *d, st))
+                    .map(|(m, (rk, d, st))| resolved_blast_item(m, specific, *rk, *d, st, module_labels))
                     .collect()
             })
             .unwrap_or_default(),
