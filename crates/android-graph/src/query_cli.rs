@@ -1236,8 +1236,9 @@ mod tests {
         ManifestFileId, ManifestIntentFilterId, ModuleId,
     };
     use analysis::model::di::{
-        BindingFamily, BindingOwner, DaggerOriginTag, DiBindingProjection, DiBindingVariant,
-        DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections, Purpose, QualifierRef,
+        BindingFamily, BindingOwner, DaggerOriginTag, DiBindingKind, DiBindingProjection,
+        DiBindingVariant, DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections,
+        Purpose, QualifierRef,
     };
     use analysis::model::gradle::{
         ApplicabilityKind, ComponentKind, DepOrigin, DepRole, DepVersionSpec, GradleDepProjection,
@@ -1440,7 +1441,7 @@ mod tests {
                 NodeRecord::new_source_backed(
                     di_reg1.as_node_id(),
                     DomainKind::Di,
-                    "di_binding",
+                    "di_registration",
                     "provideRepoA",
                     Knowledge::Declared,
                     None,
@@ -1452,7 +1453,7 @@ mod tests {
                 NodeRecord::new_source_backed(
                     di_reg2.as_node_id(),
                     DomainKind::Di,
-                    "di_binding",
+                    "di_registration",
                     "provideRepoB",
                     Knowledge::Declared,
                     None,
@@ -1526,7 +1527,7 @@ mod tests {
                         build_id: b.clone(),
                         source_set: "main".to_string(),
                         purpose: Purpose::Production,
-                        binding_kind: "provides".to_string(),
+                        binding_kind: DiBindingKind::Provider,
                         lifetime: None,
                         scope_label: None,
                         multibinding_kind: None,
@@ -1541,7 +1542,7 @@ mod tests {
                         build_id: b.clone(),
                         source_set: "main".to_string(),
                         purpose: Purpose::Production,
-                        binding_kind: "provides".to_string(),
+                        binding_kind: DiBindingKind::Provider,
                         lifetime: None,
                         scope_label: None,
                         multibinding_kind: None,

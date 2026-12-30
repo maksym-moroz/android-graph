@@ -136,7 +136,7 @@ pub struct QueryArgs {
 pub enum QuerySubcommand {
     /// Compute static reverse-dependency blast radius for a module or file.
     BlastRadius(BlastRadiusArgs),
-    /// Look up declared Hilt/Dagger/JSR-330 or Koin DI bindings for a nominal type.
+    /// Look up declared Hilt/Dagger/JSR-330, Metro, or Koin DI bindings for a nominal type.
     Di(DiArgs),
     /// Diff two exported Room schema versions within a snapshot.
     RoomDiff(RoomDiffArgs),
@@ -337,7 +337,7 @@ pub struct DiArgs {
     /// Optional source set filter.
     #[arg(long)]
     pub source_set: Option<String>,
-    /// Restrict to Dagger/Hilt/JSR-330 or Koin bindings.
+    /// Restrict to Hilt/Dagger/JSR-330, Metro, or Koin bindings.
     #[arg(long, value_enum)]
     pub family: Option<DiFamilyArg>,
     /// Include test and `@TestInstallIn` bindings (excluded by default).

@@ -8,12 +8,12 @@ Status: accepted, 30 December 2026.
 
 ## Decision
 
-- There are only two DI syntax frontends: **annotation-driven** (`annotation_di.rs` with small dialect helpers such as `metro.rs`, covering Hilt, Dagger, JSR-330, and Metro) and **DSL-driven** (`koin.rs`).
+- There are only two DI syntax frontends: **annotation-driven** (`crates/analysis/src/di/annotation_di/` covering Hilt, Dagger, JSR-330, and Metro) and **DSL-driven** (`crates/analysis/src/di/koin/`).
 - `BindingFamily` (`dagger | koin | metro`) is identity and filtering metadata, not a switch for graph mechanics. Behavior is gated by orthogonal capability methods (`is_annotation_driven()`, `is_runtime_ordered()`).
 - Annotation resolution is package-aware (`AnnotationOrigin { Metro, Hilt, Dagger, Jsr330, Unqualified, Contradicted }`), including explicit aliases, wildcards, and nested annotation owners (`DependencyGraph.Factory`), so Hilt/Dagger and Metro coexist cleanly in migration repositories.
-- Graph containers, scope wiring, exclusions, replacements, and contribution targets are stored as typed model fields (`scopes`, `excludes`, `contributes_to`, `replaces`, `alias_qualifier_raw`, `DiRawDiag`) and explicit graph edges (`includes`, `contributes_to`, `replaces`, `aliases`, `exposes`, `depends_on` / `resolves`), instead of adding new `__di_meta:*` string tags.
-- `SCHEMA_USER_VERSION` bumps from `1` to `2` to generalize `di_modules` (`scopes_json`, `excludes_json`, Metro container kinds) and `di_bindings` (3-way `CHECK` preserving compile-time nullability invariants for runtime-ordered vs. compile-time graphs).
-- Blind-spot diagnostic relevance in `find_di_binding` matches each diagnostic explicitly to its affected framework (`matches!(req.family, None | Some(...))`) rather than negating other families.
+- Graph containers, scope wiring, exclusions, replacements, contribution targets, qualifiers, Koin scopes, binding kinds, and file-level DI declarations are modeled strictly as typed enums/structs (`DiBindingKind`, `DiRawQualifier`, `DiRawKoinScope`, `DiTypeDecl`, `DiTypeAliasFact`, `DiMetaAnnotationDecl`, `DiEnumDeclFact`, `DiRawMapKey`, `DiRawNonRegTarget`, `DiJavaSignals`, `DiRawDiag`) and explicit graph edges (`includes`, `contributes_to`, `replaces`, `aliases`, `exposes`, `depends_on` / `resolves`), with **zero** `__di_meta:*` string tags or `QUAL_*` string-prefix smuggling.
+- `SCHEMA_USER_VERSION = 3` enforces `di_modules` `(binding_family, kind)` alignment, `di_bindings` `(binding_family, origin_tag, koin_scope_kind, declared_override, source_order)` 3-way invariants, and the closed `di_bindings.binding_kind` enum aligned with `BindingFamily`.
+- Blind-spot diagnostic relevance in `find_di_binding` matches each diagnostic explicitly to its affected framework (`matches!(req.family, None | Some(...))`) rather than negating other families, and includes `ReasonCode::UnsupportedExpression` so `metro_unsupported_contribution` transitions lookups to `Indeterminate`.
 - Metro-specific wrapper semantics (`kotlin.Lazy<T>` and zero-arg non-suspend `() -> T`) stay scoped strictly to Metro; Dagger/Hilt still refuse to unwrap `kotlin.Lazy<T>`.
 
 ## Considered options
@@ -26,9 +26,9 @@ Status: accepted, 30 December 2026.
 
 ## Consequences
 
-- Existing `PRAGMA user_version = 1` SQLite databases are rejected cleanly as `IncompatibleSchema` and require a fresh `android-graph index --full` (or deleting the cache file).
+- Existing `PRAGMA user_version = 1` / `2` SQLite databases are rejected cleanly as `IncompatibleSchema` and require a fresh `android-graph index --full` (or deleting the cache file).
 - Mixed Hilt/Dagger + Metro migration repositories report exact per-declaration provenance and family tags without cross-contamination.
-- Strict `android-di` (`--view di`) and lossless `android-di-discovery` (`--view graph`) handle Metro graphs, extensions, binding containers, and contributions through the same graph-ownership rules.
+- Strict `android-di` (`--view di`, `projections/di/strict_di.rs`) validates Dagger/Hilt and Metro graphs through the same graph-ownership rules and rejects any remaining `BindingFamily::Koin` binding (`UNSUPPORTED_DI_FAMILY`), while lossless `android-di-discovery` (`--view graph`, `projections/di/discovery_graph.rs`) renders all three frameworks.
 - Future annotation-based Kotlin DI frameworks (e.g., `kotlin-inject`) attach as small dialect modules rather than new extractor forks.
 
 [`GRAMMAR.md`](../../GRAMMAR.md) and [`docs/ANDROID_SETUP.md`](../ANDROID_SETUP.md) own the current DI syntax grammar and repository setup guidance.

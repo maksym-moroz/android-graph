@@ -3,7 +3,6 @@
 mod annotation_di;
 mod koin;
 mod kotlin_ast;
-mod metro;
 mod resolve;
 mod types;
 
@@ -11,7 +10,7 @@ use crate::contracts::{
     AnalysisError, DomainOutput, ExtractionInput, ExtractionOutput, IntrinsicFile, ParseStatus,
     ParserKind, ResolutionOptions, SyntaxInput,
 };
-use crate::model::di::DiFileFacts;
+use crate::model::di::{DiFileFacts, DiJavaSignals};
 use crate::model::gradle::GradleContextFacts;
 use crate::source::RepoInventory;
 
@@ -34,15 +33,18 @@ pub(crate) fn extract_file(
     let empty = DiFileFacts {
         package_name: None,
         imports: Vec::new(),
+        type_decls: Vec::new(),
         type_aliases: Vec::new(),
         const_strings: Vec::new(),
-        annotations: Vec::new(),
+        meta_annotations: Vec::new(),
+        enums: Vec::new(),
         modules: Vec::new(),
         bindings: Vec::new(),
         requests: Vec::new(),
+        non_reg_targets: Vec::new(),
         custom_calls: Vec::new(),
         diags: Vec::new(),
-        has_java_di_signal: false,
+        java_signals: DiJavaSignals::default(),
         has_koin_delegated_injection: false,
         has_koin_compose_injection: false,
     };
@@ -65,7 +67,7 @@ pub(crate) fn extract_file(
 
     match input.kind() {
         ParserKind::Java => {
-            let (package_name, imports, meta, has_java_di_signal) =
+            let (package_name, imports, java_signals) =
                 kotlin_ast::extract_java_di_signals(syntax, source);
             let status = if syntax.has_errors() {
                 ParseStatus::Partial
@@ -76,15 +78,18 @@ pub(crate) fn extract_file(
                 facts: DiFileFacts {
                     package_name,
                     imports,
+                    type_decls: Vec::new(),
                     type_aliases: Vec::new(),
                     const_strings: Vec::new(),
-                    annotations: meta,
+                    meta_annotations: Vec::new(),
+                    enums: Vec::new(),
                     modules: Vec::new(),
                     bindings: Vec::new(),
                     requests: Vec::new(),
+                    non_reg_targets: Vec::new(),
                     custom_calls: Vec::new(),
                     diags: Vec::new(),
-                    has_java_di_signal,
+                    java_signals,
                     has_koin_delegated_injection: false,
                     has_koin_compose_injection: false,
                 },
@@ -100,29 +105,21 @@ pub(crate) fn extract_file(
                 package_name.as_deref(),
                 &imports,
             );
-            let type_aliases = decls.type_aliases;
-            let const_strings = decls.const_strings;
-            let decl_meta = decls.meta_annotations;
 
             let ann_out = annotation_di::extract_annotation_di(
                 syntax,
                 source,
                 package_name.as_deref(),
                 &imports,
-                &decl_meta,
+                &decls.meta_annotations,
             );
             let koin_out = koin::extract_koin(
                 syntax,
                 source,
                 package_name.as_deref(),
                 &imports,
-                &const_strings,
+                &decls.const_strings,
             );
-
-            let mut annotations = decl_meta;
-            annotations.extend(ann_out.raw_annotations);
-            annotations.extend(ann_out.meta_annotations);
-            annotations.extend(koin_out.meta_annotations);
 
             let mut modules = ann_out.modules;
             modules.extend(koin_out.modules);
@@ -132,6 +129,9 @@ pub(crate) fn extract_file(
 
             let mut requests = ann_out.requests;
             requests.extend(koin_out.requests);
+
+            let mut diags = ann_out.diags;
+            diags.extend(koin_out.diags);
 
             let status = if syntax.has_errors() {
                 ParseStatus::Partial
@@ -143,15 +143,18 @@ pub(crate) fn extract_file(
                 facts: DiFileFacts {
                     package_name,
                     imports,
-                    type_aliases,
-                    const_strings,
-                    annotations,
+                    type_decls: decls.type_decls,
+                    type_aliases: decls.type_aliases,
+                    const_strings: decls.const_strings,
+                    meta_annotations: decls.meta_annotations,
+                    enums: decls.enums,
                     modules,
                     bindings,
                     requests,
+                    non_reg_targets: ann_out.non_reg_targets,
                     custom_calls: koin_out.custom_calls,
-                    diags: ann_out.diags,
-                    has_java_di_signal: false,
+                    diags,
+                    java_signals: DiJavaSignals::default(),
                     has_koin_delegated_injection: koin_out.has_delegated_injection,
                     has_koin_compose_injection: koin_out.has_compose_injection,
                 },
@@ -163,7 +166,7 @@ pub(crate) fn extract_file(
     }
 }
 
-/// Phase B resolver relinking Hilt/Dagger/JSR-330 and Koin modules, bindings, exposures, and requests.
+/// Phase B resolver relinking Hilt/Dagger/JSR-330, Metro, and Koin modules, bindings, exposures, and requests.
 pub fn resolve(
     input_digest: [u8; 32],
     facts: &[(&IntrinsicFile, &DiFileFacts)],

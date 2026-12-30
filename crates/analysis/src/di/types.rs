@@ -1,11 +1,11 @@
-//! Internal helpers, metadata tags, wrapper unwrapping, and Kotlin default-import tables for DI extraction.
+//! Internal helpers, wrapper unwrapping, and Kotlin default-import tables for DI extraction.
 
 use std::collections::BTreeMap;
 
 use tree_sitter::Node;
 
 use crate::id::{BuildId, DiagnosticId, ModuleId};
-use crate::model::di::{DiRawAnnotation, RequestKind};
+use crate::model::di::RequestKind;
 use crate::provenance::{
     Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, DiagnosticValue,
     ReasonCode, Span,
@@ -13,83 +13,25 @@ use crate::provenance::{
 use crate::source::RepoPath;
 use crate::syntax::ParsedSyntax;
 
-/// Internal metadata tags stored in `DiFileFacts.annotations` to avoid changing frozen `model::di` contracts.
-pub const META_DECL_TYPE: &str = "__di_meta:decl_type";
-pub const META_GENERIC_TYPE_ALIAS: &str = "__di_meta:generic_type_alias";
-pub const META_VARARG_ELEM: &str = "__di_meta:vararg_elem";
-pub const META_QUALIFIER_DECL: &str = "__di_meta:qualifier_decl";
-pub const META_SCOPE_DECL: &str = "__di_meta:scope_decl";
-pub const META_MAP_KEY_DECL: &str = "__di_meta:map_key_decl";
-pub const META_ENUM_DECL: &str = "__di_meta:enum_decl";
-pub const META_MAP_KEY: &str = "__di_meta:map_key";
-pub const META_DEFERRED_CALLABLE: &str = "__di_meta:deferred_callable";
-pub const META_FORWARDING_FACTORY: &str = "__di_meta:forwarding_factory";
-pub const META_PROPERTY_PROJECTION: &str = "__di_meta:property_projection";
-pub const META_CONDITIONAL_RETURN: &str = "__di_meta:conditional_return";
-pub const META_KOIN_SERVICE_LOCATOR: &str = "__di_meta:koin_service_locator";
-pub const META_KOIN_CUSTOM_DSL: &str = "__di_meta:koin_custom_dsl";
-pub const META_NON_REG_TARGET: &str = "__di_meta:non_reg_target";
-pub const META_SYNTAX_ERROR: &str = "__di_meta:syntax_error";
-pub const META_BINDING_HEURISTIC_TYPE: &str = "__di_meta:binding_heuristic_type";
-pub const META_BINDING_UNRESOLVED_ANN: &str = "__di_meta:binding_unresolved_ann";
-pub const META_BINDING_TYPE_PARAMS: &str = "__di_meta:binding_type_params";
-pub const META_OWNER_TYPE_PARAMS: &str = "__di_meta:owner_type_params";
-pub const META_MODULE_TEST_INSTALL_IN: &str = "__di_meta:module_test_install_in";
-pub const META_JAVA_BINDING_SIGNAL: &str = "__di_meta:java_binding_signal";
-pub const META_JAVA_CONSUMER_SIGNAL: &str = "__di_meta:java_consumer_signal";
-pub const META_KOIN_BINDING_PRIMARY_HEURISTIC: &str = "__di_meta:koin_primary_heuristic";
-pub const META_DAGGER_BINDING_ALIAS_QUALIFIER_RAW: &str = "__di_meta:dagger_alias_qualifier";
-pub const META_DAGGER_PROVIDES_BODY_RETURN: &str = "__di_meta:dagger_provides_body_return";
-pub const META_KOIN_IMPL_EXPR_KIND: &str = "__di_meta:koin_impl_expr_kind";
+pub(super) const MAX_REASON_DETAIL_BYTES: usize = 128;
 
-/// Tagged qualifier encodings stored in `DiRawExposureFact.raw_qualifier` / `DiRawRequestFact.raw_qualifier`.
-pub const QUAL_NAMED_STR_PREFIX: &str = "named_str:";
-pub const QUAL_NAMED_CONST_PREFIX: &str = "named_const:";
-pub const QUAL_NAMED_ENUM_PREFIX: &str = "named_enum:";
-pub const QUAL_NAMED_TYPE_PREFIX: &str = "named_type:";
-pub const QUAL_NAMED_DYNAMIC_PREFIX: &str = "named_dyn:";
-pub const QUAL_CAND_ANN_PREFIX: &str = "cand_ann:";
-
-/// Encodes multiple candidate annotations (`(name, args)`) into a single `raw_qualifier` string
-/// without delimiter collisions.
-pub fn encode_candidate_anns(cands: &[(String, Vec<String>)]) -> String {
-    let json = serde_json::to_string(cands).unwrap_or_else(|_| "[]".to_string());
-    format!("{QUAL_CAND_ANN_PREFIX}{json}")
-}
-
-/// Decodes candidate annotations encoded by [`encode_candidate_anns`].
-pub fn decode_candidate_anns(encoded: &str) -> Vec<(String, Vec<String>)> {
-    serde_json::from_str(encoded).unwrap_or_default()
-}
-
-pub const MAX_REASON_DETAIL_BYTES: usize = 128;
-
-pub fn make_meta(name: &str, args: Vec<String>, span: Span) -> DiRawAnnotation {
-    DiRawAnnotation {
-        name: name.to_string(),
-        use_site_target: None,
-        args,
-        span,
-    }
-}
-
-pub fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(super) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.start_byte()..node.end_byte()).unwrap_or("")
 }
 
-pub fn node_span(syntax: &ParsedSyntax, node: Node<'_>) -> Span {
+pub(super) fn node_span(syntax: &ParsedSyntax, node: Node<'_>) -> Span {
     syntax
         .line_index()
         .span(node.start_byte(), node.end_byte())
         .unwrap_or_else(|| Span::point(1, 1).expect("1:1 is valid"))
 }
 
-pub fn point_span(line: u32, col: u32) -> Span {
+pub(super) fn point_span(line: u32, col: u32) -> Span {
     Span::point(line.max(1), col.max(1)).expect("line/col >= 1")
 }
 
 /// Sanitizes `reason_detail` to satisfy `contracts::validate_reason_detail` (`[A-Za-z0-9._:,-]`, <= 128 bytes).
-pub fn sanitize_reason_detail(raw: &str) -> Option<String> {
+pub(super) fn sanitize_reason_detail(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len().min(MAX_REASON_DETAIL_BYTES));
     for b in raw.bytes() {
         let ch = if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b',') {
@@ -105,7 +47,7 @@ pub fn sanitize_reason_detail(raw: &str) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-pub fn make_di_diagnostic(
+pub(super) fn make_di_diagnostic(
     reason_code: ReasonCode,
     severity: DiagnosticSeverity,
     message_key: &str,
@@ -127,7 +69,7 @@ pub fn make_di_diagnostic(
 }
 
 /// Fallback physical source-set extraction from a repo-relative POSIX path (`.../src/<sourceSet>/...`).
-pub fn extract_source_set_from_path(path: &RepoPath) -> String {
+pub(super) fn extract_source_set_from_path(path: &RepoPath) -> String {
     let segments: Vec<&str> = path.as_str().split('/').collect();
     for (idx, seg) in segments.iter().enumerate() {
         if *seg == "src"
@@ -142,7 +84,7 @@ pub fn extract_source_set_from_path(path: &RepoPath) -> String {
 }
 
 /// Positive-evidence test source-set classification (avoids false positives like `latest`).
-pub fn is_test_source_set(source_set: &str) -> bool {
+pub(super) fn is_test_source_set(source_set: &str) -> bool {
     matches!(
         source_set,
         "test"
@@ -164,7 +106,7 @@ pub fn is_test_source_set(source_set: &str) -> bool {
 }
 
 /// Heuristic fallback for Gradle build-logic paths when `GradleContextFacts.plugin_build_roots` is empty.
-pub fn is_gradle_build_logic_path(path: &RepoPath) -> bool {
+pub(super) fn is_gradle_build_logic_path(path: &RepoPath) -> bool {
     let s = path.as_str();
     s.starts_with("build-logic/")
         || s.starts_with("build-plugin/")
@@ -175,12 +117,12 @@ pub fn is_gradle_build_logic_path(path: &RepoPath) -> bool {
 }
 
 /// Extracts the root Gradle `BuildId` fallback when a file is not owned by any Gradle module.
-pub fn fallback_build_id() -> BuildId {
+pub(super) fn fallback_build_id() -> BuildId {
     BuildId::root()
 }
 
 /// Extracts optional Gradle module label string from `ModuleId`.
-pub fn module_or_root_key(module_id: Option<&ModuleId>, fallback_path: &RepoPath) -> String {
+pub(super) fn module_or_root_key(module_id: Option<&ModuleId>, fallback_path: &RepoPath) -> String {
     match module_id {
         Some(m) => m.as_str().to_string(),
         None => fallback_path
@@ -193,7 +135,7 @@ pub fn module_or_root_key(module_id: Option<&ModuleId>, fallback_path: &RepoPath
 }
 
 /// Splits top-level generic arguments `Foo<A, Map<B, C>>` -> `("Foo", vec!["A", "Map<B, C>"])`.
-pub fn split_type_and_args(raw: &str) -> (&str, Vec<&str>) {
+pub(super) fn split_type_and_args(raw: &str) -> (&str, Vec<&str>) {
     let (base, args, _suffix) = split_type_and_args_with_suffix(raw);
     (base, args)
 }
@@ -201,7 +143,7 @@ pub fn split_type_and_args(raw: &str) -> (&str, Vec<&str>) {
 /// Splits top-level generic arguments while preserving any trailing nested classifier suffix
 /// (e.g., `example.Outer<app.T>.Inner` -> `("example.Outer", vec!["app.T"], ".Inner")`).
 /// Ignores Kotlin function-type arrows (`->`) when matching angle brackets.
-pub fn split_type_and_args_with_suffix(raw: &str) -> (&str, Vec<&str>, &str) {
+pub(super) fn split_type_and_args_with_suffix(raw: &str) -> (&str, Vec<&str>, &str) {
     let trimmed = raw.trim();
     let without_ann = strip_leading_type_annotations(trimmed);
     let Some(lt) = without_ann.find('<') else {
@@ -237,7 +179,7 @@ pub fn split_type_and_args_with_suffix(raw: &str) -> (&str, Vec<&str>, &str) {
 /// Strips all balanced `<...>` generic argument lists (ignoring Kotlin `->` arrows) while
 /// preserving nested classifier suffixes (e.g., `example.Outer<app.T>.Inner<U>` ->
 /// `example.Outer.Inner`). Leaves unbalanced strings untouched.
-pub fn strip_balanced_generics(raw: &str) -> String {
+pub(super) fn strip_balanced_generics(raw: &str) -> String {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     let mut out = String::with_capacity(trimmed.len());
@@ -262,7 +204,7 @@ pub fn strip_balanced_generics(raw: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn strip_leading_type_annotations(mut s: &str) -> &str {
+pub(super) fn strip_leading_type_annotations(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim_start();
         if let Some(rest) = trimmed.strip_prefix('@') {
@@ -302,7 +244,7 @@ pub fn strip_leading_type_annotations(mut s: &str) -> &str {
     }
 }
 
-pub fn split_top_level_commas(s: &str) -> Vec<&str> {
+pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut angle = 0usize;
     let mut paren = 0usize;
@@ -336,7 +278,7 @@ pub fn split_top_level_commas(s: &str) -> Vec<&str> {
 }
 
 /// Strips trailing nullability `?` and leading Kotlin variance (`out `, `in `) from a type argument.
-pub fn normalize_type_arg(raw: &str) -> &str {
+pub(super) fn normalize_type_arg(raw: &str) -> &str {
     let s = strip_leading_type_annotations(raw.trim());
     let s = s
         .strip_prefix("out ")
@@ -352,7 +294,7 @@ pub fn normalize_type_arg(raw: &str) -> &str {
 ///
 /// Never unwraps `kotlin.Lazy` for Dagger/Hilt, never unwraps `(A) -> R` or `suspend () -> R`,
 /// and never unwraps `Result`, `Flow`, or arbitrary `Provider` classes.
-pub fn unwrap_di_wrapper(
+pub(super) fn unwrap_di_wrapper(
     raw_type: &str,
     allow_kotlin_lazy: bool,
     allow_fn_provider: bool,
@@ -413,7 +355,7 @@ pub fn unwrap_di_wrapper(
 
 /// Strips a top-level zero-arg non-suspend Kotlin function type `() -> R` (including outer parens).
 /// Rejects `(A) -> R`, `Receiver.() -> R`, and `suspend () -> R`.
-pub fn strip_zero_arg_fn_type(raw: &str) -> Option<&str> {
+pub(super) fn strip_zero_arg_fn_type(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
     loop {
         if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
@@ -449,7 +391,7 @@ pub fn strip_zero_arg_fn_type(raw: &str) -> Option<&str> {
 }
 
 /// Kotlin specification default imports (never hardcode Android types like Context/Activity/CoroutineDispatcher).
-pub fn kotlin_default_import_fqcn(short_name: &str) -> Option<&'static str> {
+pub(super) fn kotlin_default_import_fqcn(short_name: &str) -> Option<&'static str> {
     match short_name {
         // kotlin.*
         "Any" => Some("kotlin.Any"),
@@ -507,7 +449,7 @@ pub fn kotlin_default_import_fqcn(short_name: &str) -> Option<&'static str> {
 }
 
 /// Maps Kotlin stdlib FQCNs to JVM binary names used by Koin 4.x `KClass.getFullName()`.
-pub fn koin_jvm_classifier_name(kotlin_fqcn: &str) -> String {
+pub(super) fn koin_jvm_classifier_name(kotlin_fqcn: &str) -> String {
     match kotlin_fqcn {
         "kotlin.Any" => "java.lang.Object".to_string(),
         "kotlin.String" => "java.lang.String".to_string(),
@@ -545,7 +487,7 @@ pub fn koin_jvm_classifier_name(kotlin_fqcn: &str) -> String {
 }
 
 /// Returns `true` for well-known non-DI Kotlin/Android/nullability annotations that cannot conceal `@Qualifier`/`@Scope`.
-pub fn is_known_non_di_annotation(simple_or_fqcn: &str) -> bool {
+pub(super) fn is_known_non_di_annotation(simple_or_fqcn: &str) -> bool {
     let short = simple_or_fqcn.rsplit('.').next().unwrap_or(simple_or_fqcn);
     matches!(
         short,
@@ -606,7 +548,7 @@ pub fn is_known_non_di_annotation(simple_or_fqcn: &str) -> bool {
 }
 
 /// Returns `true` for known Metro structural annotations handled directly.
-pub fn is_known_metro_structural_annotation(simple_or_fqcn: &str) -> bool {
+pub(super) fn is_known_metro_structural_annotation(simple_or_fqcn: &str) -> bool {
     let short = simple_or_fqcn.rsplit('.').next().unwrap_or(simple_or_fqcn);
     matches!(
         simple_or_fqcn,
@@ -630,7 +572,7 @@ pub fn is_known_metro_structural_annotation(simple_or_fqcn: &str) -> bool {
 }
 
 /// Returns `true` for known Dagger/Hilt structural annotations handled directly.
-pub fn is_known_dagger_structural_annotation(simple_or_fqcn: &str) -> bool {
+pub(super) fn is_known_dagger_structural_annotation(simple_or_fqcn: &str) -> bool {
     let short = simple_or_fqcn.rsplit('.').next().unwrap_or(simple_or_fqcn);
     matches!(
         short,
@@ -678,4 +620,3 @@ pub fn is_known_dagger_structural_annotation(simple_or_fqcn: &str) -> bool {
             | "ContributesAndroidInjector"
     )
 }
-

@@ -335,7 +335,7 @@ pub fn build_tool_catalog() -> Vec<Tool> {
         make_tool::<FindDiBindingArgs>(
             "find_di_binding",
             "Find DI Binding",
-            "Lookup Hilt/Dagger/JSR-330 and Koin DI declarations by literal unescaped nominal type (no generic or backtick syntax). Reports cardinality, coverage gaps, confidence, and provenance.",
+            "Lookup Hilt/Dagger/JSR-330, Metro, and Koin DI declarations by literal unescaped nominal type (no generic or backtick syntax). Reports cardinality, coverage gaps, confidence, and provenance.",
         ),
         make_tool::<RoomSchemaDiffArgs>(
             "room_schema_diff",

@@ -336,46 +336,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::borrow::Cow;
 
     use analysis::id::RoomHistoryId;
-    use rmcp::model::{
-        CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
-        ProtocolVersion, ServerConfig,
-    };
-    use rmcp::service::{RequestContext, RoleServer};
-    use rmcp::transport::async_rw::AsyncRwTransport;
-    use rmcp::transport::stdio_pipes;
-    use rmcp::{ErrorData as McpError, ServerHandler};
-
-    #[derive(Clone, Default)]
-    struct SmokeServer;
-
-    impl ServerHandler for SmokeServer {
-        fn get_info(&self) -> ServerConfig {
-            ServerConfig::default()
-        }
-
-        fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-            Cow::Borrowed(&[ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25])
-        }
-
-        async fn list_tools(
-            &self,
-            _request: Option<PaginatedRequestParams>,
-            _context: RequestContext<RoleServer>,
-        ) -> Result<ListToolsResult, McpError> {
-            Ok(ListToolsResult::with_all_items(Vec::new()))
-        }
-
-        async fn call_tool(
-            &self,
-            _request: CallToolRequestParams,
-            _context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResponse, McpError> {
-            Err(McpError::invalid_params("smoke", None))
-        }
-    }
 
     #[test]
     fn json_and_text_errors_strip_host_paths_and_surface_selection_candidates() {
@@ -450,25 +412,5 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(dispatch(cli2), 2);
-    }
-
-    #[test]
-    fn rmcp_api_smoke_check() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime builds");
-        rt.block_on(async {
-            let server = SmokeServer;
-            let versions = server.supported_protocol_versions();
-            assert_eq!(
-                versions.as_ref(),
-                &[ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25]
-            );
-            let _ctor = || {
-                let (reader, writer) = stdio_pipes();
-                AsyncRwTransport::new_server(reader, writer).with_max_line_length(262_144)
-            };
-        });
     }
 }

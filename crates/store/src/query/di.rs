@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use analysis::contracts::parse_json_no_dup_keys;
-use analysis::model::di::{BindingFamily, Purpose};
+use analysis::model::di::{BindingFamily, DiBindingKind, Purpose};
 use analysis::provenance::{Knowledge, Span};
 use analysis::source::RepoPath;
 use rusqlite::{Connection, OptionalExtension};
@@ -105,8 +105,8 @@ impl FindDiBindingRequest {
 }
 
 impl QueryEngine {
-    /// 2. `find_di_binding` — Hilt/Dagger/JSR-330 + Koin lookup with `COUNT(DISTINCT reg_id)`
-    ///    cardinality, `include_tests: false` default, and null-safe `COLLATE BINARY` keyset pagination.
+    /// 2. `find_di_binding` — Hilt/Dagger/JSR-330 + Metro + Koin lookup with `COUNT(DISTINCT reg_id)`
+    ///    cardinality, `include_tests: false` default, and `COLLATE BINARY` keyset pagination.
     pub fn find_di_binding(
         &self,
         req: &FindDiBindingRequest,
@@ -125,7 +125,7 @@ impl QueryEngine {
                     "find_di_binding",
                     params_hash,
                     None,
-                    &[CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text],
+                    &[CursorKind::Text, CursorKind::Text],
                 )?;
                 Some(decoded.sort_tuple)
             } else {
@@ -160,8 +160,7 @@ impl QueryEngine {
                      JOIN nodes n ON n.id = b.node_id
                      JOIN edges e ON e.id = x.edge_id
                      JOIN nodes sn ON sn.id = x.service_id
-                     ORDER BY (b.source_set IS NULL) ASC,
-                              COALESCE(b.source_set, '') COLLATE BINARY ASC,
+                     ORDER BY b.source_set COLLATE BINARY ASC,
                               b.node_id COLLATE BINARY ASC,
                               x.is_primary DESC,
                               x.edge_id COLLATE BINARY ASC",
@@ -181,7 +180,10 @@ impl QueryEngine {
             {
                 let reg_id: String = r.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let family_str: String = r.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                let binding_kind: String = r.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                let binding_kind_str: String = r.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                let binding_kind = DiBindingKind::from_db_str(&binding_kind_str).ok_or_else(|| {
+                    QueryError::CorruptIndex(format!("unknown binding_kind '{binding_kind_str}'"))
+                })?;
                 let purpose_str: String = r.get(3).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let source_set: String = r.get(4).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let build_id: String = r.get(5).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
@@ -315,7 +317,7 @@ impl QueryEngine {
                     .or_insert(DiBindingItem {
                         reg_id,
                         family,
-                        binding_kind,
+                        binding_kind: binding_kind.as_str().to_string(),
                         declared_type,
                         qualifier_key,
                         purpose,
@@ -345,7 +347,6 @@ impl QueryEngine {
                 .into_values()
                 .map(|item| {
                     let cursor_key = vec![
-                        CursorValue::Int(0),
                         CursorValue::Text(item.source_set.clone()),
                         CursorValue::Text(item.reg_id.clone()),
                     ];
@@ -367,7 +368,7 @@ impl QueryEngine {
                         "SELECT message_key, params_json, related_node_id, file_id
                          FROM diagnostics
                          WHERE domain = 'di'
-                           AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL','UNSUPPORTED_DSL')",
+                           AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL','UNSUPPORTED_DSL','UNSUPPORTED_EXPRESSION')",
                     )
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let mut drows = dstmt

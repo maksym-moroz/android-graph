@@ -13,9 +13,9 @@ use analysis::id::{
     ManifestComponentId, ManifestFileId, ManifestIntentFilterId, ModuleId, RoomHistoryId,
 };
 use analysis::model::di::{
-    BindingFamily, BindingOwner, DaggerOriginTag, DiBindingProjection, DiBindingVariant,
-    DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections, Lifetime, Purpose,
-    QualifierRef,
+    BindingFamily, BindingOwner, DaggerOriginTag, DiBindingKind, DiBindingProjection,
+    DiBindingVariant, DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections,
+    Lifetime, Purpose, QualifierRef,
 };
 use analysis::model::gradle::{
     ApplicabilityKind, ComponentKind, DepOrigin, DepRole, DepVersionSpec, GradleDepProjection,
@@ -278,7 +278,7 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
             NodeRecord::new_source_backed(
                 di_reg_prod.as_node_id(),
                 DomainKind::Di,
-                "di_binding",
+                "di_registration",
                 "bindRepo",
                 Knowledge::Declared,
                 None,
@@ -290,7 +290,7 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
             NodeRecord::new_source_backed(
                 di_reg_test.as_node_id(),
                 DomainKind::Di,
-                "di_binding",
+                "di_registration",
                 "bindFakeRepo",
                 Knowledge::Declared,
                 None,
@@ -371,7 +371,7 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
                     build_id: b.clone(),
                     source_set: "main".to_string(),
                     purpose: Purpose::Production,
-                    binding_kind: "binds".to_string(),
+                    binding_kind: DiBindingKind::Alias,
                     lifetime: Some(Lifetime::Singleton),
                     scope_label: None,
                     multibinding_kind: None,
@@ -386,7 +386,7 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
                     build_id: b.clone(),
                     source_set: "test".to_string(),
                     purpose: Purpose::TestReplacement,
-                    binding_kind: "binds".to_string(),
+                    binding_kind: DiBindingKind::Alias,
                     lifetime: Some(Lifetime::Singleton),
                     scope_label: None,
                     multibinding_kind: None,

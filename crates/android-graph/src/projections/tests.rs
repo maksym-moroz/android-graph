@@ -890,6 +890,58 @@ val koinMod = module {
         let err = di::emit(&ctx_k, &repo_k, ExtractorView::Di)
             .expect_err("Koin multi-exposure must fail loudly in both modes");
         assert!(err.summary.contains("multi-service exposure"));
+        assert_eq!(
+            err.first.as_deref().and_then(|d| d.code.as_deref()),
+            Some("MULTI_SERVICE_EXPOSURE")
+        );
+    }
+
+    // 2b. Remaining Koin single / factory (`koin_factory`) bindings MUST fail loudly with
+    //     `UNSUPPORTED_DI_FAMILY` under `ExtractorView::Di` (closing the `koin_factory` loophole).
+    for (name, body) in [
+        ("KoinSingle", "single { ToggleLogger() }"),
+        ("KoinFactory", "factory { ToggleLogger() }"),
+    ] {
+        let tmp_kf = TempDir::new(&format!("di-koin-{name}"));
+        tmp_kf.write(
+            "app/src/main/kotlin/com/example/KoinOnly.kt",
+            &format!(
+                r#"
+package com.example
+import org.koin.dsl.module
+
+class ToggleLogger
+
+val koinOnly = module {{
+    {body}
+}}
+"#
+            ),
+        );
+        let kf_files =
+            write_files_list(&tmp_kf, "_files.json", &["app/src/main/kotlin/com/example/KoinOnly.kt"]);
+        for mode in ["strict", "exploration"] {
+            let req_kf = make_request(
+                tmp_kf.path(),
+                &kf_files,
+                "",
+                None,
+                None,
+                json!({"completeness": mode}),
+                None,
+            );
+            let ctx_kf =
+                ProjectionsContext::from_request(req_kf, &default_opts(ExtractorKind::Di)).unwrap();
+            let repo_kf = ctx_kf.extract_repository().unwrap();
+            let err = di::emit(&ctx_kf, &repo_kf, ExtractorView::Di)
+                .expect_err("Koin single/factory must be rejected by strict android-di");
+            assert_eq!(
+                err.first.as_deref().and_then(|d| d.code.as_deref()),
+                Some("UNSUPPORTED_DI_FAMILY"),
+                "expected UNSUPPORTED_DI_FAMILY for {name} ({mode}), got: {}",
+                err.summary
+            );
+        }
     }
 
     // 3. `--view graph` emits lossless unified graph for Koin multi-exposure!

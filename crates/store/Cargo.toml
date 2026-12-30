@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Canonical STRICT SQLite graph store, incremental canonical_digest indexing, and diff/query engines"
 
 [dependencies]
-analysis = { path = "../analysis" }
+analysis.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 serde.workspace = true

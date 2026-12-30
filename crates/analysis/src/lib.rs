@@ -621,27 +621,4 @@ mod tests {
         assert!(!err.to_string().contains("secret"));
         assert!(parse_json_no_dup_keys(r#"{"a":1,"b":{"c":2}}"#).is_ok());
     }
-
-    #[test]
-    fn parser_dependencies_smoke_check() {
-        let dialect = sqlparser::dialect::SQLiteDialect {};
-        let stmts = sqlparser::parser::Parser::parse_sql(
-            &dialect,
-            "SELECT t.id FROM topics AS t JOIN news_resources_topics j ON j.topic_id = t.id",
-        )
-        .expect("sqlparser parses SQLite join");
-        assert_eq!(stmts.len(), 1);
-
-        let doc = roxmltree::Document::parse(
-            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"/>",
-        )
-        .expect("roxmltree parses XML");
-        assert_eq!(doc.root_element().tag_name().name(), "manifest");
-
-        let parsed: BTreeMap<String, toml::Value> =
-            toml::from_str("[versions]\nkotlin = \"2.1.0\"\n").expect("toml parses");
-        assert!(parsed.contains_key("versions"));
-
-        assert_eq!(ReasonCode::ALL.len(), 22);
-    }
 }

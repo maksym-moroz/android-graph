@@ -22,11 +22,11 @@ use crate::source::{
 use crate::syntax::{ParsedSyntax, grammar_for};
 
 /// Phase A extraction + discovery policy version.
-pub const EXTRACTOR_VERSION: u32 = 13;
+pub const EXTRACTOR_VERSION: u32 = 14;
 /// Phase B resolution + IDs + semantic_hash version.
-pub const RESOLVER_VERSION: u32 = 13;
+pub const RESOLVER_VERSION: u32 = 14;
 /// Query, traversal, sorting, and cursor semantics version (independent of `RESOLVER_VERSION`).
-pub const QUERY_SEMANTICS_VERSION: u32 = 6;
+pub const QUERY_SEMANTICS_VERSION: u32 = 7;
 /// `githubnext/projections` comparison-semantic contract version (`--contract <N>`).
 pub const PROJECTIONS_CONTRACT_VERSION: u32 = 1;
 
@@ -1068,27 +1068,27 @@ impl DomainOutput {
             DomainKind::Manifest => crate::provenance::DiagnosticScope::Manifest,
             DomainKind::Di => crate::provenance::DiagnosticScope::Di,
         };
-        let mut node_ids = BTreeSet::new();
+        let mut node_by_id = BTreeMap::new();
         for n in &self.nodes {
             if n.domain() != self.domain {
                 return Err(AnalysisError::DomainInvariant(
                     "NodeRecord domain does not match DomainOutput.domain".to_string(),
                 ));
             }
-            if !node_ids.insert(n.id().as_str()) {
+            if node_by_id.insert(n.id().as_str(), n).is_some() {
                 return Err(AnalysisError::DomainInvariant(
                     "duplicate NodeId in DomainOutput".to_string(),
                 ));
             }
         }
-        let mut edge_ids = BTreeSet::new();
+        let mut edge_by_id = BTreeMap::new();
         for e in &self.edges {
             if e.domain() != self.domain {
                 return Err(AnalysisError::DomainInvariant(
                     "EdgeRecord domain does not match DomainOutput.domain".to_string(),
                 ));
             }
-            if !edge_ids.insert(e.id().as_str()) {
+            if edge_by_id.insert(e.id().as_str(), e).is_some() {
                 return Err(AnalysisError::DomainInvariant(
                     "duplicate EdgeId in DomainOutput".to_string(),
                 ));
@@ -1125,7 +1125,76 @@ impl DomainOutput {
                     }
                 }
             }
-            DomainProjections::Gradle(_) | DomainProjections::Di(_) => {}
+            DomainProjections::Di(dp) => {
+                for m in &dp.modules {
+                    if !m.kind.matches_family(m.binding_family) {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_modules ({}, {}) family/kind mismatch for {}",
+                            m.binding_family.as_str(),
+                            m.kind.as_str(),
+                            m.node_id.as_str()
+                        )));
+                    }
+                }
+                for b in &dp.bindings {
+                    let is_koin_family =
+                        b.variant.binding_family() == crate::model::di::BindingFamily::Koin;
+                    if is_koin_family != b.binding_kind.is_koin() {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_bindings ({}, {}) family/binding_kind mismatch for {}",
+                            b.variant.binding_family().as_str(),
+                            b.binding_kind.as_str(),
+                            b.node_id.as_str()
+                        )));
+                    }
+                }
+                for exp in &dp.exposes {
+                    let Some(edge) = edge_by_id.get(exp.edge_id.as_str()) else {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_exposes references missing edge {}",
+                            exp.edge_id.as_str()
+                        )));
+                    };
+                    if edge.kind() != "exposes"
+                        || edge.from_id() != &exp.service_id.as_node_id()
+                        || edge.to_id() != &exp.reg_id.as_node_id()
+                    {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_exposes edge {} does not match (service_id, reg_id)",
+                            exp.edge_id.as_str()
+                        )));
+                    }
+                    let Some(reg_node) = node_by_id.get(exp.reg_id.as_str()) else {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_exposes references missing registration node {}",
+                            exp.reg_id.as_str()
+                        )));
+                    };
+                    if reg_node.kind() != "di_registration" {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_exposes reg_id {} has kind '{}' instead of 'di_registration'",
+                            exp.reg_id.as_str(),
+                            reg_node.kind()
+                        )));
+                    }
+                }
+                for req in &dp.requests {
+                    let Some(req_node) = node_by_id.get(req.node_id.as_str()) else {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_requests references missing node {}",
+                            req.node_id.as_str()
+                        )));
+                    };
+                    if req_node.kind() != "di_request" {
+                        return Err(AnalysisError::DomainInvariant(format!(
+                            "di_requests node {} has kind '{}' instead of 'di_request'",
+                            req.node_id.as_str(),
+                            req_node.kind()
+                        )));
+                    }
+                }
+            }
+            DomainProjections::Gradle(_) => {}
         }
         Ok(())
     }

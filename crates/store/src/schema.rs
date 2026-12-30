@@ -1,4 +1,4 @@
-//! Canonical SQLite schema (`STRICT`, 22 tables, 24 indexes, `PRAGMA user_version = 2`),
+//! Canonical SQLite schema (`STRICT`, 22 tables, 24 indexes, `PRAGMA user_version = 3`),
 //! 4-state DB lifecycle inspection, metadata helpers, and error mapping.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use crate::{SnapshotIdentity, SnapshotMeta, StoreError};
 
 /// Sole physical schema compatibility gate (`PRAGMA user_version`).
-pub const SCHEMA_USER_VERSION: i64 = 2;
+pub const SCHEMA_USER_VERSION: i64 = 3;
 
 /// Minimum bundled SQLite version required for WAL-reset corruption safety + `STRICT` tables.
 pub const MIN_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
@@ -409,7 +409,12 @@ CREATE TABLE di_modules (
     replaces_json        TEXT NOT NULL CHECK(json_valid(replaces_json) AND json_type(replaces_json) = 'array'),
     scopes_json          TEXT NOT NULL CHECK(json_valid(scopes_json) AND json_type(scopes_json) = 'array'),
     excludes_json        TEXT NOT NULL CHECK(json_valid(excludes_json) AND json_type(excludes_json) = 'array'),
-    implements_expect_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED
+    implements_expect_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK(
+        (binding_family = 'dagger' AND kind = 'dagger_module')
+     OR (binding_family = 'koin' AND kind IN ('koin_module','koin_module_extension','expect_module_ref'))
+     OR (binding_family = 'metro' AND kind IN ('metro_graph','metro_graph_extension','metro_binding_container'))
+    )
 ) STRICT;
 
 CREATE TABLE di_bindings (
@@ -422,7 +427,14 @@ CREATE TABLE di_bindings (
     build_id          TEXT NOT NULL,
     source_set        TEXT NOT NULL,
     purpose           TEXT NOT NULL CHECK(purpose IN ('production','test_support','test','test_replacement','unknown')),
-    binding_kind      TEXT NOT NULL,
+    binding_kind      TEXT NOT NULL CHECK(
+                          binding_kind IN (
+                              'constructor','provider','alias','instance_binding',
+                              'multibind_declaration','optional_binding','contributes_binding',
+                              'koin_single','koin_factory','koin_scoped','koin_viewModel','koin_worker',
+                              'koin_singleOf','koin_factoryOf','koin_scopedOf','koin_viewModelOf','koin_workerOf'
+                          )
+                      ),
     lifetime          TEXT CHECK(lifetime IS NULL OR lifetime IN ('singleton','scoped','transient')),
     scope_label       TEXT,
     koin_scope_kind   TEXT CHECK(koin_scope_kind IS NULL OR koin_scope_kind IN ('root','qualified','unknown')),
@@ -433,6 +445,16 @@ CREATE TABLE di_bindings (
         (binding_family = 'koin' AND origin_tag = 'koin' AND koin_scope_kind IS NOT NULL AND declared_override != 'not_applicable')
      OR (binding_family = 'dagger' AND origin_tag IN ('hilt','dagger','jsr330') AND koin_scope_kind IS NULL AND declared_override = 'not_applicable' AND source_order IS NULL)
      OR (binding_family = 'metro' AND origin_tag = 'metro' AND koin_scope_kind IS NULL AND declared_override = 'not_applicable' AND source_order IS NULL)
+    ),
+    CHECK(
+        (binding_family = 'koin' AND binding_kind IN (
+            'koin_single','koin_factory','koin_scoped','koin_viewModel','koin_worker',
+            'koin_singleOf','koin_factoryOf','koin_scopedOf','koin_viewModelOf','koin_workerOf'
+        ))
+     OR (binding_family IN ('dagger','metro') AND binding_kind IN (
+            'constructor','provider','alias','instance_binding',
+            'multibind_declaration','optional_binding','contributes_binding'
+        ))
     )
 ) STRICT;
 

@@ -11,7 +11,7 @@ Because `android-graph` does not run Gradle, the JVM, or KSP/kapt, explicit stat
 - [ ] **Gradle (`settings.gradle.kts`):** Use static `include(":...")` literals, enable `TYPESAFE_PROJECT_ACCESSORS` (optional but supported), and keep catalogs in `gradle/libs.versions.toml` or explicit `versionCatalogs { ... }` blocks.
 - [ ] **Module `build.gradle.kts`:** Keep inter-module dependencies explicit using `projects.<path>` or `project(":...")` and standard configurations (`api`, `implementation`, `testImplementation`, etc.).
 - [ ] **Room:** Configure `room { schemaDirectory("$projectDir/schemas") }`, set `@Database(exportSchema = true)`, and commit `schemas/<fqn>/<version>.json` to Git.
-- [ ] **DI (Koin 4 / Hilt):** Use top-level `module { ... }` / `lazyModule { ... }` with constructor DSL or typed `get<T>()`, or single-component Kotlin `@Module @InstallIn(...)` classes.
+- [ ] **DI (Koin 4 / Hilt / Metro):** Use top-level `module { ... }` / `lazyModule { ... }` with constructor DSL or typed `get<T>()`, single-component Kotlin `@Module @InstallIn(...)` classes, or Metro `@DependencyGraph` / `@BindingContainer` / `@ContributesBinding` declarations.
 - [ ] **`AndroidManifest.xml`:** Declare explicit `android:exported="true|false"` booleans on components with `<intent-filter>`.
 - [ ] **Projections & CI:** Install the desired definitions from [`projections-pack/`](../projections-pack/) into `.projections/` (choosing strict vs. exploration deliberately) and tailor `rules.yaml` to your module naming scheme. For freshness CI gates, check `android-graph query status --verify --format json | jq -e '.freshness.state == "fresh"'` (exit `0` alone does not prove freshness).
 

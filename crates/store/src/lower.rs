@@ -977,7 +977,7 @@ fn lower_di_projections(
                 b.build_id.as_str(),
                 b.source_set,
                 b.purpose.as_str(),
-                b.binding_kind,
+                b.binding_kind.as_str(),
                 b.lifetime.map(|l| l.as_str()),
                 b.scope_label,
                 koin_scope_kind,

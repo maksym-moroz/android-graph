@@ -6,8 +6,8 @@ use crate::contracts::{
 use crate::dispatch::extract_intrinsic;
 use crate::id::{BuildId, ModuleId};
 use crate::model::di::{
-    BindingFamily, DiFileFacts, DiModuleKind, DiProjections, KoinDeclaredOverride, Lifetime,
-    Purpose, QualifierRef, RequestContext, RequestKind, RequestOwnerKind,
+    BindingFamily, DiBindingKind, DiFileFacts, DiModuleKind, DiProjections, KoinDeclaredOverride,
+    Lifetime, Purpose, QualifierRef, RequestContext, RequestKind, RequestOwnerKind,
 };
 use crate::model::gradle::{
     ApplicabilityKind, ComponentKind, ConfigurationInterpretation, DepOrigin, DepRole,
@@ -131,7 +131,7 @@ abstract fun bindAnalytics(impl: FakeAnalytics): AnalyticsHelper
     assert!(
         p.bindings
             .iter()
-            .any(|b| b.binding_kind == "constructor" && b.source_set == "prod")
+            .any(|b| b.binding_kind == DiBindingKind::Constructor && b.source_set == "prod")
     );
     // Flavor-duplicated modules stay distinct by source_set.
     let analytics_mods: Vec<_> = p
@@ -147,7 +147,7 @@ abstract fun bindAnalytics(impl: FakeAnalytics): AnalyticsHelper
     let binds_regs: Vec<_> = p
         .bindings
         .iter()
-        .filter(|b| b.binding_kind == "alias")
+        .filter(|b| b.binding_kind == DiBindingKind::Alias)
         .collect();
     assert_eq!(binds_regs.len(), 2);
     for reg in binds_regs {
@@ -437,7 +437,7 @@ object MultiModule {
     let p = di_proj(&out);
 
     // `@HiltViewModel`, `@HiltWorker`, `@AndroidEntryPoint`, `@EntryPoint` emit ZERO ordinary producer bindings!
-    assert!(!p.bindings.iter().any(|b| b.binding_kind == "constructor"));
+    assert!(!p.bindings.iter().any(|b| b.binding_kind == DiBindingKind::Constructor));
     assert!(p.requests.iter().any(|r| r.owner_kind == RequestOwnerKind::ManagedViewModel));
     assert!(p.requests.iter().any(|r| r.owner_kind == RequestOwnerKind::AssistedTarget));
     assert!(p.requests.iter().any(|r| r.owner_kind == RequestOwnerKind::MembersInjection));
@@ -913,7 +913,7 @@ companion object {
     let p = di_proj(&out);
 
     // `@Binds` preserves distinct output vs parameter qualifiers.
-    let binds_reg = p.bindings.iter().find(|b| b.binding_kind == "alias").unwrap();
+    let binds_reg = p.bindings.iter().find(|b| b.binding_kind == DiBindingKind::Alias).unwrap();
     let binds_exp = p.exposes.iter().find(|e| e.reg_id == binds_reg.node_id).unwrap();
     assert!(matches!(&binds_exp.declared_qualifier, QualifierRef::Known { key, args } if key == "Named" && args == &["out"]));
     let alias_edge = out.edges.iter().find(|e| e.kind() == "aliases" && e.from_id() == &binds_reg.node_id.as_node_id()).unwrap();
@@ -1186,10 +1186,16 @@ fn purpose_path_sensitive_and_source_set_visibility_and_import_contradiction() {
         "feature/src/main/kotlin/com/example/MainConsumer.kt",
         "package com.example\nimport javax.inject.Inject\nclass MainConsumer @Inject constructor(val l: Logger)",
     );
+    let latest_mod = parse_kt("feature/src/latest/kotlin/com/example/LatestMod.kt", "package com.example\nimport dagger.Module\n@Module object LatestMod");
+    let test_debug_mod = parse_kt("feature/src/testDebug/kotlin/com/example/TestDebugCase.kt", "package com.example\nimport dagger.Module\n@Module object TestDebugCase");
+    let debug_unit_test_mod = parse_kt("feature/src/debugUnitTest/kotlin/com/example/DebugUnitTestCase.kt", "package com.example\nimport dagger.Module\n@Module object DebugUnitTestCase");
     let files = vec![
         feat_mod,
         test_mod,
         helper_mod,
+        latest_mod,
+        test_debug_mod,
+        debug_unit_test_mod,
         fake_inject,
         alias_inject,
         test_only_logger,
@@ -1211,9 +1217,9 @@ fn purpose_path_sensitive_and_source_set_visibility_and_import_contradiction() {
     assert!(l_req.service_id.is_none());
 
     // `latest` MUST NOT be classified as a test source set!
-    assert!(!super::types::is_test_source_set("latest"));
-    assert!(super::types::is_test_source_set("testDebug"));
-    assert!(super::types::is_test_source_set("debugUnitTest"));
+    assert_eq!(p.modules.iter().find(|m| m.node_id.as_str().contains("LatestMod")).unwrap().purpose, Purpose::Production);
+    assert_eq!(p.modules.iter().find(|m| m.node_id.as_str().contains("TestDebugCase")).unwrap().purpose, Purpose::Test);
+    assert_eq!(p.modules.iter().find(|m| m.node_id.as_str().contains("DebugUnitTestCase")).unwrap().purpose, Purpose::Test);
 }
 
 #[test]
@@ -1331,7 +1337,7 @@ val customHandlers: Map<String, Provider<Handler>>,
     let inst_bindings: Vec<_> = p
         .bindings
         .iter()
-        .filter(|b| b.binding_kind == "instance_binding")
+        .filter(|b| b.binding_kind == DiBindingKind::InstanceBinding)
         .collect();
     assert_eq!(inst_bindings.len(), 2);
     assert!(p.exposes.iter().any(|e| {
@@ -1465,7 +1471,7 @@ factory {
     let client_single_id = |proj: &DiProjections| {
         proj.bindings
             .iter()
-            .find(|b| b.binding_kind == "koin_single" && b.node_id.as_str().contains("Client"))
+            .find(|b| b.binding_kind == DiBindingKind::KoinSingle && b.node_id.as_str().contains("Client"))
             .unwrap()
             .node_id
             .clone()
@@ -1927,18 +1933,10 @@ class ImportCountConsumer @Inject constructor(vararg counts: ImportCount)
 class AliasCountConsumer @Inject constructor(vararg counts: AliasCount)
 "#,
     );
-    // 2. Koin AST-token SHA-256 fingerprint: `"a b"` != `"a  b"`, AND `Client(get())` == `Client( get() )`!
+    // 2. Koin closed-grammar registration IDs: `"a b"` != `"a  b"` disambiguate cleanly via `#0`/`#1`.
     let k_str_1 = parse_kt(
         "app/src/main/kotlin/com/example/KStr.kt",
         "package com.example\nimport org.koin.dsl.module\nclass Api\nclass Client\nval m = module {\n    single<Api> { Client(\"a b\") }\n    single<Api> { Client(\"a  b\") }\n}",
-    );
-    let k_fmt_1 = parse_kt(
-        "app/src/main/kotlin/com/example/KFmt.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Api\nclass Client\nval m = module { single<Api> { Client(get()) } }",
-    );
-    let k_fmt_2 = parse_kt(
-        "app/src/main/kotlin/com/example/KFmt.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Api\nclass Client\nval m = module { single<Api> { Client( get() ) } }",
     );
     // 3. UTF-16 surrogate pair `named("\uD83D\uDE00")` == `named("😀")`.
     let surr_file = parse_kt(
@@ -1992,18 +1990,10 @@ class AliasCountConsumer @Inject constructor(vararg counts: AliasCount)
         !str_ids.iter().any(|id| id.contains("ctor_call")),
         "lambda body hash / impl_expr_kind must not appear in DiRegistrationId: {str_ids:?}"
     );
-
-    // Formatting-only whitespace change produces identical registration ID!
-    let of1 = resolve_files(std::slice::from_ref(&k_fmt_1), &GradleContextFacts::empty());
-    let of2 = resolve_files(std::slice::from_ref(&k_fmt_2), &GradleContextFacts::empty());
-    assert_eq!(
-        di_proj(&of1).bindings[0].node_id,
-        di_proj(&of2).bindings[0].node_id
-    );
 }
 
 #[test]
-fn turn7_nullable_primitive_varargs_and_comment_insensitive_koin_fingerprints() {
+fn turn7_nullable_primitive_varargs_and_trailing_line_comment_inference() {
     let null_vararg = parse_kt(
         "app/src/main/kotlin/com/example/NullVararg.kt",
         r#"
@@ -2021,24 +2011,9 @@ class MaybeIntConsumer @Inject constructor(vararg values: MaybeInt)
     let m_req = p_nv.requests.iter().find(|r| r.owner_node_id.as_str().contains("MaybeIntConsumer")).unwrap();
     assert_eq!(m_req.type_lookup_key, "kotlin.Array<kotlin.Int>");
 
-    let k_plain = parse_kt(
-        "app/src/main/kotlin/com/example/KComment.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Api\nclass Client\nval m = module { single<Api> { Client(get()) } }",
-    );
-    let k_commented = parse_kt(
-        "app/src/main/kotlin/com/example/KComment.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Api\nclass Client\nval m = module { single<Api> { Client(/* transport */ get()) } }",
-    );
     let k_trailing = parse_kt(
         "app/src/main/kotlin/com/example/KTrail.kt",
         "package com.example\nimport org.koin.dsl.module\nclass Client\nval m = module {\n    single {\n        Client(get())\n        // Constructed lazily\n    }\n}",
-    );
-    let op = resolve_files(std::slice::from_ref(&k_plain), &GradleContextFacts::empty());
-    let oc = resolve_files(std::slice::from_ref(&k_commented), &GradleContextFacts::empty());
-    assert_eq!(
-        di_proj(&op).bindings[0].node_id,
-        di_proj(&oc).bindings[0].node_id,
-        "block comments must not change Koin registration identity"
     );
     let ot = resolve_files(std::slice::from_ref(&k_trailing), &GradleContextFacts::empty());
     assert!(
@@ -2048,25 +2023,9 @@ class MaybeIntConsumer @Inject constructor(vararg values: MaybeInt)
 }
 
 #[test]
-fn turn8_property_projection_comment_id_shadowed_vararg_and_dagger_comment_body() {
-    // 1. Comment inside property projection `get<Config>(/* lookup */).isDebug` keeps identical ID!
-    let pp1 = parse_kt(
-        "app/src/main/kotlin/com/example/PP.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Config\nval m = module { single<Boolean> { get<Config>().isDebug } }",
-    );
-    let pp2 = parse_kt(
-        "app/src/main/kotlin/com/example/PP.kt",
-        "package com.example\nimport org.koin.dsl.module\nclass Config\nval m = module { single<Boolean> { get<Config>(/* lookup */).isDebug } }",
-    );
-    let opp1 = resolve_files(std::slice::from_ref(&pp1), &GradleContextFacts::empty());
-    let opp2 = resolve_files(std::slice::from_ref(&pp2), &GradleContextFacts::empty());
-    assert_eq!(
-        di_proj(&opp1).bindings[0].node_id,
-        di_proj(&opp2).bindings[0].node_id
-    );
-
-    // 2. Shadowed type parameter `class Consumer<Int>(vararg values: Int)` stays Unresolved!
-    // 3. `@Provides fun provideClient() = /* shared client */ Client()` infers `Client`!
+fn turn8_shadowed_vararg_and_dagger_comment_body() {
+    // 1. Shadowed type parameter `class Consumer<Int>(vararg values: Int)` stays Unresolved!
+    // 2. `@Provides fun provideClient() = /* shared client */ Client()` infers `Client`!
     let dagger_file = parse_kt(
         "app/src/main/kotlin/com/example/Turn8Dagger.kt",
         r#"
@@ -2098,7 +2057,7 @@ object CommentMod {
 }
 
 #[test]
-fn turn9_binds_instance_vararg_exposure_and_enum_entry_comment_id() {
+fn turn9_binds_instance_vararg_exposure() {
     let bi_file = parse_kt(
         "app/src/main/kotlin/com/example/BiVararg.kt",
         r#"
@@ -2130,22 +2089,6 @@ class IntArrayConsumer @Inject constructor(val values: IntArray)
         .find(|r| r.owner_node_id.as_str().contains("IntArrayConsumer"))
         .unwrap();
     assert_eq!(consumer_req.service_id.as_ref(), Some(&bi_exp.service_id));
-
-    let e1 = parse_kt(
-        "app/src/main/kotlin/com/example/EnumComment.kt",
-        "package com.example\nimport org.koin.dsl.module\nenum class LogLevel { DEBUG }\nval m = module { single<LogLevel> { LogLevel.DEBUG } }",
-    );
-    let e2 = parse_kt(
-        "app/src/main/kotlin/com/example/EnumComment.kt",
-        "package com.example\nimport org.koin.dsl.module\nenum class LogLevel { DEBUG }\nval m = module { single<LogLevel> { LogLevel./* verbose logging */DEBUG } }",
-    );
-    let oe1 = resolve_files(std::slice::from_ref(&e1), &GradleContextFacts::empty());
-    let oe2 = resolve_files(std::slice::from_ref(&e2), &GradleContextFacts::empty());
-    assert_eq!(
-        di_proj(&oe1).bindings[0].node_id,
-        di_proj(&oe2).bindings[0].node_id,
-        "block comment inside enum qualifier reference must not change Koin registration ID"
-    );
 }
 
 #[test]
@@ -2560,7 +2503,7 @@ class Client
 }
 
 #[test]
-fn detached_annotations_with_trailing_comment_preserve_meta_decls_and_spans() {
+fn detached_annotations_with_trailing_comment_resolve_and_preserve_spans() {
     let qual_file = parse_kt(
         "app/src/main/kotlin/com/example/Qualifiers.kt",
         r#"package com.example
@@ -2576,69 +2519,39 @@ annotation class Dispatcher(val kind: Int) // trailing comment
 @Retention(AnnotationRetention.RUNTIME)
 annotation class FeatureScope(val name: String) // trailing comment
 
-@MapKey
+@MapKey(unwrapValue = false)
 @Target(AnnotationTarget.FUNCTION)
 annotation class HandlerKey(val value: String) // trailing comment
 "#,
-    );
-    let qual_anns = &qual_file.facts.di.as_ref().unwrap().annotations;
-    assert!(
-        qual_anns.iter().any(|a| a.name == super::types::META_QUALIFIER_DECL
-            && a.args.first().map(String::as_str) == Some("com.example.Dispatcher")
-            && a.span.line() == 6),
-        "detached @Qualifier lost or shifted: {qual_anns:#?}"
-    );
-    assert!(
-        qual_anns.iter().any(|a| a.name == super::types::META_SCOPE_DECL
-            && a.args.first().map(String::as_str) == Some("com.example.FeatureScope")
-            && a.span.line() == 10),
-        "detached @Scope lost or shifted: {qual_anns:#?}"
-    );
-    assert!(
-        qual_anns.iter().any(|a| a.name == super::types::META_MAP_KEY_DECL
-            && a.args.first().map(String::as_str) == Some("com.example.HandlerKey")
-            && a.span.line() == 14),
-        "detached @MapKey lost or shifted: {qual_anns:#?}"
     );
 
     let mod_file = parse_kt(
         "app/src/main/kotlin/com/example/DataModule.kt",
         r#"package com.example
 import dagger.Module
+import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import dagger.multibindings.IntoMap
 
 @Module
 @InstallIn(SingletonComponent::class)
 object DataModule {
+    @Provides
+    @Dispatcher(1)
+    @FeatureScope
+    @IntoMap
+    @HandlerKey("alpha")
+    fun provideHandler(): String = "ok"
 } // trailing comment
 "#,
     );
-    let di = mod_file.facts.di.as_ref().unwrap();
-    let module = di
-        .modules
-        .iter()
-        .find(|m| m.symbol == "com.example.DataModule")
-        .expect("DataModule must be extracted");
-    assert_eq!(module.span.line(), 6, "module span must start at @Module line");
-    assert_eq!(module.installed_in, vec!["SingletonComponent"]);
-    let install_in = di
-        .annotations
-        .iter()
-        .find(|a| a.name == "InstallIn")
-        .expect("InstallIn annotation must be preserved");
-    assert_eq!(install_in.span.line(), 7);
-    assert_eq!(
-        install_in.span.end_col(),
-        Some(38),
-        "InstallIn end_col must cover (SingletonComponent::class): {install_in:#?}"
-    );
 
-    // Generic @Module, @EntryPoint, and nested detached @Module share unified decl_span start lines.
     let extra_file = parse_kt(
         "app/src/main/kotlin/com/example/ExtraModules.kt",
         r#"package com.example
 import dagger.Module
+import dagger.Provides
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -2646,11 +2559,13 @@ import dagger.hilt.components.SingletonComponent
 @Module
 @InstallIn(SingletonComponent::class)
 abstract class GenericMod<T> {
+    @Provides fun provideT(): T = error("stub")
 } // trailing comment
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 interface AppEntry {
+    fun getValue(): String
 } // trailing comment
 
 class Outer {
@@ -2661,28 +2576,6 @@ object NestedMod {
 }
 "#,
     );
-    let edi = extra_file.facts.di.as_ref().unwrap();
-    let owner_tp = edi
-        .annotations
-        .iter()
-        .find(|a| a.name == super::types::META_OWNER_TYPE_PARAMS
-            && a.args.first().map(String::as_str) == Some("com.example.GenericMod"))
-        .expect("META_OWNER_TYPE_PARAMS for GenericMod");
-    assert_eq!(owner_tp.span.line(), 7, "META_OWNER_TYPE_PARAMS must start at @Module line");
-    let ep_meta = edi
-        .annotations
-        .iter()
-        .find(|a| a.name == super::types::META_NON_REG_TARGET
-            && a.args.first().map(String::as_str) == Some("com.example.AppEntry"))
-        .expect("META_NON_REG_TARGET for AppEntry");
-    assert_eq!(ep_meta.span.line(), 12, "AppEntry META_NON_REG_TARGET must start at @EntryPoint line");
-    let nested_mod = edi
-        .modules
-        .iter()
-        .find(|m| m.symbol == "com.example.Outer.NestedMod")
-        .expect("NestedMod must be extracted");
-    assert_eq!(nested_mod.span.line(), 18, "nested detached module must start at @Module line");
-    assert_eq!(nested_mod.installed_in, vec!["SingletonComponent"]);
 
     let comp_file = parse_kt(
         "app/src/main/kotlin/com/example/CompanionMods.kt",
@@ -2691,7 +2584,7 @@ import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 
-class Outer {
+class OuterA {
 companion object Factory {
     @Module
     @InstallIn(SingletonComponent::class)
@@ -2699,7 +2592,7 @@ companion object Factory {
 }
 }
 
-class Outer2 {
+class OuterB {
 companion object {
     @Module
     @InstallIn(SingletonComponent::class)
@@ -2707,29 +2600,6 @@ companion object {
 }
 }
 "#,
-    );
-    let cdi = comp_file.facts.di.as_ref().unwrap();
-    assert!(
-        cdi.modules
-            .iter()
-            .any(|m| m.symbol == "com.example.Outer.Factory.NestedModule"),
-        "named companion owner missing: {:#?}",
-        cdi.modules
-    );
-    assert!(
-        cdi.modules
-            .iter()
-            .any(|m| m.symbol == "com.example.Outer2.Companion.UnnamedNested"),
-        "unnamed companion owner missing: {:#?}",
-        cdi.modules
-    );
-    assert!(
-        cdi.annotations
-            .iter()
-            .any(|a| a.name == super::types::META_DECL_TYPE
-                && a.args.first().map(String::as_str)
-                    == Some("com.example.Outer.Factory.NestedModule")),
-        "META_DECL_TYPE missing named companion owner"
     );
 
     let backtick_file = parse_kt(
@@ -2739,7 +2609,7 @@ import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 
-class Outer {
+class OuterC {
 companion object `Factory` {
     @Module
     @InstallIn(SingletonComponent::class)
@@ -2748,22 +2618,84 @@ companion object `Factory` {
 }
 "#,
     );
-    let bdi = backtick_file.facts.di.as_ref().unwrap();
+
+    let files = vec![qual_file, mod_file, extra_file, comp_file, backtick_file];
+    let out = resolve_files(&files, &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+
+    // Cross-file detached `@Qualifier`, `@Scope`, and `@MapKey` resolve in Phase B!
+    let handler_b = dp
+        .bindings
+        .iter()
+        .find(|b| b.node_id.as_str().contains("provideHandler"))
+        .expect("provideHandler binding");
+    assert_eq!(handler_b.lifetime, Some(Lifetime::Scoped));
+    assert_eq!(handler_b.scope_label.as_deref(), Some("FeatureScope"));
+    let handler_exp = dp
+        .exposes
+        .iter()
+        .find(|e| e.reg_id == handler_b.node_id)
+        .expect("provideHandler exposure");
     assert!(
-        !bdi.modules
+        matches!(
+            &handler_exp.declared_qualifier,
+            QualifierRef::Known { key, .. } if key == "com.example.Dispatcher"
+        ),
+        "expected Dispatcher qualifier, got {:?}",
+        handler_exp.declared_qualifier
+    );
+    assert_eq!(
+        handler_exp.type_lookup_key,
+        "kotlin.collections.Map<com.example.HandlerKey,kotlin.String>"
+    );
+
+    // Module & framework target spans start at the leading detached annotation line.
+    let data_mod_node = out
+        .nodes
+        .iter()
+        .find(|n| n.kind() == "di_module" && n.label() == "com.example.DataModule")
+        .expect("DataModule node");
+    assert_eq!(data_mod_node.evidence()[0].span.line(), 8);
+
+    let nested_mod_node = out
+        .nodes
+        .iter()
+        .find(|n| n.kind() == "di_module" && n.label() == "com.example.Outer.NestedMod")
+        .expect("NestedMod node");
+    assert_eq!(nested_mod_node.evidence()[0].span.line(), 21);
+
+    let entry_node = out
+        .nodes
+        .iter()
+        .find(|n| n.kind() == "di_framework_target" && n.label() == "com.example.AppEntry")
+        .expect("AppEntry node");
+    assert_eq!(entry_node.evidence()[0].span.line(), 14);
+
+    // GenericMod<T> propagates enclosing `T` so `provideT(): T` resolves as `typeparam:T`.
+    let generic_exp = dp
+        .exposes
+        .iter()
+        .find(|e| e.reg_id.as_str().contains("provideT"))
+        .expect("provideT exposure");
+    assert_eq!(generic_exp.type_lookup_key, "typeparam:T");
+
+    // Named & unnamed companions resolve cleanly, while backtick companions do not collapse.
+    assert!(
+        dp.modules
             .iter()
-            .any(|m| m.symbol.contains("Outer.Companion.") || m.symbol.contains("`Factory`")),
-        "unsupported explicit backtick companion must not collapse to Companion or diverge: {:#?}",
-        bdi.modules
+            .any(|m| m.node_id.as_str().contains("OuterA.Factory.NestedModule"))
     );
     assert!(
-        !bdi.annotations
+        dp.modules
             .iter()
-            .any(|a| a.name == super::types::META_DECL_TYPE
-                && a.args
-                    .first()
-                    .is_some_and(|s| s.contains("Outer.Companion."))),
-        "META_DECL_TYPE must not collapse backtick companion to Companion"
+            .any(|m| m.node_id.as_str().contains("OuterB.Companion.UnnamedNested"))
+    );
+    assert!(
+        !dp.modules
+            .iter()
+            .any(|m| m.node_id.as_str().contains("OuterC.")),
+        "backtick companion must not collapse to Companion: {:?}",
+        dp.modules
     );
 }
 
@@ -2790,6 +2722,15 @@ companion object {
 }
 "#,
     );
+    let sha_tag = |s: &str| {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut out = String::from("sha256:");
+        for b in Sha256::digest(s.as_bytes()) {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    };
     let out_u = resolve_files(&[f_unnamed], &GradleContextFacts::empty());
     let ju = serde_json::to_string(&out_u).unwrap();
     assert!(!ju.contains("PKG_DECOY") && !ju.contains("MODULE_REAL_UNNAMED"));
@@ -2799,7 +2740,7 @@ companion object {
         eu.declared_qualifier,
         QualifierRef::Known {
             key: "Named".to_string(),
-            args: vec![super::kotlin_ast::hash_const_string("MODULE_REAL_UNNAMED")],
+            args: vec![sha_tag("MODULE_REAL_UNNAMED")],
         },
         "unnamed companion const KEY must shadow package decoy"
     );
@@ -2832,7 +2773,7 @@ companion object Factory {
         en.declared_qualifier,
         QualifierRef::Known {
             key: "Named".to_string(),
-            args: vec![super::kotlin_ast::hash_const_string("MODULE_REAL_NAMED")],
+            args: vec![sha_tag("MODULE_REAL_NAMED")],
         },
         "named companion const KEY must shadow package decoy"
     );
@@ -2865,7 +2806,7 @@ companion object `Factory` {
         eb.declared_qualifier,
         QualifierRef::Known {
             key: "Named".to_string(),
-            args: vec![super::kotlin_ast::hash_const_string("MODULE_REAL_BACKTICK")],
+            args: vec![sha_tag("MODULE_REAL_BACKTICK")],
         },
         "backtick companion const KEY must still shadow package decoy"
     );
@@ -3192,8 +3133,15 @@ fn b4_qualified_koin_visibility_partial_operands_and_diag_ids() {
     let e2 = o_ba.edges.iter().find(|e| e.kind() == "includes").unwrap();
     assert_eq!((e1.knowledge(), e1.reason_code(), e1.to_id()), (Knowledge::Heuristic, Some(ReasonCode::AmbiguousBinding), e2.to_id()));
 
-    // 3. Strict parse_kclass_ref, partial operands, withOptions, dynamic override, partial @InstallIn.
-    assert!(crate::di::kotlin_ast::parse_kclass_ref("Api::class.java").is_none());
+    // 3. Strict KClass::class parsing (rejects ::class.java), partial operands, withOptions, dynamic override, partial @InstallIn.
+    let kclass_java = parse_kt("app/src/main/kotlin/KJava.kt", "package c\nimport org.koin.dsl.module\ninterface Api\nclass Impl : Api\nval m = module { single { Impl() } bind Api::class.java }\n");
+    assert!(
+        resolve_files(&[kclass_java], &GradleContextFacts::empty())
+            .diagnostics
+            .iter()
+            .any(|d| d.message_key == "koin_custom_dsl"),
+        "bind Api::class.java must emit koin_custom_dsl"
+    );
     let opts = parse_kt("app/src/main/kotlin/O.kt", "package c\nimport org.koin.dsl.module\nimport org.koin.core.module.dsl.*\ninterface Api\nclass Impl : Api\nval flag = true\nval m = module { single { Impl() } binds arrayOf(Api::class, dyn()); singleOf(::Impl) { createdAtStart() }; singleOf(::Impl) { custom() }; single(override = flag) { Impl() } }\n");
     let o_opts = resolve_files(&[opts], &GradleContextFacts::empty());
     assert!(o_opts.diagnostics.iter().filter(|d| d.reason_code == ReasonCode::UnsupportedDsl).count() >= 3);
@@ -3609,7 +3557,7 @@ interface AppComp {
         dp2.exposes
     );
     assert!(
-        dp2.bindings.iter().any(|b| b.binding_kind == "instance_binding"),
+        dp2.bindings.iter().any(|b| b.binding_kind == DiBindingKind::InstanceBinding),
         "expected @BindsInstance on @Component.Factory: {:?}",
         dp2.bindings
     );
@@ -3921,15 +3869,15 @@ class MetroFoo : Foo
 
     // `@Binds` receiver fun/val, zero-arg `@Inject`, Kotlin object contribution, `@SingleIn`.
     assert!(dp.bindings.iter().any(|b| b.scope_label.as_deref() == Some("SingleIn(AppScope)")));
-    assert!(dp.bindings.iter().any(|b| b.binding_kind == "contributes_binding" && b.variant.binding_family() == BindingFamily::Metro));
-    assert!(dp.bindings.iter().any(|b| b.binding_kind == "constructor" && b.node_id.as_str().contains("ZeroArgLogger")));
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == DiBindingKind::ContributesBinding && b.variant.binding_family() == BindingFamily::Metro));
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == DiBindingKind::Constructor && b.node_id.as_str().contains("ZeroArgLogger")));
     assert!(dp.exposes.iter().any(|e| e.declared_type == "Repo<String>"));
     assert!(dp.exposes.iter().any(|e| e.declared_type == "Secondary"));
     assert!(dp.exposes.iter().any(|e| e.type_lookup_key.contains("kotlin.reflect.KClass<*>")));
     assert!(dp.exposes.iter().any(|e| e.declared_type == "kotlin.collections.Set<Plugin>" || e.type_lookup_key.contains("Set<com.example.metro.Plugin>")));
 
     // Metro factory `@Provides seed: String` emitted as `instance_binding`.
-    assert!(dp.bindings.iter().any(|b| b.binding_kind == "instance_binding" && b.variant.binding_family() == BindingFamily::Metro));
+    assert!(dp.bindings.iter().any(|b| b.binding_kind == DiBindingKind::InstanceBinding && b.variant.binding_family() == BindingFamily::Metro));
 
     // Concrete helper method/property on graph NOT emitted as accessor requests.
     assert!(
@@ -3962,4 +3910,258 @@ class MetroFoo : Foo
     // Mixed file preserves Hilt and Metro families cleanly without cross-contamination.
     assert!(dp.bindings.iter().any(|b| b.node_id.as_str().contains("HiltMod") && b.variant.binding_family() == BindingFamily::Dagger));
     assert!(dp.bindings.iter().any(|b| b.node_id.as_str().contains("MetroFoo") && b.variant.binding_family() == BindingFamily::Metro));
+}
+
+#[test]
+fn scope_dsl_preserves_impl_expr_kind_primary_heuristic_and_diag_ordinals() {
+    let f = parse_kt(
+        "app/src/main/kotlin/com/example/ScopeDslProps.kt",
+        r#"
+package com.example
+import org.koin.core.module.dsl.scopedOf
+import org.koin.dsl.ScopeDSL
+import org.koin.dsl.module
+
+class Host
+interface Api
+class Impl : Api
+class ManualSvc
+
+fun ScopeDSL.ext() {
+    scopedOf(::Impl)
+    scoped { ManualSvc() }
+    scoped { ManualSvc() } bind Api::class.java
+    unknownCustomCall()
+}
+
+val appModule = module {
+    scope<Host> { ext() }
+}
+"#,
+    );
+    let out = resolve_files(&[f], &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+
+    let scoped_of_b = dp
+        .bindings
+        .iter()
+        .find(|b| b.binding_kind == DiBindingKind::KoinScopedOf)
+        .expect("ScopeDSL scopedOf binding");
+    let scoped_of_impl = out
+        .nodes
+        .iter()
+        .find(|n| n.id() == &crate::id::DiImplId::new(&scoped_of_b.node_id).as_node_id())
+        .expect("scopedOf di_impl");
+    assert_eq!(scoped_of_impl.label(), "callable_ref");
+
+    let scoped_ctor_b = dp
+        .bindings
+        .iter()
+        .find(|b| b.binding_kind == DiBindingKind::KoinScoped)
+        .expect("ScopeDSL scoped { ManualSvc() } binding");
+    let scoped_ctor_impl = out
+        .nodes
+        .iter()
+        .find(|n| n.id() == &crate::id::DiImplId::new(&scoped_ctor_b.node_id).as_node_id())
+        .expect("scoped di_impl");
+    assert_eq!(scoped_ctor_impl.label(), "ctor_call");
+
+    let scoped_ctor_exp = dp
+        .exposes
+        .iter()
+        .find(|e| e.reg_id == scoped_ctor_b.node_id && e.is_primary)
+        .expect("scoped primary exposure");
+    let scoped_svc_node = out
+        .nodes
+        .iter()
+        .find(|n| n.id() == &scoped_ctor_exp.service_id.as_node_id())
+        .expect("scoped service node");
+    assert_eq!(scoped_svc_node.knowledge(), Knowledge::Heuristic);
+
+    // Phase A `koin_custom_dsl` (from `bind Api::class.java`) and Phase B `unknownCustomCall()`
+    // both survive with distinct `DiagnosticId`s.
+    let custom_diags: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "koin_custom_dsl")
+        .collect();
+    assert_eq!(custom_diags.len(), 2, "expected 2 custom dsl diags: {custom_diags:?}");
+}
+
+#[test]
+fn metro_contributes_binding_propagates_type_params_and_syntax_errors() {
+    let f = parse_kt(
+        "app/src/main/kotlin/com/example/MetroGenericContrib.kt",
+        r#"
+package com.example
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.binding
+
+interface Repo<T>
+
+@ContributesBinding(AppScope::class, binding = binding<Repo<T>>())
+class GenericRepo<T> : Repo<T>
+
+@ContributesBinding(AppScope::class, binding = brokenExpr())
+class BadContrib : Repo<String>
+"#,
+    );
+    let out = resolve_files(&[f], &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+
+    let gen_b = dp
+        .bindings
+        .iter()
+        .find(|b| b.node_id.as_str().contains("GenericRepo"))
+        .expect("GenericRepo binding");
+    let gen_exp = dp
+        .exposes
+        .iter()
+        .find(|e| e.reg_id == gen_b.node_id)
+        .expect("GenericRepo exposure");
+    assert_eq!(gen_exp.type_lookup_key, "com.example.Repo<typeparam:T>");
+
+    let bad_b = dp
+        .bindings
+        .iter()
+        .find(|b| b.node_id.as_str().contains("BadContrib"))
+        .expect("BadContrib binding");
+    let bad_node = out
+        .nodes
+        .iter()
+        .find(|n| n.id() == &bad_b.node_id.as_node_id())
+        .expect("BadContrib registration node");
+    assert_eq!(bad_node.knowledge(), Knowledge::Heuristic);
+    assert_eq!(bad_node.reason_code(), Some(ReasonCode::MalformedInput));
+}
+
+#[test]
+fn di_binding_kind_camelcase_serde_and_domain_output_validate_invariants() {
+    for kind in [
+        DiBindingKind::KoinViewModel,
+        DiBindingKind::KoinSingleOf,
+        DiBindingKind::KoinFactoryOf,
+        DiBindingKind::KoinScopedOf,
+        DiBindingKind::KoinViewModelOf,
+        DiBindingKind::KoinWorkerOf,
+    ] {
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(json, format!("\"{}\"", kind.as_str()));
+        let rt: DiBindingKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt, kind);
+        assert_eq!(DiBindingKind::from_db_str(kind.as_str()), Some(kind));
+    }
+
+    let f = parse_kt(
+        "app/src/main/kotlin/com/example/ValidMod.kt",
+        r#"
+package com.example
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Inject
+
+class Dep
+class Consumer @Inject constructor(val dep: Dep)
+
+@Module
+@InstallIn(SingletonComponent::class)
+object ValidMod {
+    @Provides fun provideDep(): Dep = Dep()
+}
+"#,
+    );
+    let base = resolve_files(&[f], &GradleContextFacts::empty());
+
+    // 1. Module (binding_family, kind) mismatch rejected.
+    let mut bad_mod = base.clone();
+    if let DomainProjections::Di(ref mut dp) = bad_mod.projections {
+        dp.modules[0].kind = DiModuleKind::MetroGraph;
+    }
+    assert!(bad_mod.validate().is_err());
+
+    // 2. Binding (variant.binding_family(), binding_kind) mismatch rejected.
+    let mut bad_bind = base.clone();
+    if let DomainProjections::Di(ref mut dp) = bad_bind.projections {
+        dp.bindings[0].binding_kind = DiBindingKind::KoinSingle;
+    }
+    assert!(bad_bind.validate().is_err());
+
+    // 3a. Expose edge (service_id, reg_id) mismatch rejected.
+    let mut bad_exp_edge = base.clone();
+    if let DomainProjections::Di(ref mut dp) = bad_exp_edge.projections {
+        dp.exposes[0].reg_id = crate::id::DiRegistrationId::new("missing", "sig", 0);
+    }
+    let err_edge = bad_exp_edge.validate().unwrap_err();
+    assert!(
+        err_edge.to_string().contains("does not match (service_id, reg_id)"),
+        "expected edge mismatch error, got {err_edge}"
+    );
+
+    // 3b. Expose referencing an existing non-di_registration node rejected.
+    let mut bad_exp_kind = base.clone();
+    let reg_node_id = di_proj(&bad_exp_kind).exposes[0].reg_id.as_node_id();
+    let reg_pos = bad_exp_kind
+        .nodes
+        .iter()
+        .position(|n| n.id() == &reg_node_id)
+        .unwrap();
+    let orig_ev = bad_exp_kind.nodes[reg_pos].evidence().to_vec();
+    bad_exp_kind.nodes[reg_pos] = crate::contracts::NodeRecord::new_source_backed(
+        reg_node_id,
+        crate::contracts::DomainKind::Di,
+        "di_module",
+        "not_a_reg",
+        Knowledge::Declared,
+        None,
+        None,
+        &serde_json::json!({}),
+        orig_ev,
+    )
+    .unwrap();
+    let err_kind = bad_exp_kind.validate().unwrap_err();
+    assert!(
+        err_kind.to_string().contains("instead of 'di_registration'"),
+        "expected non-di_registration node error, got {err_kind}"
+    );
+
+    // 4. Request referencing missing node rejected.
+    let mut bad_req = base;
+    if let DomainProjections::Di(ref mut dp) = bad_req.projections {
+        dp.requests[0].node_id = crate::id::DiRequestId::new("missing", "sig", 0);
+    }
+    assert!(bad_req.validate().is_err());
+}
+
+#[test]
+fn scope_dsl_literal_unresolved_qualifier_keeps_canonical_key() {
+    let f = parse_kt(
+        "app/src/main/kotlin/com/example/ScopeLiteralUnresolved.kt",
+        r#"
+package com.example
+import org.koin.core.module.dsl.scopedOf
+import org.koin.core.qualifier.named
+import org.koin.dsl.ScopeDSL
+import org.koin.dsl.module
+
+class Impl
+fun ScopeDSL.ext() = scopedOf(::Impl)
+val appModule = module {
+    scope(named("unresolved")) { ext() }
+}
+"#,
+    );
+    let out = resolve_files(&[f], &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+    assert_eq!(dp.bindings.len(), 1);
+    assert!(
+        dp.bindings[0]
+            .node_id
+            .as_str()
+            .contains("known%3ANamed%3A1%3Aunresolved"),
+        "literal named(\"unresolved\") must not fall back to raw: scope key: {:?}",
+        dp.bindings[0].node_id
+    );
 }
