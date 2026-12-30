@@ -45,6 +45,7 @@ dependencies = [
  "store",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
