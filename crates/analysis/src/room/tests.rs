@@ -2939,3 +2939,49 @@ fn sql_multistatement_preserves_accesses_and_marks_incomplete() {
     assert!(res.bind_params.iter().any(|p| p.contains('u')));
     assert!(res.bind_params.iter().any(|p| p.contains("id")));
 }
+
+#[test]
+fn database_version_resolves_same_file_const_val_and_rejects_ambiguous_or_computed() {
+    let parse_db_ver = |src: &str| {
+        let syn = crate::syntax::parse_source(src, crate::syntax::SyntaxGrammar::Kotlin).unwrap();
+        let bundle = crate::room::ast::extract_room_ast(src, &syn);
+        assert_eq!(bundle.facts.databases.len(), 1, "src={src}");
+        bundle.facts.databases[0].version
+    };
+
+    // Top-level const val with underscores.
+    assert_eq!(
+        parse_db_ver(
+            "package p\nimport androidx.room.Database\ninternal const val DB_VER = 19_400\n@Database(version = DB_VER)\nabstract class AppDb\n"
+        ),
+        Some(19_400)
+    );
+    // Companion object const val.
+    assert_eq!(
+        parse_db_ver(
+            "package p\nimport androidx.room.Database\n@Database(version = AppDb.VER)\nabstract class AppDb {\n    companion object {\n        const val VER = 7\n    }\n}\n"
+        ),
+        Some(7)
+    );
+    // Direct literal with underscores.
+    assert_eq!(
+        parse_db_ver(
+            "package p\nimport androidx.room.Database\n@Database(version = 1_002)\nabstract class AppDb\n"
+        ),
+        Some(1_002)
+    );
+    // Ambiguous duplicate simple names -> None.
+    assert_eq!(
+        parse_db_ver(
+            "package p\nimport androidx.room.Database\nobject A {\n    const val V = 1\n}\nobject B {\n    const val V = 2\n}\n@Database(version = V)\nabstract class AppDb\n"
+        ),
+        None
+    );
+    // Computed expression -> None.
+    assert_eq!(
+        parse_db_ver(
+            "package p\nimport androidx.room.Database\nconst val V = 1 + 2\n@Database(version = V)\nabstract class AppDb\n"
+        ),
+        None
+    );
+}

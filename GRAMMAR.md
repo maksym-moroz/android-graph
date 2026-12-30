@@ -12,6 +12,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
   - Internal 4-state `Knowledge`: `declared | derived | heuristic | unresolved`
   - MCP wire confidence: `exact` (`declared` / `derived`), `heuristic`, or `unresolved`
   - `projections` wire confidence: `authoritative` (`declared`), `derived`, or `inferred` (`heuristic` / `unresolved`)
+- **Kotlin 2.x parser boundary:** Kotlin source parsing uses `tree-sitter-kotlin-ng = 1.1.0`. Newer Kotlin 2.x syntax not yet supported by that grammar (such as explicit backing fields `field = ...`, trailing commas in generic type argument lists, parenthesized annotated function types like `@Composable (() -> Unit)`, and Kotlin 2.1 `when` guards) emits explicit `MALFORMED_INPUT` (`syntax_error_node` / `syntax_missing_node`) diagnostics rather than being silently ignored.
 
 ---
 
@@ -29,13 +30,17 @@ This document defines the closed v1 static extraction grammar for `android-graph
 - `include(...)` with static string literal module paths (e.g., `include(":app", ":core:ui")`)
 - `includeBuild(...)` for composite builds (recorded statically; unavailable external builds emit `EXTERNAL_BUILD_UNAVAILABLE`)
 - `enableFeaturePreview(...)`
-- `versionCatalogs { create("<alias>") { from(files("<path>.versions.toml")) } }` (and `register(...)` with static alias and file literal)
+- `versionCatalogs { create("<alias>") { from(files("<path>.versions.toml")) } }` (and `register(...)` with static alias and file literal, including relative parent paths such as `../gradle/libs.versions.toml` in included builds)
+- Annotated top-level Kotlin blocks (e.g., `@Suppress("UnstableApiUsage") dependencyResolutionManagement { ... }`) are unwrapped cleanly.
+- Declarative custom settings-plugin DSLs configured via `.android-graph.toml` (`[gradle.settings]`: `include_calls`, `include_tree_calls`, `ignore_dirs`) or repeatable CLI flags (`--settings-include-call`, `--settings-tree-call`, `--settings-ignore-dir`), or `projections` `inputs.settingsIncludeCalls` / `settingsTreeCalls` / `settingsIgnoreDirs`.
+- **Fail-loud unindexed check:** if unowned `build.gradle(.kts)` files remain alongside unhandled custom settings calls or settings plugins, `gradle` emits `DYNAMIC_CONTEXT_MUTATION` (`unindexed_build_scripts`) with `params.unindexed_count` and marks the build incomplete.
 
 ### `build.gradle(.kts)` `dependencies { ... }`
 
 **Project targets:**
-- Type-safe accessors: `projects.<path>` (without a leading root-project name prefix)
+- Type-safe accessors: `projects.<path>` and root-prefixed `projects.<rootProject.name>.<path>` (failing closed as ambiguous on top-level subproject collisions)
 - Literal project references: `project(":module:path")`
+- Gradle Kotlin DSL built-in dependency helpers: `gradleApi()`, `localGroovy()`, `gradleTestKit()` (treated as `org.gradle` external coordinates), and `kotlin("<module>"[, "<version>"])` (`org.jetbrains.kotlin:kotlin-<module>`, including named `module`/`version` and optional `null` version)
 
 **Target wrappers (`TargetRequest`):**
 - `testFixtures(...)` → `TestFixtures`
@@ -88,8 +93,8 @@ This document defines the closed v1 static extraction grammar for `android-graph
 **Secondary bindings, qualifiers, lifecycle hooks, and options:**
 - Secondary bindings: `.bind<T>()`, `.bind(T::class)`, infix `bind T::class`, `.binds(arrayOf(...))`, infix `binds arrayOf(...)`
 - Qualifiers: `named(...)` (string literal, `const val`, enum, or dynamic flagged explicitly), `named<T>()`
-- Lifecycle hooks: dotted `.onClose { ... }` and infix `onClose { ... }` (chained in any order with `bind`/`binds`)
-- Options block: `withOptions { ... }` supporting `named(...)`, `bind<T>()` / `bind(...)`, `binds(...)`, and `createdAtStart()`
+- Lifecycle hooks: dotted `.onClose { ... }` and infix `onClose { ... }` (chained in any order with `bind`/`binds`/`withOptions`)
+- Options block: dotted `.withOptions { ... }` and Koin 4.2 infix `withOptions { ... }` supporting `named(...)`, `qualifier = ...`, `bind<T>()` / `bind(...)`, `binds(...)`, `override = ...`, `createdAtStart()`, and `onClose { ... }`
 
 **Dependency requests inside lambdas:**
 - Typed `get<T>()` and `getOrNull<T>()` emit resolved dependency requests (`is_optional_lookup` set for `getOrNull`).
@@ -144,6 +149,11 @@ Java DI bindings and consumers are not parsed into full binding graphs in v1 and
 - Extracted via `tree-sitter` for `@Database`, `@Entity`, `@Fts3`, `@Fts4`, `@DatabaseView`, `@Dao`, `@Query`, `@Insert`, `@Update`, `@Delete`, `@Upsert`, `@Transaction`, `@RawQuery`, `@ColumnInfo`, `@Ignore`, `@Embedded`, `@Relation`, `@Junction`, `@AutoMigration`, and `AutoMigrationSpec` (`@RenameTable`, `@RenameColumn`, `@DeleteTable`, `@DeleteColumn`).
 - SQL queries inside `@Query` are parsed with `sqlparser` for table access and bind-parameter analysis.
 - Source-only schema reconstruction from `@Entity`/`@Database` without exported JSON is intentionally out of v1 (missing declared schema exports surface `MISSING_ROOM_SCHEMA`).
+- `@Database(version = ...)` resolves integer literals (including `_` digit separators) and unambiguous same-file Kotlin `const val` (top-level, `object`, `companion object`) or Java `static final int` constants; computed or ambiguous references remain unresolved.
+
+### Query JSON Convenience (`blast-radius`)
+
+- `module_blast_radius` items in both CLI JSON (`android-graph query blast-radius --format json`) and MCP responses include an additive human-readable `module_path` (e.g. `":core:ui"`) alongside the canonical semantic `module_id`.
 
 ---
 

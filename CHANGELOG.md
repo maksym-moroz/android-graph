@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- Declarative custom Gradle settings-plugin discovery via `.android-graph.toml` (`[gradle.settings]`: `include_calls`, `include_tree_calls`, `ignore_dirs`), repeatable CLI flags (`--settings-include-call`, `--settings-tree-call`, `--settings-ignore-dir`), and `projections` inputs, paired with fail-loud `unindexed_build_scripts` detection (`DYNAMIC_CONTEXT_MUTATION`).
+- Koin 4.2 infix `withOptions { ... }` support (bindings, qualifiers, `override`, `createdAtStart()`, `onClose`).
+- Room `@Database(version = ...)` resolution for unambiguous same-file Kotlin `const val` and Java `static final int` constants.
+- Additive human-readable `module_path` alongside canonical `module_id` in `blast-radius` JSON outputs (CLI and MCP; `QUERY_SEMANTICS_VERSION` `3` → `4`).
+- Recognition of Gradle Kotlin DSL built-in dependency helpers (`gradleApi()`, `localGroovy()`, `gradleTestKit()`, and `kotlin("<module>"[, "<version>"])`).
+
+### Fixed
+
+- Unwrapped annotated top-level Kotlin blocks (e.g., `@Suppress("UnstableApiUsage") dependencyResolutionManagement { ... }`), loaded included-build parent-relative `../gradle/*.versions.toml` catalogs, and resolved root-prefixed `projects.<rootProject.name>.*` type-safe project accessors while failing closed on top-level subproject collisions (`EXTRACTOR_VERSION` `9` → `10`, `RESOLVER_VERSION` `9` → `10`).
+- Documented `tree-sitter-kotlin-ng = 1.1.0` Kotlin 2.x syntax boundaries in `GRAMMAR.md`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Fixed
@@ -51,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/maksym-moroz/android-graph/releases/tag/v0.1.0

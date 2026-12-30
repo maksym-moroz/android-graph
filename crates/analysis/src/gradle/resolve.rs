@@ -22,13 +22,14 @@ use crate::id::{
 use crate::model::gradle::{
     BuildRole, DepOrigin, DepVersionSpec, GradleCatalogFacts, GradleContextFacts,
     GradleDepEdgeContext, GradleDepProjection, GradleDependencySite, GradleFileFacts,
-    GradleModuleContext, GradlePluginApplySite, GradlePluginSourceFacts, GradleProjections,
+    GradleIncludeSite, GradleModuleContext, GradlePluginApplySite, GradlePluginSourceFacts,
+    GradleProjections,
     GradleRawTargetKind, GradleSettingsFacts, Guard, Origin, PluginApplyStep, ProjectRelationKind,
     SubstitutionProvenance, TargetRequest, VersionConstraintKind,
 };
 use crate::model::manifest::{SourceSetRegistration, SourceSetRegistrationOrigin};
 use crate::provenance::{
-    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, Evidence,
+    Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity, DiagnosticValue, Evidence,
     GlobalDiagnosticKind, Knowledge, ReasonCode, Span,
 };
 use crate::source::{
@@ -125,6 +126,8 @@ struct BuildState {
     /// True if any `include(...)` call contained a dynamic/unresolved expression (e.g.
     /// `include(selectedModule)`), preventing plugin-build indexes from asserting completeness.
     has_unresolved_dynamic_include: bool,
+    has_unhandled_custom_settings_call: bool,
+    settings_plugins: Vec<GradlePluginApplySite>,
     /// Directory mutation epoch counter; incremented whenever an existing module's effective
     /// `projectDir` actually changes.
     dir_epoch: u64,
@@ -332,6 +335,28 @@ impl<'a> GradleResolver<'a> {
         message_key: &str,
         related_node_id: Option<NodeId>,
     ) {
+        self.emit_source_diag_with_params(
+            path,
+            span,
+            severity,
+            reason,
+            message_key,
+            BTreeMap::new(),
+            related_node_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_source_diag_with_params(
+        &mut self,
+        path: &RepoPath,
+        span: Span,
+        severity: DiagnosticSeverity,
+        reason: ReasonCode,
+        message_key: &str,
+        params: BTreeMap<String, DiagnosticValue>,
+        related_node_id: Option<NodeId>,
+    ) {
         let ord = self.next_diag_ord(&format!("{}:{}", reason.as_str(), path.as_str()));
         self.diagnostics.push(Diagnostic {
             id: DiagnosticId::new("gradle", reason.as_str(), path.as_str(), ord),
@@ -339,7 +364,7 @@ impl<'a> GradleResolver<'a> {
             severity,
             reason_code: reason,
             message_key: message_key.to_string(),
-            params: BTreeMap::new(),
+            params,
             location: DiagnosticLocation::Source {
                 path: path.clone(),
                 span,
@@ -414,6 +439,10 @@ impl<'a> GradleResolver<'a> {
         if let Some(root_build) = self.builds.get(&BuildId::root()) {
             self.root_project_name = root_build.root_project_name.clone();
         }
+
+        // 2b. Fail loud when unowned build scripts remain alongside unhandled custom settings DSL
+        // or settings plugins.
+        self.check_unindexed_build_scripts();
 
         // 3. Emit Build, Module, and BuildInclusion nodes & edges (all endpoints guaranteed to exist!).
         self.emit_topology_nodes_and_edges();
@@ -615,6 +644,8 @@ impl<'a> GradleResolver<'a> {
             pending_project_dir_unresolved: BTreeSet::new(),
             pending_build_file_name_unresolved: BTreeSet::new(),
             has_unresolved_dynamic_include: false,
+            has_unhandled_custom_settings_call: false,
+            settings_plugins: settings.settings_plugins.clone(),
             dir_epoch: 0,
             last_dir_change_epoch: BTreeMap::new(),
             dir_trie: BTreeMap::new(),
@@ -687,8 +718,50 @@ impl<'a> GradleResolver<'a> {
             },
         );
 
+        let mut expanded_custom_includes: Vec<GradleIncludeSite> = Vec::new();
+        for call in &settings.custom_include_calls {
+            if self.opts.gradle_settings.include_calls.contains(&call.call_name) {
+                let mut paths = Vec::new();
+                for raw in &call.string_args {
+                    let norm = normalize_gradle_path(raw);
+                    if is_valid_gradle_project_path(&norm, false) && norm != ":" {
+                        paths.push(norm);
+                    }
+                }
+                expanded_custom_includes.push(GradleIncludeSite {
+                    paths,
+                    conditional: call.conditional,
+                    dynamic: call.has_dynamic_arg,
+                    span: call.span,
+                });
+            } else if self
+                .opts
+                .gradle_settings
+                .include_tree_calls
+                .contains(&call.call_name)
+            {
+                let mut paths = Vec::new();
+                for raw in &call.string_args {
+                    paths.extend(self.discover_module_tree_paths(&dir, raw, &settings));
+                }
+                paths.sort();
+                paths.dedup();
+                expanded_custom_includes.push(GradleIncludeSite {
+                    paths,
+                    conditional: call.conditional,
+                    dynamic: call.has_dynamic_arg,
+                    span: call.span,
+                });
+            } else {
+                build.has_unhandled_custom_settings_call = true;
+            }
+        }
+
         let mut ops: Vec<(Span, SettingsOp<'_>)> = Vec::new();
         for inc in &settings.includes {
+            ops.push((inc.span, SettingsOp::Include(inc)));
+        }
+        for inc in &expanded_custom_includes {
             ops.push((inc.span, SettingsOp::Include(inc)));
         }
         for (p, lit, cond, span) in &settings.project_dir_overrides {
@@ -1515,6 +1588,216 @@ impl<'a> GradleResolver<'a> {
                     decl_span: span,
                     applied_plugins: Vec::new(),
                 },
+            );
+        }
+    }
+
+    fn discover_module_tree_paths(
+        &self,
+        build_dir: &RepoPath,
+        raw_root: &str,
+        settings: &GradleSettingsFacts,
+    ) -> Vec<String> {
+        let trimmed = raw_root.trim().trim_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\\') || trimmed.starts_with('/') {
+            return Vec::new();
+        }
+        let Some(tree_root) = join_relative_repo_path(build_dir, trimmed) else {
+            return Vec::new();
+        };
+        let extra_ignores = &self.opts.gradle_settings.ignore_dirs;
+        let default_ignores = ["build", "src", "gradle", "build-logic", "buildSrc"];
+
+        // Never crawl into included builds declared in this settings file.
+        let included_dirs: BTreeSet<String> = settings
+            .build_inclusions
+            .iter()
+            .filter_map(|inc| match inc.target_literal.as_ref()? {
+                DeclaredLiteral::Relative(rel) => {
+                    join_relative_repo_path(build_dir, rel.as_str()).map(|p| p.as_str().to_string())
+                }
+                DeclaredLiteral::InvalidOrAbsolute { .. } => None,
+            })
+            .collect();
+
+        // Collect nested settings.gradle(.kts) directories under tree_root so we never claim
+        // standalone/included builds as submodules.
+        let lower = format!("{}/", tree_root.as_str());
+        let upper = format!("{}0", tree_root.as_str());
+        let nested_settings_dirs: BTreeSet<String> = self
+            .files_by_str
+            .range(lower.clone()..upper.clone())
+            .filter_map(|(p, rp)| {
+                let fname = rp.file_name()?;
+                if fname == "settings.gradle.kts" || fname == "settings.gradle" {
+                    let parent = p.rsplit_once('/').map(|(d, _)| d)?;
+                    Some(parent.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let build_prefix = if build_dir.is_root() {
+            String::new()
+        } else {
+            format!("{}/", build_dir.as_str())
+        };
+
+        let mut discovered = Vec::new();
+        for (p, rp) in self.files_by_str.range(lower..upper) {
+            let Some(fname) = rp.file_name() else {
+                continue;
+            };
+            if fname != "build.gradle.kts" && fname != "build.gradle" {
+                continue;
+            }
+            let Some((mod_dir, _)) = p.rsplit_once('/') else {
+                continue;
+            };
+            let rel_from_build = if build_prefix.is_empty() {
+                mod_dir
+            } else if let Some(rest) = mod_dir.strip_prefix(&build_prefix) {
+                rest
+            } else {
+                continue;
+            };
+            if rel_from_build.is_empty() {
+                continue;
+            }
+            let skip_seg = rel_from_build.split('/').any(|seg| {
+                seg.starts_with('.')
+                    || default_ignores.contains(&seg)
+                    || extra_ignores.contains(seg)
+            });
+            if skip_seg {
+                continue;
+            }
+            let under_nested = included_dirs.iter().chain(nested_settings_dirs.iter()).any(|root| {
+                mod_dir == root.as_str()
+                    || mod_dir
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if under_nested {
+                continue;
+            }
+            let gradle_path = format!(":{}", rel_from_build.replace('/', ":"));
+            if is_valid_gradle_project_path(&gradle_path, false) {
+                discovered.push(gradle_path);
+            }
+        }
+        discovered
+    }
+
+    fn check_unindexed_build_scripts(&mut self) {
+        let mut all_build_dirs: BTreeSet<String> = self
+            .builds
+            .values()
+            .filter(|b| !b.dir.is_root())
+            .map(|b| b.dir.as_str().to_string())
+            .collect();
+        if self.has_build_src() {
+            all_build_dirs.insert("buildSrc".to_string());
+        }
+        let build_ids: Vec<BuildId> = self.builds.keys().cloned().collect();
+        let default_ignores = ["build", "src", "gradle"];
+        let mut to_emit: Vec<(BuildId, RepoPath, usize)> = Vec::new();
+
+        for bid in build_ids {
+            let Some(build) = self.builds.get(&bid) else {
+                continue;
+            };
+            let suspicious = build.has_unhandled_custom_settings_call
+                || (!build.settings_plugins.is_empty()
+                    && (build.modules.len() <= 1 || !build.plugin_inclusions.is_empty()));
+            if !suspicious {
+                continue;
+            }
+            let bdir_str = build.dir.as_str().to_string();
+            let build_prefix = if build.dir.is_root() {
+                String::new()
+            } else {
+                format!("{bdir_str}/")
+            };
+            let owned_dirs: BTreeSet<String> = build
+                .modules
+                .values()
+                .filter_map(|m| m.project_dir.as_ref().map(|p| p.as_str().to_string()))
+                .collect();
+
+            let mut unowned_dirs: BTreeSet<String> = BTreeSet::new();
+            let iter: Box<dyn Iterator<Item = (&String, &RepoPath)>> = if build.dir.is_root() {
+                Box::new(self.files_by_str.iter())
+            } else {
+                let lower = build_prefix.clone();
+                let upper = format!("{bdir_str}0");
+                Box::new(self.files_by_str.range(lower..upper))
+            };
+            for (p, rp) in iter {
+                let Some(fname) = rp.file_name() else {
+                    continue;
+                };
+                if fname != "build.gradle.kts" && fname != "build.gradle" {
+                    continue;
+                }
+                let Some((mod_dir, _)) = p.rsplit_once('/') else {
+                    continue;
+                };
+                if mod_dir == bdir_str || owned_dirs.contains(mod_dir) {
+                    continue;
+                }
+                let rel_from_build = if build_prefix.is_empty() {
+                    mod_dir
+                } else if let Some(rest) = mod_dir.strip_prefix(&build_prefix) {
+                    rest
+                } else {
+                    continue;
+                };
+                if rel_from_build
+                    .split('/')
+                    .any(|seg| {
+                        seg.starts_with('.')
+                            || default_ignores.contains(&seg)
+                            || self.opts.gradle_settings.ignore_dirs.contains(seg)
+                    })
+                {
+                    continue;
+                }
+                let under_other_build = all_build_dirs.iter().any(|other| {
+                    other.as_str() != bdir_str.as_str()
+                        && (mod_dir == other.as_str()
+                            || mod_dir
+                                .strip_prefix(other.as_str())
+                                .is_some_and(|rest| rest.starts_with('/')))
+                });
+                if under_other_build {
+                    continue;
+                }
+                unowned_dirs.insert(mod_dir.to_string());
+            }
+            if !unowned_dirs.is_empty() {
+                to_emit.push((bid, build.settings_path.clone(), unowned_dirs.len()));
+            }
+        }
+
+        for (bid, settings_path, count) in to_emit {
+            if let Some(b) = self.builds.get_mut(&bid) {
+                b.has_unresolved_dynamic_include = true;
+            }
+            let mut params = BTreeMap::new();
+            params.insert(
+                "unindexed_count".to_string(),
+                DiagnosticValue::Int(count as i64),
+            );
+            self.emit_source_diag_with_params(
+                &settings_path,
+                Span::point(1, 1).expect("1:1"),
+                DiagnosticSeverity::Warning,
+                ReasonCode::DynamicContextMutation,
+                "unindexed_build_scripts",
+                params,
+                Some(bid.as_node_id()),
             );
         }
     }
@@ -4535,18 +4818,73 @@ fn classify_accessor_lookup<'b>(
             "ambiguous_project_accessor",
         ));
     }
+    let root_acc_opt = build
+        .root_project_name
+        .as_deref()
+        .filter(|name| is_valid_gradle_accessor_segment(name))
+        .map(gradle_segment_to_camel_case);
+    let root_rest_opt = root_acc_opt
+        .as_deref()
+        .and_then(|root_acc| accessor.strip_prefix(root_acc)?.strip_prefix('.'));
+
     match build.accessor_index.get(accessor) {
-        Some(AccessorEntry::Unique(path)) => Ok(path.as_str()),
+        Some(AccessorEntry::Unique(path)) => {
+            if let Some(rest) = root_rest_opt
+                && (has_acc_prefix_in_map(rest, &build.possible_rename_dest_acc_origins)
+                    || build.accessor_index.contains_key(rest))
+            {
+                return Err((
+                    ReasonCode::AmbiguousBinding,
+                    "ambiguous_accessor",
+                    "ambiguous_project_accessor",
+                ));
+            }
+            if root_acc_opt.as_deref() == Some(accessor) {
+                return Err((
+                    ReasonCode::AmbiguousBinding,
+                    "ambiguous_accessor",
+                    "ambiguous_project_accessor",
+                ));
+            }
+            Ok(path.as_str())
+        }
         Some(AccessorEntry::Ambiguous) => Err((
             ReasonCode::AmbiguousBinding,
             "ambiguous_accessor",
             "ambiguous_project_accessor",
         )),
-        None => Err((
-            ReasonCode::UnresolvedSymbol,
-            "unresolved_accessor",
-            "unresolved_project_accessor",
-        )),
+        None => {
+            if root_acc_opt.as_deref() == Some(accessor) && build.modules.contains_key(":") {
+                return Ok(":");
+            }
+            if let Some(rest) = root_rest_opt {
+                if has_acc_prefix_in_map(rest, &build.possible_rename_dest_acc_origins) {
+                    return Err((
+                        ReasonCode::AmbiguousBinding,
+                        "ambiguous_accessor",
+                        "ambiguous_project_accessor",
+                    ));
+                }
+                return match build.accessor_index.get(rest) {
+                    Some(AccessorEntry::Unique(path)) => Ok(path.as_str()),
+                    Some(AccessorEntry::Ambiguous) => Err((
+                        ReasonCode::AmbiguousBinding,
+                        "ambiguous_accessor",
+                        "ambiguous_project_accessor",
+                    )),
+                    None => Err((
+                        ReasonCode::UnresolvedSymbol,
+                        "unresolved_accessor",
+                        "unresolved_project_accessor",
+                    )),
+                };
+            }
+            Err((
+                ReasonCode::UnresolvedSymbol,
+                "unresolved_accessor",
+                "unresolved_project_accessor",
+            ))
+        }
     }
 }
 

@@ -320,12 +320,26 @@ pub struct GradleCatalogDeclSite {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GradleCustomSettingsCall {
+    pub block_name: Option<String>,
+    pub call_name: String,
+    pub string_args: Vec<String>,
+    pub has_dynamic_arg: bool,
+    pub conditional: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GradleSettingsFacts {
     pub root_project_name: Option<String>,
     pub root_project_name_dynamic: bool,
     pub typesafe_accessors_enabled: bool,
     pub typesafe_accessors_dynamic: bool,
     pub includes: Vec<GradleIncludeSite>,
+    #[serde(default)]
+    pub custom_include_calls: Vec<GradleCustomSettingsCall>,
+    #[serde(default)]
+    pub settings_plugins: Vec<GradlePluginApplySite>,
     pub project_dir_overrides: Vec<(String, Option<DeclaredLiteral>, bool, Span)>,
     pub project_renames: Vec<(String, Option<String>, bool, Span)>,
     pub build_file_name_overrides: Vec<(String, Option<DeclaredLiteral>, bool, Span)>,

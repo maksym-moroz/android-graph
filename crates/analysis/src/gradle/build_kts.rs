@@ -245,6 +245,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -356,6 +357,7 @@ impl<'a> KtsBuildExtractor<'a> {
     }
 
     fn walk_top_level_branch(&mut self, node: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_top_level_call(node, guards, owner_err),
             "assignment" => self.handle_top_level_assignment(node, guards, owner_err),
@@ -376,6 +378,7 @@ impl<'a> KtsBuildExtractor<'a> {
         guards: &[Guard],
         owner_err: bool,
     ) {
+        let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_dependency_call(node, source_set, guards, owner_err),
             "if_expression" => self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -653,6 +656,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -1148,6 +1152,7 @@ impl<'a> KtsBuildExtractor<'a> {
             if !node.is_named() {
                 continue;
             }
+            let node = unwrap_kotlin_expr(node);
             match node.kind() {
                 "if_expression" => {
                     self.handle_if(node, guards, owner_err, |this, n, g, e| {
@@ -2154,6 +2159,43 @@ pub fn parse_kotlin_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTarge
                     );
                 }
 
+                // Gradle Kotlin DSL zero-arg built-in dependency helpers.
+                if is_kotlin_bare(callee)
+                    && lambda_opt.is_none()
+                    && args.is_empty()
+                    && matches!(cname.as_str(), "gradleApi" | "localGroovy" | "gradleTestKit")
+                {
+                    let artifact = match cname.as_str() {
+                        "gradleApi" => "gradle-api",
+                        "localGroovy" => "local-groovy",
+                        _ => "gradle-test-kit",
+                    };
+                    return (
+                        GradleRawTargetKind::ExternalCoord {
+                            group: "org.gradle".to_string(),
+                            artifact: artifact.to_string(),
+                            version: None,
+                        },
+                        outer_request.unwrap_or(TargetRequest::Default),
+                    );
+                }
+
+                // Gradle Kotlin DSL built-in `kotlin("<module>"[, "<version>"])` helper.
+                let is_allowed_kotlin_recv = is_kotlin_bare(callee)
+                    || nav_segs.as_deref().is_some_and(|s| {
+                        matches!(
+                            s,
+                            ["dependencies", "kotlin"] | ["project", "dependencies", "kotlin"]
+                        )
+                    });
+                if cname == "kotlin"
+                    && is_allowed_kotlin_recv
+                    && lambda_opt.is_none()
+                    && let Some(kind) = parse_kotlin_stdlib_dep_helper(&args, source)
+                {
+                    return (kind, outer_request.unwrap_or(TargetRequest::Default));
+                }
+
                 // `project(...)` or `rootProject.project(...)` only — reject `other.project(...)`!
                 let is_root_receiver = nav_segs
                     .as_deref()
@@ -2231,6 +2273,61 @@ pub fn parse_kotlin_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTarge
             }
         }
     }
+}
+
+fn parse_kotlin_stdlib_dep_helper(
+    args: &[(Option<Node<'_>>, Node<'_>)],
+    source: &str,
+) -> Option<GradleRawTargetKind> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let mut module: Option<String> = None;
+    let mut version: Option<Option<String>> = None;
+    for (idx, (name_opt, val)) in args.iter().enumerate() {
+        let key = name_opt.map(|k| node_text(k, source).trim());
+        let v = unwrap_kotlin_expr(*val);
+        match (key, idx) {
+            (Some("module"), _) | (None, 0) => {
+                if module.is_some() {
+                    return None;
+                }
+                match kotlin_string_literal(v, source) {
+                    StringExpr::Literal(m) if !m.is_empty() && !m.contains(':') => {
+                        module = Some(m);
+                    }
+                    _ => return None,
+                }
+            }
+            (Some("version"), _) | (None, 1) => {
+                if version.is_some() {
+                    return None;
+                }
+                if v.kind() == "identifier" && node_text(v, source).trim() == "null" {
+                    version = Some(None);
+                } else {
+                    match kotlin_string_literal(v, source) {
+                        StringExpr::Literal(ver) if !ver.contains(':') => {
+                            version = Some(Some(ver));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    let module = module?;
+    let coord = match version.flatten() {
+        Some(ver) => format!("org.jetbrains.kotlin:kotlin-{module}:{ver}"),
+        None => format!("org.jetbrains.kotlin:kotlin-{module}"),
+    };
+    let (group, artifact, ver) = parse_validated_external_coord(&coord)?;
+    Some(GradleRawTargetKind::ExternalCoord {
+        group,
+        artifact,
+        version: ver,
+    })
 }
 
 fn parse_kotlin_project_args(

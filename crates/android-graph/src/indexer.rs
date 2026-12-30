@@ -87,7 +87,10 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
         std::fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
     }
 
-    let resolution_opts = ResolutionOptions::v1_default();
+    let mut resolution_opts = ResolutionOptions::v1_default();
+    let repo_cfg = crate::config::load_repo_config(&canonical_root_path)?;
+    resolution_opts.gradle_settings = repo_cfg.gradle.settings;
+    resolution_opts.gradle_settings.merge(&opts.gradle_settings);
     let resolution_options_hash = resolution_opts.canonical_hash()?;
 
     let reader = SafeFsReader::open_index(&canonical_root_path, IndexDiscoveryOptions::default())?;
@@ -964,6 +967,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(!s1.was_noop);
@@ -979,6 +983,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(s_noop.was_noop);
@@ -1002,6 +1007,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(!s_manifest.was_noop);
@@ -1047,6 +1053,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(!s_inc.was_noop);
@@ -1058,6 +1065,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_clean),
             full: true,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert_eq!(s_inc.identity.canonical_digest, s_clean.identity.canonical_digest);
@@ -1069,6 +1077,7 @@ object AppModule {
             repo_root: repo,
             db_path: Some(db_inc),
             full: true,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert_eq!(
@@ -1236,6 +1245,7 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         write_file(
@@ -1257,12 +1267,14 @@ object AppModule {
             repo_root: repo.clone(),
             db_path: Some(db_inc.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         run_index(&IndexOptions {
             repo_root: repo.clone(),
             db_path: Some(db_clean.clone()),
             full: true,
+            gradle_settings: Default::default(),
         })
         .unwrap();
 
@@ -1352,14 +1364,14 @@ object AppModule {
             "include(\":app\")\ndependencyResolutionManagement { versionCatalogs { create(\"/private/secret\") { from(files(\"gradle/s.versions.toml\")) } } }\n",
         );
         write_file(&repo, "app/build.gradle.kts", "plugins { id(\"com.android.application\") }\n");
-        let s1 = run_index(&IndexOptions { repo_root: repo.clone(), db_path: Some(db.clone()), full: false }).unwrap();
+        let s1 = run_index(&IndexOptions { repo_root: repo.clone(), db_path: Some(db.clone()), full: false, gradle_settings: Default::default() }).unwrap();
         assert!(!s1.was_noop && s1.identity.write_generation == 1);
         let root = std::fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
         let snap = read_plan_snapshot(&db, &root).unwrap().unwrap();
         let sf = snap.cached_files.get(&RepoPath::new_non_empty("settings.gradle.kts").unwrap()).unwrap();
         let d = sf.file_diagnostics.iter().find(|d| d.message_key == "invalid_or_dynamic_catalog_declaration").unwrap();
         assert_eq!(d.domain, analysis::provenance::DiagnosticScope::File);
-        let s2 = run_index(&IndexOptions { repo_root: repo, db_path: Some(db), full: false }).unwrap();
+        let s2 = run_index(&IndexOptions { repo_root: repo, db_path: Some(db), full: false, gradle_settings: Default::default() }).unwrap();
         assert!(s2.was_noop && s2.identity.write_generation == 1 && s2.reparsed_files == 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

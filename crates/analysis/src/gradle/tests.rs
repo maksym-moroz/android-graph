@@ -8213,3 +8213,299 @@ fn b5_gradle_semantic_ids_survive_plugin_move_bundle_reorder_and_missing_swap() 
     b2.push(parse_file("gradle/libs.versions.toml", ParserKind::Toml, "[libraries]\nla=\"c:a:1\"\nlb=\"c:b:1\"\n[bundles]\nboth=[\"lb\",\"la\"]\n"));
     assert_eq!(dep_ids(&run_resolve(&b1, &inv_from_files(&b1)).0), dep_ids(&run_resolve(&b2, &inv_from_files(&b2)).0));
 }
+
+#[test]
+fn annotated_included_build_settings_loads_parent_version_catalog() {
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\nrootProject.name = \"demo\"\ninclude(\":app\")\n",
+        ),
+        parse_file(
+            "gradle/conventions.versions.toml",
+            ParserKind::Toml,
+            "[plugins]\ndemo_android = { id = \"demo.android\" }\n",
+        ),
+        parse_file(
+            "gradle/libs.versions.toml",
+            ParserKind::Toml,
+            "[libraries]\nagp = \"com.android.tools.build:gradle:8.5.0\"\n",
+        ),
+        parse_file(
+            "build-logic/settings.gradle.kts",
+            ParserKind::GradleKts,
+            "@Suppress(\"UnstableApiUsage\")\ndependencyResolutionManagement {\n  versionCatalogs {\n    create(\"libs\") { from(files(\"../gradle/libs.versions.toml\")) }\n    create(\"conventions\") { from(files(\"../gradle/conventions.versions.toml\")) }\n  }\n}\nrootProject.name = \"build-logic\"\ninclude(\":convention\")\n",
+        ),
+        parse_file(
+            "build-logic/convention/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { `kotlin-dsl` }\ndependencies { compileOnly(libs.agp); compileOnly(gradleApi()) }\ngradlePlugin {\n  plugins {\n    register(\"demoAndroid\") {\n      id = conventions.plugins.demo.android.get().pluginId\n      implementationClass = \"DemoAndroidPlugin\"\n    }\n  }\n}\n",
+        ),
+        parse_file(
+            "build-logic/convention/src/main/kotlin/DemoAndroidPlugin.kt",
+            ParserKind::Kotlin,
+            "class DemoAndroidPlugin : Plugin<Project> { override fun apply(target: Project) {} }\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { id(\"demo.android\") }\n",
+        ),
+    ];
+    let (out, _) = run_resolve(&files, &inv_from_files(&files));
+    for key in [
+        "catalog_unavailable",
+        "unresolved_plugin_registration_id",
+        "ambiguous_visible_plugin",
+        "unresolved_target_expr",
+    ] {
+        assert!(
+            !out.diagnostics.iter().any(|d| d.message_key == key),
+            "unexpected {key} diagnostic: {:?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
+fn root_prefixed_typesafe_project_accessors_resolve_and_fail_closed_on_collision() {
+    let base_files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"sample-app\"\nenableFeaturePreview(\"TYPESAFE_PROJECT_ACCESSORS\")\ninclude(\":app\", \":core:api\")\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  implementation(projects.sampleApp.core.api)\n}\n",
+        ),
+        parse_file("core/api/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let (out, _) = run_resolve(&base_files, &inv_from_files(&base_files));
+    assert!(
+        !out.diagnostics.iter().any(|d| d.message_key == "unresolved_project_accessor"),
+        "expected root-prefixed accessor to resolve: {:?}",
+        out.diagnostics
+    );
+    let app_id = ModuleId::new(&BuildId::root(), ":app").as_node_id();
+    let core_id = ModuleId::new(&BuildId::root(), ":core:api").as_node_id();
+    assert!(
+        out.edges.iter().any(|e| e.kind() == "dep" && e.from_id() == &app_id && e.to_id() == &core_id),
+        "expected dep edge :app -> :core:api"
+    );
+
+    // Collision: a top-level `:sample-app:core:api` subproject shadows the root-prefixed accessor.
+    let mut colliding = base_files;
+    colliding[0] = parse_file(
+        "settings.gradle.kts",
+        ParserKind::GradleKts,
+        "rootProject.name = \"sample-app\"\nenableFeaturePreview(\"TYPESAFE_PROJECT_ACCESSORS\")\ninclude(\":app\", \":core:api\", \":sample-app:core:api\")\n",
+    );
+    colliding.push(parse_file("sample-app/core/api/build.gradle.kts", ParserKind::GradleKts, ""));
+    let (out_c, _) = run_resolve(&colliding, &inv_from_files(&colliding));
+    assert!(
+        out_c.diagnostics.iter().any(|d| d.message_key == "ambiguous_project_accessor"),
+        "expected collision to fail closed as ambiguous: {:?}",
+        out_c.diagnostics
+    );
+}
+
+#[test]
+fn gradle_kotlin_dsl_builtin_dependency_calls_do_not_emit_unresolved() {
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":app\", \":plugin\")\n",
+        ),
+        parse_file(
+            "build-logic/settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"build-logic\"\ninclude(\":convention\")\n",
+        ),
+        parse_file(
+            "build-logic/convention/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { `kotlin-dsl` }\ngradlePlugin { plugins { register(\"demo\") { id = \"demo.convention\"; implementationClass = \"DemoPlugin\" } } }\n",
+        ),
+        parse_file(
+            "build-logic/convention/src/main/kotlin/DemoPlugin.kt",
+            ParserKind::Kotlin,
+            "import org.gradle.api.Plugin\nimport org.gradle.api.Project\nimport org.gradle.kotlin.dsl.dependencies\nimport org.gradle.kotlin.dsl.kotlin\nclass DemoPlugin : Plugin<Project> {\n  override fun apply(target: Project) {\n    with(target) {\n      dependencies {\n        testImplementation(kotlin(\"test\"))\n      }\n    }\n  }\n}\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { id(\"demo.convention\") }\ndependencies {\n  implementation(kotlin(\"stdlib\", \"2.1.0\"))\n  implementation(kotlin(module = \"reflect\", version = \"2.1.0\"))\n  testImplementation(kotlin(\"test\", null))\n}\n",
+        ),
+        parse_file(
+            "plugin/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  compileOnly(gradleApi())\n  compileOnly(localGroovy())\n  testImplementation(gradleTestKit())\n}\n",
+        ),
+    ];
+    let (out, _) = run_resolve(&files, &inv_from_files(&files));
+    assert!(
+        !out.diagnostics.iter().any(|d| d.message_key == "unresolved_target_expr"),
+        "unexpected unresolved_target_expr: {:?}",
+        out.diagnostics
+    );
+
+    use crate::model::gradle::GradleRawTargetKind;
+    let app_deps = &files[4]
+        .facts
+        .gradle
+        .as_ref()
+        .unwrap()
+        .build_file
+        .as_ref()
+        .unwrap()
+        .dependencies;
+    assert_eq!(
+        app_deps
+            .iter()
+            .map(|d| d.target_kind.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-stdlib".to_string(),
+                version: Some("2.1.0".to_string()),
+            },
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-reflect".to_string(),
+                version: Some("2.1.0".to_string()),
+            },
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-test".to_string(),
+                version: None,
+            },
+        ]
+    );
+    let plugin_deps = files[3]
+        .facts
+        .gradle
+        .as_ref()
+        .unwrap()
+        .plugin_source
+        .as_ref()
+        .unwrap()
+        .dependencies
+        .iter()
+        .map(|d| d.target_kind.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        plugin_deps,
+        vec![GradleRawTargetKind::ExternalCoord {
+            group: "org.jetbrains.kotlin".to_string(),
+            artifact: "kotlin-test".to_string(),
+            version: None,
+        }]
+    );
+
+    // Fail closed on dynamic/empty/colon/unknown-named `kotlin(...)` calls.
+    let bad_files = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":bad\")\n"),
+        parse_file(
+            "bad/build.gradle.kts",
+            ParserKind::GradleKts,
+            "val dynVar = \"test\"\ndependencies {\n  testImplementation(kotlin(dynVar))\n  testImplementation(kotlin(\"\"))\n  testImplementation(kotlin(\"test:1.0\"))\n  testImplementation(kotlin(\"test\", \"\"))\n  testImplementation(kotlin(other = \"test\"))\n}\n",
+        ),
+    ];
+    let (bad_out, _) = run_resolve(&bad_files, &inv_from_files(&bad_files));
+    let bad_count = bad_out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "unresolved_target_expr")
+        .count();
+    assert_eq!(
+        bad_count, 5,
+        "expected all 5 invalid kotlin(...) calls to emit unresolved_target_expr: {:?}",
+        bad_out.diagnostics
+    );
+}
+
+#[test]
+fn custom_settings_plugin_fails_loud_until_configured_and_respects_ignore_dirs() {
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\nplugins { id(\"demo.settings\") }\nrootProject.name = \"demo\"\ndemoSettings {\n  includeModules(\"app\", \"data\")\n  includeModuleTrees(\"feature\", \"core\")\n}\n",
+        ),
+        parse_file(
+            "build-logic/settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"build-logic\"\ninclude(\":settings\")\n",
+        ),
+        parse_file("build-logic/settings/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("app/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(project(\":feature:home\")) }\n"),
+        parse_file("data/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("feature/home/build.gradle.kts", ParserKind::GradleKts, "dependencies { implementation(project(\":core:ui\")) }\n"),
+        parse_file("feature/screenshots/sample/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("core/ui/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let inv = inv_from_files(&files);
+
+    // 1. Unconfigured -> MUST fail loud with unindexed_build_scripts.
+    let (out_unconf, _) = crate::gradle::resolve(
+        [0u8; 32],
+        &files
+            .iter()
+            .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+            .collect::<Vec<_>>(),
+        &inv,
+        &ResolutionOptions::v1_default(),
+    );
+    assert!(
+        out_unconf
+            .diagnostics
+            .iter()
+            .any(|d| d.message_key == "unindexed_build_scripts"),
+        "expected unindexed_build_scripts when unconfigured: {:?}",
+        out_unconf.diagnostics
+    );
+
+    // 2. Configured -> discovers all declared modules, skips ignored screenshots & build-logic.
+    let mut opts = ResolutionOptions::v1_default();
+    opts.gradle_settings.include_calls.insert("includeModules".to_string());
+    opts.gradle_settings
+        .include_tree_calls
+        .insert("includeModuleTrees".to_string());
+    opts.gradle_settings.ignore_dirs.insert("screenshots".to_string());
+
+    let (out_conf, _) = crate::gradle::resolve(
+        [0u8; 32],
+        &files
+            .iter()
+            .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+            .collect::<Vec<_>>(),
+        &inv,
+        &opts,
+    );
+    assert!(
+        !out_conf
+            .diagnostics
+            .iter()
+            .any(|d| d.message_key == "unindexed_build_scripts"),
+        "unexpected unindexed_build_scripts when configured: {:?}",
+        out_conf.diagnostics
+    );
+    let mod_labels: BTreeSet<&str> = out_conf
+        .nodes
+        .iter()
+        .filter(|n| n.kind() == "module")
+        .map(|n| n.label())
+        .collect();
+    for expected in [":", ":app", ":data", ":feature:home", ":core:ui"] {
+        assert!(mod_labels.contains(expected), "missing {expected} in {mod_labels:?}");
+    }
+    assert!(
+        !mod_labels.iter().any(|l| l.contains("screenshots")),
+        "ignored screenshots dir leaked into modules: {mod_labels:?}"
+    );
+}

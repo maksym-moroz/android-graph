@@ -68,6 +68,7 @@ fn default_opts(extractor: ExtractorKind) -> ProjectionsEmitOptions {
         projections_stdin: true,
         repo_root: None,
         out_path: None,
+        gradle_settings: Default::default(),
     }
 }
 
@@ -1628,4 +1629,116 @@ fn b8_manifest_duplicate_app_fails_and_source_set_uncertainty_forwarded() {
         unres.iter().any(|u| u["code"] == "UNRESOLVED_SOURCE_SET_CONFIG"),
         "expected UNRESOLVED_SOURCE_SET_CONFIG in {unres:?}"
     );
+}
+
+#[test]
+fn strict_gradle_rejects_unindexed_custom_settings_and_succeeds_when_configured() {
+    let tmp = TempDir::new("custom-settings-strict");
+    tmp.write(
+        "settings.gradle.kts",
+        "plugins { id(\"demo.settings\") }\ndemoSettings { includeModules(\"app\", \"core\") }\n",
+    );
+    tmp.write(
+        "app/build.gradle.kts",
+        "dependencies { implementation(project(\":core\")) }\n",
+    );
+    tmp.write("core/build.gradle.kts", "");
+    let files = write_files_list(
+        &tmp,
+        "_files.json",
+        &["settings.gradle.kts", "app/build.gradle.kts", "core/build.gradle.kts"],
+    );
+
+    // Unconfigured strict must fail loud on unindexed_build_scripts.
+    let unconf_ctx = ProjectionsContext::from_request(
+        make_request(
+            tmp.path(),
+            &files,
+            "",
+            None,
+            None,
+            json!({"completeness": "strict"}),
+            None,
+        ),
+        &default_opts(ExtractorKind::Modules),
+    )
+    .unwrap();
+    let repo_unconf = unconf_ctx.extract_repository().unwrap();
+    assert!(
+        gradle::emit(&unconf_ctx, &repo_unconf).is_err(),
+        "strict projections must fail on unindexed_build_scripts"
+    );
+
+    // Configured via inputs.settingsIncludeCalls must pass strict and emit both modules.
+    let conf_ctx = ProjectionsContext::from_request(
+        make_request(
+            tmp.path(),
+            &files,
+            "",
+            None,
+            None,
+            json!({
+                "completeness": "strict",
+                "settingsIncludeCalls": ["includeModules"]
+            }),
+            None,
+        ),
+        &default_opts(ExtractorKind::Modules),
+    )
+    .unwrap();
+    let repo_conf = conf_ctx.extract_repository().unwrap();
+    let ext = gradle::emit(&conf_ctx, &repo_conf).unwrap();
+    let labels: Vec<&str> = ext
+        .entities
+        .iter()
+        .filter(|e| e.kind == "module")
+        .map(|e| e.label.as_str())
+        .collect();
+    assert!(labels.contains(&":app") && labels.contains(&":core"), "got {labels:?}");
+}
+
+#[test]
+fn android_graph_toml_change_triggers_rebuild_via_resolution_options_hash() {
+    let tmp = TempDir::new("config-invalidation");
+    tmp.write(
+        "settings.gradle.kts",
+        "plugins { id(\"demo.settings\") }\ndemoSettings { includeModules(\"app\", \"core\") }\n",
+    );
+    tmp.write("app/build.gradle.kts", "");
+    tmp.write("core/build.gradle.kts", "");
+    let db = tmp.path().join("idx.db");
+
+    let s1 = crate::indexer::run_index(&crate::types::IndexOptions {
+        repo_root: tmp.path().to_path_buf(),
+        db_path: Some(db.clone()),
+        full: false,
+        gradle_settings: Default::default(),
+    })
+    .unwrap();
+    assert!(!s1.was_noop);
+    let mods1 = s1
+        .node_counts_by_domain
+        .get(&analysis::contracts::DomainKind::Gradle)
+        .copied()
+        .unwrap_or(0);
+
+    // Adding .android-graph.toml changes resolution_options_hash and discovers both modules.
+    tmp.write(
+        ".android-graph.toml",
+        "[gradle.settings]\ninclude_calls = [\"includeModules\"]\n",
+    );
+    let s2 = crate::indexer::run_index(&crate::types::IndexOptions {
+        repo_root: tmp.path().to_path_buf(),
+        db_path: Some(db),
+        full: false,
+        gradle_settings: Default::default(),
+    })
+    .unwrap();
+    assert!(!s2.was_noop, "config change must invalidate snapshot");
+    let mods2 = s2
+        .node_counts_by_domain
+        .get(&analysis::contracts::DomainKind::Gradle)
+        .copied()
+        .unwrap_or(0);
+    assert!(mods2 > mods1, "expected more gradle nodes after config: {mods2} vs {mods1}");
 }

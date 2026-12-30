@@ -785,7 +785,7 @@ pub fn kotlin_string_literal(node: Node<'_>, source: &str) -> StringExpr {
     }
 }
 
-/// Strips outer parentheses / single-expression wrappers around a Kotlin expression node.
+/// Strips outer parentheses / annotated-expression wrappers around a Kotlin expression node.
 pub fn unwrap_kotlin_expr(mut node: Node<'_>) -> Node<'_> {
     loop {
         if node.kind() == "parenthesized_expression"
@@ -794,6 +794,17 @@ pub fn unwrap_kotlin_expr(mut node: Node<'_>) -> Node<'_> {
         {
             node = inner;
             continue;
+        }
+        if node.kind() == "annotated_expression" {
+            let mut cursor = node.walk();
+            let inner_opt = node
+                .children(&mut cursor)
+                .filter(|ch| ch.is_named() && ch.kind() != "annotation")
+                .last();
+            if let Some(inner) = inner_opt {
+                node = inner;
+                continue;
+            }
         }
         break;
     }

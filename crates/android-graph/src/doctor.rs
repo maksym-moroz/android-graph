@@ -330,6 +330,7 @@ mod tests {
             repo_root: Some(dir.join("does-not-exist")),
             db_path: Some(db.clone()),
             verify: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(!missing.ok);
@@ -339,6 +340,7 @@ mod tests {
             repo_root: Some(repo.clone()),
             db_path: Some(db.clone()),
             verify: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(unindexed.ok);
@@ -358,12 +360,14 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         let fresh = run_doctor(&DoctorOptions {
             repo_root: Some(repo.clone()),
             db_path: Some(db.clone()),
             verify: true,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(fresh.ok);
@@ -380,6 +384,7 @@ mod tests {
             repo_root: Some(repo),
             db_path: Some(db),
             verify: true,
+            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(stale.ok);

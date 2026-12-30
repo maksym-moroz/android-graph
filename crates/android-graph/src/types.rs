@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use analysis::contracts::GradleSettingsConfig;
 use serde::{Deserialize, Serialize};
 use store::StoreError;
 use store::query::QueryError;
@@ -32,6 +33,7 @@ pub struct IndexOptions {
     pub repo_root: PathBuf,
     pub db_path: Option<PathBuf>,
     pub full: bool,
+    pub gradle_settings: GradleSettingsConfig,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +93,7 @@ pub struct DoctorOptions {
     pub repo_root: Option<PathBuf>,
     pub db_path: Option<PathBuf>,
     pub verify: bool,
+    pub gradle_settings: GradleSettingsConfig,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -118,6 +121,7 @@ pub struct ProjectionsEmitOptions {
     pub projections_stdin: bool,
     pub repo_root: Option<PathBuf>,
     pub out_path: Option<PathBuf>,
+    pub gradle_settings: GradleSettingsConfig,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -3223,3 +3223,59 @@ fn b5_dagger_map_provider_request_id_uses_normalized_role() {
     assert!(m1["provider"].starts_with("provider") && m1["provider"].ends_with("/0"));
     assert_eq!(m1, m2);
 }
+
+#[test]
+fn koin_infix_with_options_extracts_bindings_qualifier_and_on_close() {
+    let f = parse_kt(
+        "feature/src/main/kotlin/com/example/Mod.kt",
+        r#"package com.example
+import org.koin.core.module.dsl.withOptions
+import org.koin.core.qualifier.named
+import org.koin.dsl.module
+
+interface Foo
+interface Bar
+class FooImpl : Foo, Bar
+
+val mod = module {
+    single { FooImpl() } withOptions {
+        bind<Foo>()
+        bind<Bar>()
+        qualifier = named("q")
+        createdAtStart()
+        onClose { it?.toString() }
+    }
+    single { FooImpl() } withOptions {
+        bind<Foo>()
+    } onClose { it?.toString() }
+}
+"#,
+    );
+    let out = resolve_files(&[f], &GradleContextFacts::empty());
+    assert!(
+        !out.diagnostics.iter().any(|d| d.message_key == "koin_custom_dsl"),
+        "unexpected koin_custom_dsl diagnostics: {:?}",
+        out.diagnostics
+    );
+    let proj = di_proj(&out);
+    assert_eq!(proj.bindings.len(), 2);
+    let first_exposed: Vec<&str> = proj
+        .exposes
+        .iter()
+        .filter(|e| e.reg_id == proj.bindings[0].node_id)
+        .map(|e| e.declared_type.as_str())
+        .collect();
+    assert!(
+        first_exposed.contains(&"FooImpl")
+            && first_exposed.contains(&"Foo")
+            && first_exposed.contains(&"Bar"),
+        "expected FooImpl, Foo, Bar in {first_exposed:?}"
+    );
+    let first_qual = proj
+        .exposes
+        .iter()
+        .find(|e| e.reg_id == proj.bindings[0].node_id)
+        .map(|e| e.qualifier_key.as_str())
+        .unwrap();
+    assert_eq!(first_qual, "known:Named:1:q");
+}

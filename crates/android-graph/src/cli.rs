@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use analysis::contracts::PROJECTIONS_CONTRACT_VERSION;
+use analysis::contracts::{GradleSettingsConfig, PROJECTIONS_CONTRACT_VERSION};
 use analysis::id::{IdError, ManifestComponentId, RoomHistoryId};
 use analysis::model::di::BindingFamily;
 use analysis::model::manifest::ManifestComponentKind;
@@ -60,6 +60,30 @@ pub enum Commands {
     Doctor(DoctorArgs),
 }
 
+/// Repeatable CLI overrides for custom Gradle settings-plugin module discovery DSLs.
+#[derive(Clone, Debug, Default, Args)]
+pub struct GradleSettingsArgs {
+    /// Custom settings DSL call name whose string-literal args declare module paths (repeatable).
+    #[arg(long = "settings-include-call")]
+    pub settings_include_calls: Vec<String>,
+    /// Custom settings DSL call name whose string-literal args name directory roots to scan (repeatable).
+    #[arg(long = "settings-tree-call")]
+    pub settings_tree_calls: Vec<String>,
+    /// Extra directory name to skip during custom tree discovery and unindexed checks (repeatable).
+    #[arg(long = "settings-ignore-dir")]
+    pub settings_ignore_dirs: Vec<String>,
+}
+
+impl GradleSettingsArgs {
+    pub fn to_config(&self) -> GradleSettingsConfig {
+        GradleSettingsConfig {
+            include_calls: self.settings_include_calls.iter().cloned().collect(),
+            include_tree_calls: self.settings_tree_calls.iter().cloned().collect(),
+            ignore_dirs: self.settings_ignore_dirs.iter().cloned().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct IndexArgs {
     /// Path to the Android repository/project root.
@@ -74,6 +98,8 @@ pub struct IndexArgs {
     /// Output format (deterministic text default; never sniffs TTY).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+    #[command(flatten)]
+    pub gradle_settings: GradleSettingsArgs,
 }
 
 impl IndexArgs {
@@ -82,6 +108,7 @@ impl IndexArgs {
             repo_root: self.repo.clone(),
             db_path: self.db.clone(),
             full: self.full,
+            gradle_settings: self.gradle_settings.to_config(),
         }
     }
 }
@@ -592,6 +619,8 @@ pub struct ProjectionsEmitArgs {
     /// Output file path for standalone `--repo` mode.
     #[arg(long, requires = "repo", conflicts_with = "projections_stdin")]
     pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub gradle_settings: GradleSettingsArgs,
 }
 
 impl ProjectionsEmitArgs {
@@ -622,6 +651,7 @@ impl ProjectionsEmitArgs {
             projections_stdin: self.projections_stdin,
             repo_root: self.repo.clone(),
             out_path: self.out.clone(),
+            gradle_settings: self.gradle_settings.to_config(),
         })
     }
 }
@@ -671,6 +701,8 @@ pub struct DoctorArgs {
     /// Output format (deterministic text default; never sniffs TTY).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+    #[command(flatten)]
+    pub gradle_settings: GradleSettingsArgs,
 }
 
 impl DoctorArgs {
@@ -679,6 +711,7 @@ impl DoctorArgs {
             repo_root: self.repo.clone(),
             db_path: self.db.clone(),
             verify: self.verify,
+            gradle_settings: self.gradle_settings.to_config(),
         }
     }
 }

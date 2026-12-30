@@ -56,6 +56,7 @@ mod tests {
             repo_root: repo.clone(),
             db_path: Some(base_db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
 
@@ -83,6 +84,7 @@ mod tests {
             repo_root: repo,
             db_path: Some(head_db.clone()),
             full: false,
+            gradle_settings: Default::default(),
         })
         .unwrap();
 

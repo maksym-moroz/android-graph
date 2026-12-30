@@ -619,6 +619,7 @@ fn exec_module_blast_radius(
             let item = &k.item;
             json!({
                 "module_id": item.module_id,
+                "module_path": item.module_path,
                 "component_kind": item.component_kind,
                 "variant_scope": item.variant_scope,
                 "bucket": item.bucket,

@@ -178,6 +178,7 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
         grammar: syntax.grammar(),
         package: String::new(),
         imports: ImportTable::default(),
+        local_int_consts: BTreeMap::new(),
         local_types: BTreeSet::new(),
         local_annotation_names: BTreeSet::new(),
         type_fields: BTreeMap::new(),
@@ -764,6 +765,7 @@ struct ExtractCtx<'a> {
     imports: ImportTable,
     local_types: BTreeSet<String>,
     local_annotation_names: BTreeSet<String>,
+    local_int_consts: BTreeMap<String, Option<i32>>,
     type_fields: BTreeMap<String, Vec<String>>,
     unresolved_field_types: BTreeSet<String>,
     databases: Vec<RoomDatabaseSourceFact>,
@@ -812,17 +814,144 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
+    fn record_int_const(&mut self, key: String, val: Option<i32>) {
+        self.local_int_consts
+            .entry(key)
+            .and_modify(|existing| {
+                if *existing != val {
+                    *existing = None;
+                }
+            })
+            .or_insert(val);
+    }
+
+    fn record_kotlin_const_property(&mut self, prop: Node<'_>, owners: &[String]) {
+        let mut cursor = prop.walk();
+        let mut has_const = false;
+        let mut has_val = false;
+        let mut name: Option<String> = None;
+        let mut rhs_node: Option<Node<'_>> = None;
+        let mut saw_eq = false;
+        for ch in prop.children(&mut cursor) {
+            match ch.kind() {
+                "modifiers" => {
+                    let mtext = self.text(ch);
+                    if mtext.split_whitespace().any(|t| t == "const") {
+                        has_const = true;
+                    }
+                }
+                "val" => has_val = true,
+                "binding_pattern_kind" => {
+                    if self.text(ch).trim() == "val" {
+                        has_val = true;
+                    }
+                }
+                "variable_declaration" => {
+                    if let Some(id_node) = child_of_kind(ch, "identifier")
+                        .or_else(|| child_of_kind(ch, "simple_identifier"))
+                    {
+                        name = Some(self.text(id_node).trim().to_string());
+                    }
+                }
+                "=" => saw_eq = true,
+                _ if saw_eq && ch.is_named() => {
+                    rhs_node = Some(ch);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !has_const || !has_val {
+            return;
+        }
+        let Some(const_name) = name.filter(|n| !n.is_empty()) else {
+            return;
+        };
+        let val = rhs_node.and_then(|n| parse_const_int_literal(self.text(n)));
+        self.record_int_const(const_name.clone(), val);
+        if !owners.is_empty() {
+            self.record_int_const(format!("{}.{}", owners.join("."), const_name), val);
+            if let Some(last) = owners.last()
+                && last == "Companion"
+                && owners.len() >= 2
+            {
+                self.record_int_const(
+                    format!("{}.{}", owners[..owners.len() - 1].join("."), const_name),
+                    val,
+                );
+            }
+        }
+    }
+
+    fn record_java_const_field(&mut self, field: Node<'_>, owners: &[String]) {
+        let mut has_static = false;
+        let mut has_final = false;
+        let mut is_int = false;
+        let mut cursor = field.walk();
+        let children: Vec<Node<'_>> = field.children(&mut cursor).collect();
+        for ch in &children {
+            match ch.kind() {
+                "modifiers" => {
+                    let toks: Vec<&str> = self.text(*ch).split_whitespace().collect();
+                    has_static = toks.contains(&"static");
+                    has_final = toks.contains(&"final");
+                }
+                "integral_type" => {
+                    is_int = self.text(*ch).trim() == "int";
+                }
+                _ => {}
+            }
+        }
+        if !has_static || !has_final || !is_int {
+            return;
+        }
+        for ch in children {
+            if ch.kind() == "variable_declarator" {
+                let Some(id_node) = child_of_kind(ch, "identifier") else {
+                    continue;
+                };
+                let const_name = self.text(id_node).trim().to_string();
+                let mut vc = ch.walk();
+                let mut saw_eq = false;
+                let mut rhs = None;
+                for vch in ch.children(&mut vc) {
+                    if vch.kind() == "=" {
+                        saw_eq = true;
+                    } else if saw_eq && vch.is_named() {
+                        rhs = Some(vch);
+                        break;
+                    }
+                }
+                let val = rhs.and_then(|n| parse_const_int_literal(self.text(n)));
+                self.record_int_const(const_name.clone(), val);
+                if !owners.is_empty() {
+                    self.record_int_const(format!("{}.{}", owners.join("."), const_name), val);
+                }
+            }
+        }
+    }
+
     fn collect_local_declarations(&mut self, root_parent: Node<'_>) {
-        let mut stack = vec![root_parent];
-        while let Some(parent) = stack.pop() {
+        let mut stack: Vec<(Node<'_>, Vec<String>)> = vec![(root_parent, Vec::new())];
+        while let Some((parent, owners)) = stack.pop() {
             let mut cursor = parent.walk();
             let children: Vec<Node<'_>> = parent.children(&mut cursor).collect();
             for child in children.into_iter().rev() {
                 match child.kind() {
+                    "class_member_declaration" => {
+                        stack.push((child, owners.clone()));
+                    }
+                    "property_declaration" => {
+                        self.record_kotlin_const_property(child, &owners);
+                    }
+                    "field_declaration" => {
+                        self.record_java_const_field(child, &owners);
+                    }
                     "class_declaration"
                     | "object_declaration"
                     | "interface_declaration"
                     | "annotation_type_declaration" => {
+                        let mut next_owners = owners.clone();
                         if let Some(name_node) = find_type_name(child) {
                             let name = self.text(name_node).trim().to_string();
                             if !name.is_empty() {
@@ -830,19 +959,26 @@ impl<'a> ExtractCtx<'a> {
                                 let is_ann = child.kind() == "annotation_type_declaration"
                                     || has_annotation_modifier(child, self.source);
                                 if is_ann {
-                                    self.local_annotation_names.insert(name);
+                                    self.local_annotation_names.insert(name.clone());
                                 }
+                                next_owners.push(name);
                             }
                         }
                         if let Some(body) = child_of_kind(child, "class_body")
                             .or_else(|| child_of_kind(child, "interface_body"))
                         {
-                            stack.push(body);
+                            stack.push((body, next_owners));
                         }
                     }
                     "companion_object" => {
+                        let mut next_owners = owners.clone();
+                        let comp_name = find_type_name(child)
+                            .map(|n| self.text(n).trim().to_string())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "Companion".to_string());
+                        next_owners.push(comp_name);
                         if let Some(body) = child_of_kind(child, "class_body") {
-                            stack.push(body);
+                            stack.push((body, next_owners));
                         }
                     }
                     _ => {}
@@ -1145,7 +1281,8 @@ impl<'a> ExtractCtx<'a> {
         ann: &ParsedAnnotation,
         type_params: &BTreeSet<String>,
     ) {
-        let version = find_arg_value(ann, "version").and_then(|v| v.trim().parse::<i32>().ok());
+        let version = find_arg_value(ann, "version")
+            .and_then(|v| resolve_db_version(&v, &self.local_int_consts));
         let export_schema = find_arg_value(ann, "exportSchema").and_then(|v| match v.trim() {
             "true" => Some(true),
             "false" => Some(false),
@@ -2535,4 +2672,28 @@ fn extract_clean_package_name(node: Node<'_>, source: &str) -> Option<String> {
     } else {
         Some(segments.join("."))
     }
+}
+
+fn parse_const_int_literal(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let cleaned = s.replace('_', "");
+    cleaned.parse::<i32>().ok()
+}
+
+fn resolve_db_version(raw: &str, consts: &BTreeMap<String, Option<i32>>) -> Option<i32> {
+    if let Some(v) = parse_const_int_literal(raw) {
+        return Some(v);
+    }
+    consts.get(raw.trim()).copied().flatten()
 }
