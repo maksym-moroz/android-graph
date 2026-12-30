@@ -11,8 +11,8 @@ use super::aggregation::{
 use super::index::{ConstLookupCtx, FileOwnership, RepositoryIndex, owner_rel_from_symbol};
 use super::lookup::{
     Lookup, build_koin_registry_key, is_builtin_hilt_qualifier_fqcn, is_nullable_type_or_alias,
-    is_visible_ann, resolve_classifier, resolve_map_key_type, resolve_wrapper_fqcn,
-    specialize_primitive_array_lookup, visible_map_key_unwrap,
+    is_proven_non_di_annotation, is_visible_ann, resolve_classifier, resolve_map_key_type,
+    resolve_wrapper_fqcn, specialize_primitive_array_lookup, visible_map_key_unwrap,
 };
 use super::{GraphAccumulator, combine_knowledge};
 use crate::contracts::ResolutionOptions;
@@ -618,7 +618,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 },
             },
             BindingFamily::Koin => DiBindingVariant::Koin {
-                koin_scope: koin_scope.clone().unwrap_or(KoinScope::Root),
+                koin_scope: koin_scope.unwrap_or(KoinScope::Root),
                 source_order: b.source_order,
                 declared_override: match b.declared_override_raw {
                     Some(true) => KoinDeclaredOverride::ExplicitTrue,
@@ -662,7 +662,13 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             } else if is_map_key && let Some(ref fq) = fq_opt {
                 map_key_fqcn_opt = Some(fq.clone());
                 map_key_info = Some(format!("{fq}({})", ann.args.join(",")));
-            } else if !is_qual && !is_scope && !is_map_key {
+            } else if !is_qual
+                && !is_scope
+                && !is_map_key
+                && !fq_opt
+                    .as_ref()
+                    .is_some_and(|fq| is_proven_non_di_annotation(sym, fq, &self.owner.source_set))
+            {
                 has_unresolved_ann = true;
             }
         }
@@ -724,7 +730,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             DiBindingProjection {
                 node_id: reg_id.clone(),
                 variant,
-                owner: binding_owner.clone(),
+                owner: binding_owner,
                 gradle_project_id: self.owner.module_id.clone(),
                 build_id: self.owner.build_id.clone(),
                 source_set: self.owner.source_set.clone(),
@@ -837,7 +843,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 (
                     res_alias_q.knowledge,
                     res_alias_q.reason_code,
-                    res_alias_q.reason_detail.clone(),
+                    res_alias_q.reason_detail,
                 ),
             );
             let target_svc_id = self.graph.record_service(
@@ -1311,7 +1317,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
 
         let req_assessment = combine_knowledge(
             (res_t.knowledge, res_t.reason_code, res_t.reason_detail.clone()),
-            (res_q.knowledge, res_q.reason_code, res_q.reason_detail.clone()),
+            (res_q.knowledge, res_q.reason_code, res_q.reason_detail),
         );
         let req_ev = Evidence {
             path: self.path.clone(),

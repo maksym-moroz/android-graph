@@ -1,4 +1,4 @@
-//! Snapshot DB-to-DB diff orchestrator (Wave 2C #1).
+//! Snapshot DB-to-DB diff orchestrator.
 
 use store::diff::{SnapshotDiffOptions, SnapshotDiffReport, diff_snapshots};
 

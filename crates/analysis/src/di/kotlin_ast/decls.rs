@@ -11,7 +11,7 @@ use super::{
     extract_simple_string_literal, first_child_of_kind, has_modifier, hash_const_string,
     is_kotlin_comment, is_safe_kotlin_ident, property_initializer, property_name,
 };
-use crate::di::types::{node_span, node_text};
+use crate::di::types::{is_known_non_di_annotation, node_span, node_text};
 use crate::model::di::{
     DiConstFact, DiEnumDeclFact, DiJavaSignals, DiMetaAnnotationDecl, DiMetaAnnotationKind,
     DiRawAnnotation, DiRawImport, DiTypeAliasFact, DiTypeDecl, DiTypeDeclKind,
@@ -325,16 +325,20 @@ pub(in crate::di) fn extract_file_declarations(
                         } else {
                             DiTypeDeclKind::Class
                         };
+                        let mut anns = extra_anns;
+                        anns.extend(extract_annotations(syntax, node, source));
+                        let has_only_non_di_annotations = is_annotation
+                            && anns.iter().all(|a| {
+                                is_known_non_di_annotation(annotation_short_name(&a.name))
+                            });
                         type_decls.push(DiTypeDecl {
                             fqcn: fqcn.clone(),
                             rel_name: rel_name.clone(),
                             kind,
                             jvm_binary_name,
                             span,
+                            has_only_non_di_annotations,
                         });
-
-                        let mut anns = extra_anns;
-                        anns.extend(extract_annotations(syntax, node, source));
                         if is_annotation {
                             record_meta_annotation_decls(
                                 imports,
@@ -391,6 +395,7 @@ pub(in crate::di) fn extract_file_declarations(
                                 kind: DiTypeDeclKind::Object,
                                 jvm_binary_name,
                                 span,
+                                has_only_non_di_annotations: false,
                             });
                             if let Some(body) = first_child_of_kind(node, "class_body") {
                                 stack.push(DeclWork::ExitScope {
@@ -482,12 +487,16 @@ pub(in crate::di) fn extract_file_declarations(
                                 }
                                 _ => (rel_name.clone(), rel_jvm),
                             };
+                            let has_only_non_di_annotations = anns.iter().all(|a| {
+                                is_known_non_di_annotation(annotation_short_name(&a.name))
+                            });
                             type_decls.push(DiTypeDecl {
                                 fqcn: fqcn.clone(),
                                 rel_name: rel_name.clone(),
                                 kind: DiTypeDeclKind::Annotation,
                                 jvm_binary_name,
                                 span,
+                                has_only_non_di_annotations,
                             });
                             record_meta_annotation_decls(
                                 imports,
@@ -522,6 +531,7 @@ pub(in crate::di) fn extract_file_declarations(
                                 kind,
                                 jvm_binary_name,
                                 span,
+                                has_only_non_di_annotations: false,
                             });
                             stack.push(DeclWork::ExitScope {
                                 prev_owner_len,

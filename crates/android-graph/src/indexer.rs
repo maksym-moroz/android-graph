@@ -1,6 +1,6 @@
-//! Parallel incremental & full indexing orchestrator (Wave 2C #1).
+//! Parallel incremental & full indexing orchestrator.
 //!
-//! Two-pass planning lifecycle (`MASTER_SPEC.md` §5.6):
+//! Two-pass planning lifecycle:
 //! 1. `discover_initial()` via [`SafeFsReader`].
 //! 2. Phase A parallel extraction (`rayon`), reusing `BaselineSnapshot.cached_files` on exact
 //!    `FileCacheKey` + `byte_len` match when `!opts.full`.
@@ -343,7 +343,7 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
             config_assumptions,
             input_manifest_digest,
             root_project_name: gradle_ctx.root_project_name.clone(),
-            settings_path: gradle_ctx.settings_path.clone(),
+            settings_path: gradle_ctx.settings_path,
             git_commit,
             git_dirty,
             upserted_files,

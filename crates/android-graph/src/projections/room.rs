@@ -198,8 +198,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         if ctx.completeness == crate::projections::protocol::Completeness::Strict
             && !unresolved_meta.is_empty()
         {
-            return Err(WireFailure::summary_only(
+            return Err(WireFailure::from_unresolved_or_summary(
                 "strict Room schema extraction failed: unresolved or conflicting Room schema diagnostics present; use completeness=exploration",
+                &unresolved_meta,
             ));
         }
         let mut metadata = Map::new();
@@ -745,8 +746,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     if ctx.completeness == crate::projections::protocol::Completeness::Strict
         && !unresolved_meta.is_empty()
     {
-        return Err(WireFailure::summary_only(
+        return Err(WireFailure::from_unresolved_or_summary(
             "strict Room schema extraction failed: unresolved or conflicting Room schema diagnostics present; use completeness=exploration",
+            &unresolved_meta,
         ));
     }
 

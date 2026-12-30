@@ -6,7 +6,8 @@ use super::combine_knowledge;
 use super::index::{ConstEntry, ConstLookupCtx, EnumInfo, SymbolIndex, TypeAliasEntry};
 use crate::di::types::{
     is_test_source_set, koin_jvm_classifier_name, kotlin_default_import_fqcn, normalize_type_arg,
-    sanitize_reason_detail, split_type_and_args_with_suffix, strip_balanced_generics,
+    parse_kotlin_function_type, sanitize_reason_detail, split_type_and_args_with_suffix,
+    strip_balanced_generics,
 };
 use crate::id::DiRegistrationId;
 use crate::model::di::{
@@ -145,6 +146,68 @@ impl<'a, 'facts> Lookup<'a, 'facts> {
                 knowledge: Knowledge::Unresolved,
                 reason_code: Some(ReasonCode::UnresolvedSymbol),
                 reason_detail: sanitize_reason_detail("untyped_or_unresolved_type"),
+            };
+        }
+
+        if let Some(ft) = parse_kotlin_function_type(cleaned) {
+            let mut knowledge = Knowledge::Derived;
+            let mut reason_code = None;
+            let mut reason_detail = None;
+            let resolved_recv = if let Some(recv) = ft.receiver {
+                let rr = self.expand_type(recv, family, expansion);
+                let (k, r, d) = combine_knowledge(
+                    (knowledge, reason_code, reason_detail),
+                    (rr.knowledge, rr.reason_code, rr.reason_detail),
+                );
+                knowledge = k;
+                reason_code = r;
+                reason_detail = d;
+                Some(rr.lookup_key)
+            } else {
+                None
+            };
+            let mut resolved_params = Vec::with_capacity(ft.params.len());
+            for p in &ft.params {
+                let pr = self.expand_type(p, family, expansion);
+                let (k, r, d) = combine_knowledge(
+                    (knowledge, reason_code, reason_detail),
+                    (pr.knowledge, pr.reason_code, pr.reason_detail),
+                );
+                knowledge = k;
+                reason_code = r;
+                reason_detail = d;
+                resolved_params.push(pr.lookup_key);
+            }
+            let ret_res = self.expand_type(ft.ret, family, expansion);
+            let (k, r, d) = combine_knowledge(
+                (knowledge, reason_code, reason_detail),
+                (ret_res.knowledge, ret_res.reason_code, ret_res.reason_detail),
+            );
+            knowledge = k;
+            reason_code = r;
+            reason_detail = d;
+            let arity = ft.params.len() + usize::from(ft.receiver.is_some());
+            let fn_fqcn = if ft.is_suspend {
+                format!("kotlin.coroutines.SuspendFunction{arity}")
+            } else {
+                format!("kotlin.Function{arity}")
+            };
+            let lookup_key = if family.is_runtime_ordered() {
+                fn_fqcn.clone()
+            } else {
+                let prefix = if ft.is_suspend { "suspend " } else { "" };
+                let recv = resolved_recv
+                    .as_deref()
+                    .map(|rv| format!("{rv}."))
+                    .unwrap_or_default();
+                format!("{prefix}{recv}({}) -> {}", resolved_params.join(", "), ret_res.lookup_key)
+            };
+            return ResolvedType {
+                lookup_key,
+                classifier_fqcn: Some(fn_fqcn),
+                knowledge,
+                reason_code,
+                reason_detail,
             };
         }
 
@@ -424,6 +487,7 @@ impl<'a, 'facts> Lookup<'a, 'facts> {
                         }
                         if is_visible_ann(&sym.scope_fqcns, fq, caller_ss)
                             || visible_map_key_unwrap(&sym.map_key_fqcns, fq, caller_ss).is_some()
+                            || is_proven_non_di_annotation(sym, fq, caller_ss)
                         {
                             continue;
                         }
@@ -1225,6 +1289,19 @@ pub(super) fn is_visible_ann(
 ) -> bool {
     map.get(fqcn)
         .is_some_and(|ssets| ssets.iter().any(|ss| is_source_set_visible(ss, caller_ss)))
+}
+
+pub(super) fn is_proven_non_di_annotation(
+    sym: &SymbolIndex<'_>,
+    fqcn: &str,
+    caller_ss: &str,
+) -> bool {
+    is_visible_ann(&sym.declared_annotations, fqcn, caller_ss)
+        && !sym.unsafe_annotation_fqcns.contains(fqcn)
+        && !is_builtin_hilt_qualifier_fqcn(fqcn)
+        && !sym.qualifier_fqcns.contains_key(fqcn)
+        && !sym.scope_fqcns.contains_key(fqcn)
+        && !sym.map_key_fqcns.contains_key(fqcn)
 }
 
 pub(super) fn visible_map_key_unwrap(

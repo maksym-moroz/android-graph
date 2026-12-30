@@ -1,4 +1,4 @@
-//! Two-pass Gradle dependency path tracer (`trace_dependency_path`).
+//! Three-pass Gradle dependency path tracer (`trace_dependency_path`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::blast::is_test_component_kind;
 use super::{
     Completeness, EdgeApplicability, LimitationCount, MAX_TRACE_EDGES, MAX_TRACE_HOPS,
-    MAX_TRACE_NODES, QueryEngine, QueryError, VariantMerge, combine_variant_dims_detailed,
-    interpret_gradle_edge_applicability, parse_knowledge, resolve_module_target,
-    resolve_trace_target,
+    MAX_TRACE_NODES, QueryEngine, QueryError, VariantMerge, VariantScope,
+    combine_variant_dims_detailed, interpret_gradle_edge_applicability, parse_knowledge,
+    resolve_module_target, resolve_trace_target,
 };
 use crate::PublicSnapshotMeta;
 use crate::schema::map_sqlite_error;
@@ -49,7 +49,7 @@ pub struct TracePathResponse {
 // --- 6. graph_status DTOs ---
 
 impl QueryEngine {
-    /// 5. `trace_dependency_path` — O49 two-pass cycle-safe dominance traversal.
+    /// 5. `trace_dependency_path` — three-pass cycle-safe dominance traversal.
     ///
     /// - Pass 1: independent BFS over compatible `exact_verified` (`declared | derived`) edges.
     /// - Pass 2: independent visited set over compatible `exact_verified ∪ heuristic_or_unverified`
@@ -154,7 +154,7 @@ impl QueryEngine {
                 }
             }
 
-            // O49 Pass 1: exact_verified edges only.
+            // Pass 1: exact_verified edges only.
             let p1 = bfs_trace(&adj, &from_id, &to_id, req.max_hops, TracePass::ExactOnly);
             if let Some(hops) = p1.hops {
                 let len = hops.len() as u32;
@@ -175,7 +175,7 @@ impl QueryEngine {
                 });
             }
 
-            // O49 Pass 2: exact_verified ∪ heuristic (never let an equal-length Unresolved path
+            // Pass 2: exact_verified ∪ heuristic (never let an equal-length Unresolved path
             // beat a Heuristic path on alphabetical edge_id).
             let p2 = bfs_trace(
                 &adj,
@@ -187,7 +187,7 @@ impl QueryEngine {
             let p_fallback = if p2.hops.is_some() || !req.include_unresolved {
                 p2
             } else {
-                // O49 Pass 3: allow Unresolved edges only when no Heuristic path exists.
+                // Pass 3: allow Unresolved edges only when no Heuristic path exists.
                 bfs_trace(&adj, &from_id, &to_id, req.max_hops, TracePass::AllCompatible)
             };
             let p2 = p_fallback;
@@ -333,16 +333,16 @@ pub(super) fn bfs_trace(
     max_hops: u32,
     pass: TracePass,
 ) -> TraceOutcome {
-    let mut visited: BTreeSet<(String, BTreeMap<String, String>)> = BTreeSet::new();
+    let mut visited: BTreeSet<(String, VariantScope)> = BTreeSet::new();
     let mut arena: Vec<TraceArenaNode> = vec![TraceArenaNode {
         parent: None,
         hop: None,
         guarded_or_unknown: false,
     }];
-    let mut queue: VecDeque<(String, BTreeMap<String, String>, u32, usize)> = VecDeque::new();
-    let empty_dims = BTreeMap::new();
-    visited.insert((start.to_string(), empty_dims.clone()));
-    queue.push_back((start.to_string(), empty_dims, 0, 0));
+    let mut queue: VecDeque<(String, VariantScope, u32, usize)> = VecDeque::new();
+    let empty_scope = VariantScope::default();
+    visited.insert((start.to_string(), empty_scope.clone()));
+    queue.push_back((start.to_string(), empty_scope, 0, 0));
 
     let mut nodes_expanded: usize = 0;
     let mut edges_examined: usize = 0;

@@ -277,15 +277,167 @@ pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-/// Strips trailing nullability `?` and leading Kotlin variance (`out `, `in `) from a type argument.
+/// Strips leading type annotations and Kotlin variance (`out `, `in `) until fixed point,
+/// then strips trailing nullability `?`.
 pub(super) fn normalize_type_arg(raw: &str) -> &str {
-    let s = strip_leading_type_annotations(raw.trim());
-    let s = s
-        .strip_prefix("out ")
-        .or_else(|| s.strip_prefix("in "))
-        .unwrap_or(s)
-        .trim();
+    let mut s = raw.trim();
+    loop {
+        let next = strip_leading_type_annotations(s);
+        let next = next
+            .strip_prefix("out ")
+            .or_else(|| next.strip_prefix("in "))
+            .unwrap_or(next)
+            .trim();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
     s.strip_suffix('?').unwrap_or(s).trim()
+}
+
+pub(super) struct ParsedFunctionType<'a> {
+    pub is_suspend: bool,
+    pub receiver: Option<&'a str>,
+    pub params: Vec<&'a str>,
+    pub ret: &'a str,
+}
+
+/// Parses a Kotlin function type such as `() -> T`, `(id: String) -> R`, `suspend () -> R`,
+/// or `Recv.(A, B) -> R`. Returns `None` for non-function types.
+pub(super) fn parse_kotlin_function_type(raw: &str) -> Option<ParsedFunctionType<'_>> {
+    let mut s = unwrap_outer_parens(raw.trim());
+    let mut is_suspend = false;
+    if let Some(rest) = s.strip_prefix("suspend")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '(')
+    {
+        is_suspend = true;
+        s = unwrap_outer_parens(rest.trim_start());
+    }
+    let arrow_idx = find_top_level_arrow(s)?;
+    let lhs = s[..arrow_idx].trim();
+    let ret = s[arrow_idx + 2..].trim();
+    if ret.is_empty() {
+        return None;
+    }
+    let (receiver, params_inner) = if let Some(inner) = lhs.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        if parens_wrap_entire(lhs) {
+            (None, inner)
+        } else {
+            return None;
+        }
+    } else {
+        let close = lhs.strip_suffix(')')?;
+        let open_idx = find_matching_open_paren(lhs, lhs.len() - 1)?;
+        let recv_raw = lhs[..open_idx].trim().strip_suffix('.')?.trim();
+        if recv_raw.is_empty() {
+            return None;
+        }
+        (Some(recv_raw), &close[open_idx + 1..])
+    };
+    let params = split_top_level_commas(params_inner)
+        .into_iter()
+        .map(strip_kotlin_param_name)
+        .filter(|p| !p.is_empty())
+        .collect();
+    Some(ParsedFunctionType {
+        is_suspend,
+        receiver,
+        params,
+        ret,
+    })
+}
+
+fn unwrap_outer_parens(mut s: &str) -> &str {
+    while let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        if parens_wrap_entire(s) {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parens_wrap_entire(s: &str) -> bool {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn find_matching_open_paren(s: &str, close_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s[..=close_idx].char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top_level_arrow(s: &str) -> Option<usize> {
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' if idx > 0 && bytes[idx - 1] == b'-' => {
+                if angle == 0 && paren == 0 && bracket == 0 {
+                    return Some(idx - 1);
+                }
+            }
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_kotlin_param_name(param: &str) -> &str {
+    let p = param.trim();
+    if let Some((lhs, rhs)) = p.split_once(':') {
+        let name = lhs.trim();
+        let valid_ident = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid_ident {
+            return rhs.trim();
+        }
+    }
+    p
 }
 
 /// Unwraps verified DI wrappers (`dagger.Lazy<T>`, `javax/jakarta/metro.inject.Provider<T>`,
@@ -425,20 +577,57 @@ pub(super) fn kotlin_default_import_fqcn(short_name: &str) -> Option<&'static st
         "Triple" => Some("kotlin.Triple"),
         "Lazy" => Some("kotlin.Lazy"),
         "Result" => Some("kotlin.Result"),
+        "Annotation" => Some("kotlin.Annotation"),
+        "Enum" => Some("kotlin.Enum"),
+        "Function" => Some("kotlin.Function"),
+        "AutoCloseable" => Some("kotlin.AutoCloseable"),
+        "RuntimeException" => Some("kotlin.RuntimeException"),
+        "IllegalArgumentException" => Some("kotlin.IllegalArgumentException"),
+        "IllegalStateException" => Some("kotlin.IllegalStateException"),
+        "UnsupportedOperationException" => Some("kotlin.UnsupportedOperationException"),
+        "IndexOutOfBoundsException" => Some("kotlin.IndexOutOfBoundsException"),
+        "NoSuchElementException" => Some("kotlin.NoSuchElementException"),
+        "NullPointerException" => Some("kotlin.NullPointerException"),
+        "ClassCastException" => Some("kotlin.ClassCastException"),
+        "AssertionError" => Some("kotlin.AssertionError"),
+        "NumberFormatException" => Some("kotlin.NumberFormatException"),
+        "ArithmeticException" => Some("kotlin.ArithmeticException"),
+        "ConcurrentModificationException" => Some("kotlin.ConcurrentModificationException"),
+        "UByte" => Some("kotlin.UByte"),
+        "UShort" => Some("kotlin.UShort"),
+        "UInt" => Some("kotlin.UInt"),
+        "ULong" => Some("kotlin.ULong"),
+        "UByteArray" => Some("kotlin.UByteArray"),
+        "UShortArray" => Some("kotlin.UShortArray"),
+        "UIntArray" => Some("kotlin.UIntArray"),
+        "ULongArray" => Some("kotlin.ULongArray"),
+        "Comparator" => Some("kotlin.Comparator"),
         // kotlin.collections.*
         "Iterable" => Some("kotlin.collections.Iterable"),
         "MutableIterable" => Some("kotlin.collections.MutableIterable"),
         "Collection" => Some("kotlin.collections.Collection"),
         "MutableCollection" => Some("kotlin.collections.MutableCollection"),
+        "Iterator" => Some("kotlin.collections.Iterator"),
+        "MutableIterator" => Some("kotlin.collections.MutableIterator"),
+        "ListIterator" => Some("kotlin.collections.ListIterator"),
+        "MutableListIterator" => Some("kotlin.collections.MutableListIterator"),
         "List" => Some("kotlin.collections.List"),
         "MutableList" => Some("kotlin.collections.MutableList"),
         "Set" => Some("kotlin.collections.Set"),
         "MutableSet" => Some("kotlin.collections.MutableSet"),
         "Map" => Some("kotlin.collections.Map"),
         "MutableMap" => Some("kotlin.collections.MutableMap"),
+        "HashMap" => Some("kotlin.collections.HashMap"),
+        "LinkedHashMap" => Some("kotlin.collections.LinkedHashMap"),
+        "HashSet" => Some("kotlin.collections.HashSet"),
+        "LinkedHashSet" => Some("kotlin.collections.LinkedHashSet"),
+        "ArrayList" => Some("kotlin.collections.ArrayList"),
+        "ArrayDeque" => Some("kotlin.collections.ArrayDeque"),
         "Sequence" => Some("kotlin.sequences.Sequence"),
         // kotlin.text.*
         "Regex" => Some("kotlin.text.Regex"),
+        "StringBuilder" => Some("kotlin.text.StringBuilder"),
+        "Appendable" => Some("kotlin.text.Appendable"),
         // java.lang.* (JVM default imports)
         "Object" => Some("java.lang.Object"),
         "Class" => Some("java.lang.Class"),
@@ -544,6 +733,63 @@ pub(super) fn is_known_non_di_annotation(simple_or_fqcn: &str) -> bool {
             | "SerialName"
             | "Serializable"
             | "Assisted"
+            | "RequiresOptIn"
+            | "PublishedApi"
+            | "SinceKotlin"
+            | "UnsafeVariance"
+            | "ExtensionFunctionType"
+            | "ContextFunctionTypeParams"
+            | "BuilderInference"
+            | "OverloadResolutionByLambdaReturnType"
+            | "ExperimentalTime"
+            | "ExperimentalStdlibApi"
+            | "ExperimentalUnsignedTypes"
+            | "ExperimentalContracts"
+            | "ExperimentalForeignApi"
+            | "FlowPreview"
+            | "DelicateCoroutinesApi"
+            | "InternalCoroutinesApi"
+            | "ExperimentalMaterial3Api"
+            | "ExperimentalFoundationApi"
+            | "ExperimentalLayoutApi"
+            | "ExperimentalAnimationApi"
+            | "ExperimentalComposeUiApi"
+            | "ReadOnlyComposable"
+            | "NonRestartableComposable"
+            | "DisallowComposableCalls"
+            | "UnstableApi"
+            | "SuppressLint"
+            | "TargetApi"
+            | "Px"
+            | "Dimension"
+            | "IntRange"
+            | "FloatRange"
+            | "Size"
+            | "ColorInt"
+            | "AttrRes"
+            | "DimenRes"
+            | "BoolRes"
+            | "IntegerRes"
+            | "ArrayRes"
+            | "RawRes"
+            | "XmlRes"
+            | "FontRes"
+            | "AnimRes"
+            | "AnimatorRes"
+            | "PluralsRes"
+            | "MenuRes"
+            | "StyleRes"
+            | "StyleableRes"
+            | "NavigationRes"
+            | "IntDef"
+            | "StringDef"
+            | "GuardedBy"
+            | "BinderThread"
+            | "DiskIoThread"
+            | "Discouraged"
+            | "KeepName"
+            | "SafeVarargs"
+            | "FunctionalInterface"
     )
 }
 

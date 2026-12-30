@@ -4658,7 +4658,7 @@ impl<'a> GradleResolver<'a> {
 }
 
 enum SettingsOp<'a> {
-    Include(&'a crate::model::gradle::GradleIncludeSite),
+    Include(&'a GradleIncludeSite),
     ProjectDir(&'a str, Option<&'a DeclaredLiteral>, bool),
     Rename(&'a str, Option<&'a str>, bool),
     BuildFileName(&'a str, Option<&'a DeclaredLiteral>, bool),

@@ -53,7 +53,7 @@ pub fn run_projections_emit(opts: &ProjectionsEmitOptions) -> Result<i32, AppErr
 fn execute_and_publish(
     ctx: &ProjectionsContext,
     opts: &ProjectionsEmitOptions,
-    result_target: Option<&crate::projections::protocol::RequestResultTarget>,
+    result_target: Option<&protocol::RequestResultTarget>,
 ) -> Result<i32, AppError> {
     let repo = match ctx.extract_repository() {
         Ok(r) => r,

@@ -3893,7 +3893,7 @@ class MetroFoo : Foo
     // Non-zero-arg and suspend function types are NOT unwrapped.
     assert!(dp.requests.iter().any(|r| r.requested_type.contains("(String) -> DepE") && r.request_kind == RequestKind::Direct));
     assert!(
-        dp.requests.iter().any(|r| r.requested_type.contains("suspend() -> DepE") && r.request_kind == RequestKind::Direct),
+        dp.requests.iter().any(|r| r.requested_type.contains("suspend () -> DepE") && r.request_kind == RequestKind::Direct),
         "requests: {:?}",
         dp.requests
     );
@@ -4163,5 +4163,116 @@ val appModule = module {
             .contains("known%3ANamed%3A1%3Aunresolved"),
         "literal named(\"unresolved\") must not fall back to raw: scope key: {:?}",
         dp.bindings[0].node_id
+    );
+}
+
+#[test]
+fn in_repo_non_di_annotation_and_function_types_and_inherited_scope() {
+    let ann_ok = parse_kt(
+        "app/src/main/kotlin/com/example/Annotations.kt",
+        r#"
+package com.example
+annotation class CustomMarker
+"#,
+    );
+    let ann_err = parse_kt(
+        "app/src/main/kotlin/com/example/BrokenAnnotation.kt",
+        r#"
+package com.example
+annotation class BrokenMarker(val x: = )
+"#,
+    );
+    let src = parse_kt(
+        "app/src/main/kotlin/com/example/DiCases.kt",
+        r#"
+package com.example
+import javax.inject.Inject
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import org.koin.core.module.dsl.scopedOf
+import org.koin.dsl.ScopeDSL
+
+interface Cache
+class Dep
+class Repo
+@CustomMarker class CleanHandler @Inject constructor()
+@BrokenMarker class BrokenHandler @Inject constructor()
+@ExternalUnknownMarker class ExternalHandler @Inject constructor()
+
+@Module
+@InstallIn(SingletonComponent::class)
+object FnModule {
+    @Provides fun provideCacheFn(): () -> Cache = { error("stub") }
+    @Provides fun provideNamedParamFn(): (id: String, count: Int) -> Repo = { _, _ -> Repo() }
+    @Provides fun provideAnnotatedFn(): @JvmSuppressWildcards () -> Cache = { error("stub") }
+    @Provides fun provideSuspendFn(): suspend Dep.(id: String) -> Cache = { error("stub") }
+}
+
+class UncalledScoped
+fun ScopeDSL.uncalled() = scopedOf(::UncalledScoped)
+"#,
+    );
+    let out = resolve_files(&[ann_ok, ann_err, src], &GradleContextFacts::empty());
+    let dp = di_proj(&out);
+
+    let expose_for = |needle: &str| {
+        let b = dp
+            .bindings
+            .iter()
+            .find(|b| b.node_id.as_str().contains(needle))
+            .unwrap_or_else(|| panic!("missing binding matching {needle}"));
+        let e = dp
+            .exposes
+            .iter()
+            .find(|e| e.reg_id == b.node_id)
+            .unwrap();
+        let edge = out
+            .edges
+            .iter()
+            .find(|ed| ed.id() == &e.edge_id)
+            .unwrap();
+        (e, edge)
+    };
+
+    // Proven in-repo non-DI annotation resolves cleanly (Declared).
+    let (_, clean_edge) = expose_for("CleanHandler");
+    assert_eq!(clean_edge.knowledge(), Knowledge::Declared);
+
+    // Annotation in a syntax-error file or unindexed external annotation fails closed (Unresolved).
+    let (_, broken_edge) = expose_for("BrokenHandler");
+    assert_eq!(broken_edge.knowledge(), Knowledge::Unresolved);
+    let (_, external_edge) = expose_for("ExternalHandler");
+    assert_eq!(external_edge.knowledge(), Knowledge::Unresolved);
+
+    // Kotlin function-type exposures resolve cleanly with canonical spelling.
+    let (fn_exp, fn_edge) = expose_for("provideCacheFn");
+    assert_eq!(fn_exp.type_lookup_key, "() -> com.example.Cache");
+    assert_eq!(fn_edge.knowledge(), Knowledge::Derived);
+
+    let (named_exp, named_edge) = expose_for("provideNamedParamFn");
+    assert_eq!(
+        named_exp.type_lookup_key,
+        "(kotlin.String, kotlin.Int) -> com.example.Repo"
+    );
+    assert_eq!(named_edge.knowledge(), Knowledge::Derived);
+
+    let (ann_fn_exp, ann_fn_edge) = expose_for("provideAnnotatedFn");
+    assert_eq!(ann_fn_exp.type_lookup_key, "() -> com.example.Cache");
+    assert_eq!(ann_fn_edge.knowledge(), Knowledge::Derived);
+
+    let (sus_exp, sus_edge) = expose_for("provideSuspendFn");
+    assert_eq!(
+        sus_exp.type_lookup_key,
+        "suspend com.example.Dep.(kotlin.String) -> com.example.Cache"
+    );
+    assert_eq!(sus_edge.knowledge(), Knowledge::Derived);
+
+    // Inherited ScopeDSL fingerprint must not leak `__scope_dsl_inherited__`.
+    assert!(
+        dp.bindings
+            .iter()
+            .all(|b| !b.node_id.as_str().contains("__scope_dsl_inherited__"))
     );
 }

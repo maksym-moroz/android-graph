@@ -236,7 +236,7 @@ pub(crate) fn validate_cursor_binding(
     Ok(())
 }
 
-// --- 1. module_blast_radius DTOs ---
+// --- Query engine ---
 
 pub struct QueryEngine {
     conn: Connection,
@@ -435,7 +435,7 @@ pub(super) fn resolve_module_target(
                     continue;
                 };
                 if val.get("build_script").and_then(|v| v.as_str()) == Some(target) {
-                    script_matches.push(id.clone());
+                    script_matches.push(id);
                     continue;
                 }
                 if let Some(dir) = val.get("project_dir").and_then(|v| v.as_str()) {
@@ -654,30 +654,42 @@ pub(super) fn format_variant_dims(dims: &BTreeMap<String, String>) -> String {
         .join(",")
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct VariantScope {
+    pub dims: BTreeMap<String, String>,
+    pub unverified: bool,
+}
+
+impl VariantScope {
+    pub(super) fn format_scope(&self) -> String {
+        if self.unverified {
+            "variant_unverified".to_string()
+        } else {
+            format_variant_dims(&self.dims)
+        }
+    }
+}
+
 pub(super) enum VariantMerge {
-    Compatible(BTreeMap<String, String>),
+    Compatible(VariantScope),
     /// Differing undifferentiated `"variant"` hints (e.g., `demo` vs `debug`) whose Gradle
     /// dimension (flavor vs buildType) cannot be determined statically.
-    Unverified(BTreeMap<String, String>),
+    Unverified(VariantScope),
     /// Strictly conflicting values for an identical known dimension key (e.g., `buildType`).
     Incompatible,
 }
 
 pub(super) fn combine_variant_dims_detailed(
-    current: &BTreeMap<String, String>,
+    current: &VariantScope,
     next: &BTreeMap<String, String>,
 ) -> VariantMerge {
-    let mut combined = current.clone();
-    let mut unverified = combined.contains_key("__unverified__");
+    let mut combined = current.dims.clone();
+    let mut unverified = current.unverified;
     for (k, v) in next {
         if k == "variant" {
             match combined.get(k) {
                 Some(existing) if existing != v => {
                     unverified = true;
-                    combined.insert(
-                        "__unverified__".to_string(),
-                        "variant_unverified".to_string(),
-                    );
                 }
                 Some(_) => {}
                 None => {
@@ -694,10 +706,14 @@ pub(super) fn combine_variant_dims_detailed(
             }
         }
     }
+    let scope = VariantScope {
+        dims: combined,
+        unverified,
+    };
     if unverified {
-        VariantMerge::Unverified(combined)
+        VariantMerge::Unverified(scope)
     } else {
-        VariantMerge::Compatible(combined)
+        VariantMerge::Compatible(scope)
     }
 }
 

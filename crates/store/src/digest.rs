@@ -1,4 +1,4 @@
-//! Tagged length-delimited binary `canonical_digest` strictly matching `MASTER_SPEC.md` §7.3.
+//! Tagged length-delimited binary `canonical_digest`.
 //!
 //! Includes ONLY:
 //! 1. `extractor_version`, `resolver_version`, `resolution_options_hash`, `PRAGMA user_version`

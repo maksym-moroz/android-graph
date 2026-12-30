@@ -456,7 +456,7 @@ fn read_plan_snapshot_in_tx(
     }))
 }
 
-/// Executes the exact 8-step atomic `BEGIN IMMEDIATE` publication transaction (`MASTER_SPEC.md` §7.1).
+/// Executes the exact 8-step atomic `BEGIN IMMEDIATE` publication transaction.
 pub fn publish(
     writer: &mut WriterConn,
     plan: &PublicationPlan,
@@ -593,7 +593,8 @@ fn publish_in_tx(
             }
             Some(*meta)
         }
-        (Some(_), DbState::Uninitialized | DbState::InitializedUnpublished { .. }) => {
+        (Some(_), DbState::Uninitialized | DbState::InitializedUnpublished { .. })
+        | (None, DbState::Published(_)) => {
             return Err(StoreError::GenerationConflict);
         }
         (None, DbState::Uninitialized) => {
@@ -601,9 +602,6 @@ fn publish_in_tx(
             None
         }
         (None, DbState::InitializedUnpublished { .. }) => None,
-        (None, DbState::Published(_)) => {
-            return Err(StoreError::GenerationConflict);
-        }
         (_, DbState::IncompatibleVersion(v)) => {
             return Err(StoreError::IncompatibleSchema(format!(
                 "unsupported schema user_version {v}"

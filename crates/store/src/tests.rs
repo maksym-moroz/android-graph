@@ -4317,3 +4317,105 @@ fn schema_v3_metro_round_trip_check_constraints_unsupported_expr_and_legacy_reje
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn status_total_diagnostics_is_untruncated_and_variant_scope_avoids_sentinel_collision() {
+    use crate::query::{VariantMerge, VariantScope, combine_variant_dims_detailed};
+    use std::collections::BTreeMap;
+
+    // A literal dimension key named "__unverified__" must not flip `unverified` true.
+    let mut cur = VariantScope::default();
+    let mut next_literal = BTreeMap::new();
+    next_literal.insert("__unverified__".to_string(), "literal_dim_value".to_string());
+    let VariantMerge::Compatible(merged) = combine_variant_dims_detailed(&cur, &next_literal) else {
+        panic!("literal dimension key must stay Compatible");
+    };
+    assert!(!merged.unverified);
+    cur = merged;
+
+    // Conflicting undifferentiated "variant" hints flip `unverified` true cleanly via typed field.
+    let mut v1 = BTreeMap::new();
+    v1.insert("variant".to_string(), "demo".to_string());
+    let VariantMerge::Compatible(cur) = combine_variant_dims_detailed(&cur, &v1) else {
+        panic!("first variant hint must stay Compatible");
+    };
+    let mut v2 = BTreeMap::new();
+    v2.insert("variant".to_string(), "debug".to_string());
+    let VariantMerge::Unverified(unv) = combine_variant_dims_detailed(&cur, &v2) else {
+        panic!("conflicting undifferentiated variant hints must return Unverified");
+    };
+    assert!(unv.unverified);
+    assert_eq!(unv.format_scope(), "variant_unverified");
+
+    // `total_diagnostics` reports the full DB count even when `unresolved_limit` truncates rows.
+    let dir = temp_dir("status_total_diags");
+    let db = dir.join("idx.sqlite");
+    let mut w = open_writer(&db, "/repo").unwrap();
+    let diags = vec![
+        analysis::provenance::Diagnostic {
+            id: analysis::id::DiagnosticId::new("di", "UNRESOLVED_SYMBOL", "o", 0),
+            domain: analysis::provenance::DiagnosticScope::Di,
+            severity: analysis::provenance::DiagnosticSeverity::Warning,
+            reason_code: ReasonCode::UnresolvedSymbol,
+            message_key: "m0".to_string(),
+            params: BTreeMap::new(),
+            location: analysis::provenance::DiagnosticLocation::Global {
+                global_kind: analysis::provenance::GlobalDiagnosticKind::CoverageGapKoinComposeInjection,
+            },
+            related_node_id: None,
+        },
+        analysis::provenance::Diagnostic {
+            id: analysis::id::DiagnosticId::new("di", "UNSUPPORTED_DSL", "o", 1),
+            domain: analysis::provenance::DiagnosticScope::Di,
+            severity: analysis::provenance::DiagnosticSeverity::Warning,
+            reason_code: ReasonCode::UnsupportedDsl,
+            message_key: "m1".to_string(),
+            params: BTreeMap::new(),
+            location: analysis::provenance::DiagnosticLocation::Global {
+                global_kind: analysis::provenance::GlobalDiagnosticKind::CoverageGapKoinDelegatedInjection,
+            },
+            related_node_id: None,
+        },
+    ];
+    let mut di_out = empty_domain(DomainKind::Di, [4u8; 32]);
+    di_out.diagnostics = diags;
+    publish(
+        &mut w,
+        &PublicationPlan {
+            baseline: None,
+            canonical_analysis_root: "/repo".to_string(),
+            resolution_options_hash: [0u8; 32],
+            repo_config_hash: None,
+            config_assumptions: Vec::new(),
+            input_manifest_digest: [9u8; 32],
+            root_project_name: None,
+            settings_path: None,
+            git_commit: None,
+            git_dirty: None,
+            upserted_files: vec![mk_file("a.kt", 1, ParseStatus::Ok, Vec::new())],
+            removed_files: Vec::new(),
+            affected_domains: vec![
+                empty_domain(DomainKind::Gradle, [1u8; 32]),
+                empty_domain(DomainKind::Room, [2u8; 32]),
+                empty_domain(DomainKind::Manifest, [3u8; 32]),
+                di_out,
+            ],
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    drop(w);
+
+    let qe = QueryEngine::open(&db, "/repo", false).unwrap();
+    let status = qe
+        .graph_status(&crate::query::GraphStatusRequest {
+            verify: false,
+            include_top_unresolved: true,
+            unresolved_limit: 1,
+        })
+        .unwrap();
+    assert_eq!(status.top_unresolved_reasons.len(), 1);
+    assert_eq!(status.total_diagnostics, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

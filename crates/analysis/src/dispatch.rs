@@ -198,7 +198,7 @@ pub fn extract_intrinsic(
     // `diagnostics.id PRIMARY KEY` while preserving distinct diagnostics at the same span.
     file_diagnostics.sort();
     file_diagnostics.dedup();
-    let mut next_ord: std::collections::BTreeMap<crate::provenance::ReasonCode, usize> =
+    let mut next_ord: std::collections::BTreeMap<ReasonCode, usize> =
         std::collections::BTreeMap::new();
     for diag in &mut file_diagnostics {
         let ord = next_ord.entry(diag.reason_code).or_insert(0);

@@ -125,6 +125,7 @@ Recognized structural annotations and bindings (extracted without requiring a `d
 - Bindings & multibindings: `@Binds`, `@Provides`, `@IntoSet`, `@IntoMap` (with `@MapKey`-annotated keys)
 - Entry points & builders: `@EntryPoint`, `@BindsInstance`
 - Qualifiers & scopes: `@Qualifier` (including `@Named`, `@ApplicationContext`, `@ActivityContext`, and locally/repo-declared qualifiers), `@Singleton`, `@Reusable`, and Hilt component scopes (`@ActivityScoped`, `@ActivityRetainedScoped`, `@FragmentScoped`, `@ViewScoped`, `@ViewModelScoped`, `@ServiceScoped`)
+- Type & annotation resolution: Kotlin function types (`() -> T`, `(id: String, ...) -> R`, `suspend Recv.(A) -> R`) resolve recursively to canonical signatures and JVM arity classifiers (`kotlin.FunctionN` / `kotlin.coroutines.SuspendFunctionN`). Annotation classes declared in cleanly parsed (`ParseStatus::Ok`) in-repo files carrying only known non-DI annotations with no conflicting DI meta-annotation in any source set are treated as proven non-DI annotations; external annotations, unverified meta-annotations, and annotations declared in syntax-error files fail closed as `Unresolved`.
 - Constructor injection: `@Inject constructor(...)`
 
 Java DI bindings and consumers are not parsed into full binding graphs in v1 and emit global `UNSUPPORTED_DSL` coverage-gap diagnostics (`coverage_gap_java_di_bindings`, `coverage_gap_java_di_consumers`).

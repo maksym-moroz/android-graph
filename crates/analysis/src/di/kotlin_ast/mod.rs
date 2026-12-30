@@ -213,7 +213,7 @@ pub(super) fn clean_type_text(raw: &str) -> String {
             if prev_space && matches!(ch, '<' | '>' | ',' | '.' | '?' | ')') {
                 out.pop();
             }
-            if matches!(ch, '<' | '.' | '(') && out.ends_with(' ') {
+            if matches!(ch, '<' | '.') && out.ends_with(' ') {
                 out.pop();
             }
             out.push(ch);

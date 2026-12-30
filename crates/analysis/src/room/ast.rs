@@ -1168,7 +1168,7 @@ impl<'a> ExtractCtx<'a> {
                 &class_fqn
             };
             let table_name = match entity_ann.and_then(|a| find_arg_value(a, "tableName")) {
-                None => Some(simple_name.clone()),
+                None => Some(simple_name),
                 Some(raw) => resolve_str_const_scoped(&raw, owner_rel, is_java, &self.local_str_consts)
                     .filter(|s| !s.is_empty()),
             };
