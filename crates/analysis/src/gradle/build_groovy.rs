@@ -811,7 +811,7 @@ impl<'a> GroovyBuildExtractor<'a> {
                                     if let Some(body) = cl {
                                         stack.push(BpWork::Variants { node: body, owner_err: has_err });
                                     }
-                                } else if recv_opt.as_deref() == Some("variants")
+                                } else if recv_opt == Some("variants")
                                     && matches!(name.as_str(), "create" | "named" | "register")
                                 {
                                     let qualifier = args.first().and_then(|arg| {

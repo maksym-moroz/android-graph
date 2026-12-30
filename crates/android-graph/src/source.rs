@@ -2336,7 +2336,7 @@ mod unix_impl {
         root_fd: &OwnedFd,
         rel_name: &str,
         max_bytes: u64,
-    ) -> Result<Option<(Vec<u8>, [u8; 32])>, SourceIoError> {
+    ) -> super::OptionalFileBytes {
         let st = match lstat_at(root_fd.as_raw_fd(), rel_name) {
             Ok(s) => s,
             Err(libc::ENOENT) => return Ok(None),
@@ -2481,6 +2481,8 @@ mod unix_impl {
     }
 }
 
+pub type OptionalFileBytes = Result<Option<(Vec<u8>, [u8; 32])>, SourceIoError>;
+
 /// Reads an optional single-segment file directly inside `repo_root` safely with a byte cap.
 ///
 /// Returns `Ok(None)` ONLY when the entry genuinely does not exist. Broken/escaping/cyclic
@@ -2489,7 +2491,7 @@ pub fn read_optional_repo_file_safe(
     repo_root: &Path,
     rel_name: &str,
     max_bytes: u64,
-) -> Result<Option<(Vec<u8>, [u8; 32])>, SourceIoError> {
+) -> OptionalFileBytes {
     if rel_name.is_empty() || rel_name.contains('/') || rel_name.contains('\\') || rel_name == ".." || rel_name == "." {
         return Err(SourceIoError::InvalidPath(
             rel_name.to_string(),

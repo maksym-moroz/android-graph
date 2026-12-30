@@ -3146,7 +3146,7 @@ fn parse_schema(ver: i32, create_sql: &str, hash: &str, fields_json: &str) -> cr
         root,
         "com.example.Db".to_string(),
         None,
-        &RepoPath::new_non_empty(&format!("schemas/com.example.Db/{ver}.json")).unwrap(),
+        &RepoPath::new_non_empty(format!("schemas/com.example.Db/{ver}.json")).unwrap(),
     )
     .unwrap()
 }

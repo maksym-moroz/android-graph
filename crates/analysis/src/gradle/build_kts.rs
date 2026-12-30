@@ -1368,7 +1368,6 @@ impl<'a> KtsBuildExtractor<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn record_dependency_target(
         &mut self,
         config: &str,
