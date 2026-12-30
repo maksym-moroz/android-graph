@@ -669,6 +669,25 @@ impl<'a, 'src> KoinModule<'a, 'src> {
                         }
                     }
                     "onClose" => {}
+                    "withOptions" => {
+                        let lambda_opt = if rhs.kind() == "lambda_literal" {
+                            Some(rhs)
+                        } else {
+                            first_child_of_kind(rhs, "lambda_literal").or_else(|| {
+                                first_child_of_kind(rhs, "annotated_lambda")
+                                    .and_then(|al| first_child_of_kind(al, "lambda_literal"))
+                            })
+                        };
+                        if let Some(lambda) = lambda_opt {
+                            let unsupported_opts =
+                                parse_with_options_lambda(self.file, lambda, &mut options);
+                            for (label, opt_span) in unsupported_opts {
+                                self.emit_custom_dsl_at_span(opt_span, &label, current_scope);
+                            }
+                        } else {
+                            self.emit_custom_dsl(cur, "withOptions", None, current_scope);
+                        }
+                    }
                     _ => {
                         self.emit_custom_dsl(cur, &op, None, current_scope);
                     }
@@ -1463,7 +1482,7 @@ fn parse_with_options_lambda(
                 "override" => {
                     options.declared_override = Some(true);
                 }
-                "createdAtStart" => {}
+                "createdAtStart" | "onClose" => {}
                 other => {
                     unsupported.push((
                         format!("with_options:{other}"),
