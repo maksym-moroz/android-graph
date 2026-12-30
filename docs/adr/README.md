@@ -9,6 +9,7 @@ These records capture the non-obvious architectural invariants that bound `andro
 | [0003](0003-graph-identities-are-semantic-and-independent-of-source-position.md) | Graph identities are semantic and independent of source position | accepted |
 | [0004](0004-strict-projections-reject-incomplete-or-unrepresentable-graphs.md) | Strict projections reject incomplete or unrepresentable graphs | accepted |
 | [0005](0005-room-schema-truth-comes-from-exported-json-not-entity-reconstruction.md) | Room schema truth comes from exported JSON, not entity reconstruction | accepted |
+| [0006](0006-declarative-repo-config-semantic-adapters.md) | Declarative `.android-graph.toml` semantic adapters bridge repo conventions without blind suppressions | accepted |
 
 ## Conventions
 

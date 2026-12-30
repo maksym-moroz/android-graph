@@ -56,16 +56,33 @@ dependencyResolutionManagement {
 - `gradle/libs.versions.toml` is picked up automatically as the implicit `libs` catalog.
 - Explicit custom catalogs declared with `create("<alias>")` or `register("<alias>")` and a literal `files("<path>.versions.toml")` are also resolved.
 - Type-safe accessors (`projects.core.model` and root-prefixed `projects.myAndroidApp.core.model`) require `enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")`. Root-prefixed accessors fail closed as ambiguous if shadowed by a top-level subproject with the same name.
-- Repositories using a custom settings plugin block (for example `customSettings { includeModules(...); includeModuleTrees(...) }`) trigger `unindexed_build_scripts` by default so incomplete graphs never pass silently. Opt in declaratively with `.android-graph.toml` (or `--settings-include-call` / `--settings-tree-call` / `--settings-ignore-dir`):
+- Repositories using local settings plugins, typed dependency wrappers, generic Koin helpers, custom Room schema dirs, or manifest placeholders can configure declarative semantic adapters in `.android-graph.toml` at the repo root (shared automatically by CLI, MCP, and `projections-emit` — see [ADR-0006](./adr/0006-declarative-repo-config-semantic-adapters.md)):
 
 ```toml
+[discovery]
+exclude_paths = ["**/screenshots/**"]
+
 [gradle.settings]
 include_calls = ["includeModules"]
 include_tree_calls = ["includeModuleTrees"]
+include_globs = ["feature/*/*"]
 ignore_dirs = ["screenshots"]
+
+[gradle.dependencies]
+custom_configurations = { customTestClasses = "unit_test" }
+external_helpers = ["library"]
+
+[di.koin]
+single_type_arg_helpers = ["singleRetrofitApi"]
+
+[room]
+schema_dirs = ["core/database/schemas"]
+
+[manifest]
+placeholders = { applicationId = "com.example.app" }
 ```
 
-For `projections-emit --projections-stdin`, the same lists can be supplied under `inputs.settingsIncludeCalls`, `inputs.settingsTreeCalls`, and `inputs.settingsIgnoreDirs`.
+Tier-B assumptions (`discovery.exclude_paths`, `gradle.dependencies.*`, `manifest.placeholders`) are allowed in `projections` strict mode and surfaced explicitly in `metadata.config_assumptions`, `query status`, MCP `graph_status`, and `doctor`. For `projections-emit --projections-stdin`, `inputs.settingsIncludeCalls`, `inputs.settingsTreeCalls`, and `inputs.settingsIgnoreDirs` can also be supplied directly and are merged on top of `.android-graph.toml`.
 
 ### Avoid (emits `UNSUPPORTED_EXPRESSION` / `EXTERNAL_BUILD_UNAVAILABLE`)
 
