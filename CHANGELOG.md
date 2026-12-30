@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Unified declarative `.android-graph.toml` semantic adapters (ADR-0006) loaded consistently across CLI, MCP, and `projections-emit` (both standalone and `--projections-stdin` modes), strictly validated with `deny_unknown_fields`:
+  - **Tier A (self-verifying):** `[gradle.settings]` `include_globs`, `[di.koin]` `single_type_arg_helpers` / `factory_type_arg_helpers` / `scoped_type_arg_helpers`, and `[room]` `schema_dirs`.
+  - **Tier B (explicit trust assertions, allowed in strict mode and surfaced explicitly):** `[discovery]` `exclude_paths`, `[gradle.dependencies]` `custom_configurations` / `external_helpers`, and `[manifest]` `placeholders` (single-pass non-recursive substitution).
+- Explicit `config_assumptions` reporting in CLI `query status`, MCP `graph_status`, `doctor`, and `projections` `metadata.config_assumptions` whenever Tier-B assumptions are active.
+- Built-in Koin `ScopeDSL` and `= expr` expression-body extension extraction (linked as `KoinModuleExtension` `includes` edges from call sites) and typed `DiRawCustomCall` Phase B resolution (`EXTRACTOR_VERSION` `10` → `11`, `RESOLVER_VERSION` `10` → `11`).
+- Added [`docs/adr/0006-declarative-repo-config-semantic-adapters.md`](./docs/adr/0006-declarative-repo-config-semantic-adapters.md).
+
+### Fixed
+
+- Passed `&ctx.resolution_opts` into `projections` `room`, `manifest`, and `di` emitters (replacing hardcoded `ResolutionOptions::v1_default()`).
+- Deduplicated repeated Gradle `projections` `metadata.unresolved` entries at the same `(code, source, line, column)` site without altering strict-mode rejection.
+- Raised `FreshnessOptions::DEFAULT_QUICK_TIMEOUT_MS` from `250 ms` to `1,000 ms` and aligned `freshness.rs` with `.android-graph.toml` discovery excludes and Room schema roots.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
@@ -66,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict XML safety budgets (`4 MiB` max file size, depth `64`, `20,000` elements, `128` attributes per element, `16 KiB` attribute value) with DTDs and entity expansion disabled.
 - MCP `serde(deny_unknown_fields)` input validation, `256 KiB` inbound line limit, host-path redaction in `graph_status` and error summaries, and omission of `<meta-data android:value>` and raw XML excerpts in manifest outputs.
 
-[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/maksym-moroz/android-graph/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/maksym-moroz/android-graph/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/maksym-moroz/android-graph/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/maksym-moroz/android-graph/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/maksym-moroz/android-graph/releases/tag/v0.1.0
