@@ -8315,7 +8315,31 @@ fn root_prefixed_typesafe_project_accessors_resolve_and_fail_closed_on_collision
 #[test]
 fn gradle_kotlin_dsl_builtin_dependency_calls_do_not_emit_unresolved() {
     let files = vec![
-        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":plugin\")\n"),
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":app\", \":plugin\")\n",
+        ),
+        parse_file(
+            "build-logic/settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"build-logic\"\ninclude(\":convention\")\n",
+        ),
+        parse_file(
+            "build-logic/convention/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { `kotlin-dsl` }\ngradlePlugin { plugins { register(\"demo\") { id = \"demo.convention\"; implementationClass = \"DemoPlugin\" } } }\n",
+        ),
+        parse_file(
+            "build-logic/convention/src/main/kotlin/DemoPlugin.kt",
+            ParserKind::Kotlin,
+            "import org.gradle.api.Plugin\nimport org.gradle.api.Project\nimport org.gradle.kotlin.dsl.dependencies\nimport org.gradle.kotlin.dsl.kotlin\nclass DemoPlugin : Plugin<Project> {\n  override fun apply(target: Project) {\n    with(target) {\n      dependencies {\n        testImplementation(kotlin(\"test\"))\n      }\n    }\n  }\n}\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { id(\"demo.convention\") }\ndependencies {\n  implementation(kotlin(\"stdlib\", \"2.1.0\"))\n  implementation(kotlin(module = \"reflect\", version = \"2.1.0\"))\n  testImplementation(kotlin(\"test\", null))\n}\n",
+        ),
         parse_file(
             "plugin/build.gradle.kts",
             ParserKind::GradleKts,
@@ -8327,6 +8351,81 @@ fn gradle_kotlin_dsl_builtin_dependency_calls_do_not_emit_unresolved() {
         !out.diagnostics.iter().any(|d| d.message_key == "unresolved_target_expr"),
         "unexpected unresolved_target_expr: {:?}",
         out.diagnostics
+    );
+
+    use crate::model::gradle::GradleRawTargetKind;
+    let app_deps = &files[4]
+        .facts
+        .gradle
+        .as_ref()
+        .unwrap()
+        .build_file
+        .as_ref()
+        .unwrap()
+        .dependencies;
+    assert_eq!(
+        app_deps
+            .iter()
+            .map(|d| d.target_kind.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-stdlib".to_string(),
+                version: Some("2.1.0".to_string()),
+            },
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-reflect".to_string(),
+                version: Some("2.1.0".to_string()),
+            },
+            GradleRawTargetKind::ExternalCoord {
+                group: "org.jetbrains.kotlin".to_string(),
+                artifact: "kotlin-test".to_string(),
+                version: None,
+            },
+        ]
+    );
+    let plugin_deps = files[3]
+        .facts
+        .gradle
+        .as_ref()
+        .unwrap()
+        .plugin_source
+        .as_ref()
+        .unwrap()
+        .dependencies
+        .iter()
+        .map(|d| d.target_kind.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        plugin_deps,
+        vec![GradleRawTargetKind::ExternalCoord {
+            group: "org.jetbrains.kotlin".to_string(),
+            artifact: "kotlin-test".to_string(),
+            version: None,
+        }]
+    );
+
+    // Fail closed on dynamic/empty/colon/unknown-named `kotlin(...)` calls.
+    let bad_files = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":bad\")\n"),
+        parse_file(
+            "bad/build.gradle.kts",
+            ParserKind::GradleKts,
+            "val dynVar = \"test\"\ndependencies {\n  testImplementation(kotlin(dynVar))\n  testImplementation(kotlin(\"\"))\n  testImplementation(kotlin(\"test:1.0\"))\n  testImplementation(kotlin(\"test\", \"\"))\n  testImplementation(kotlin(other = \"test\"))\n}\n",
+        ),
+    ];
+    let (bad_out, _) = run_resolve(&bad_files, &inv_from_files(&bad_files));
+    let bad_count = bad_out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "unresolved_target_expr")
+        .count();
+    assert_eq!(
+        bad_count, 5,
+        "expected all 5 invalid kotlin(...) calls to emit unresolved_target_expr: {:?}",
+        bad_out.diagnostics
     );
 }
 

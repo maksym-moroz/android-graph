@@ -12,6 +12,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
   - Internal 4-state `Knowledge`: `declared | derived | heuristic | unresolved`
   - MCP wire confidence: `exact` (`declared` / `derived`), `heuristic`, or `unresolved`
   - `projections` wire confidence: `authoritative` (`declared`), `derived`, or `inferred` (`heuristic` / `unresolved`)
+- **Kotlin 2.x parser boundary:** Kotlin source parsing uses `tree-sitter-kotlin-ng = 1.1.0`. Newer Kotlin 2.x syntax not yet supported by that grammar (such as explicit backing fields `field = ...`, trailing commas in generic type argument lists, parenthesized annotated function types like `@Composable (() -> Unit)`, and Kotlin 2.1 `when` guards) emits explicit `MALFORMED_INPUT` (`syntax_error_node` / `syntax_missing_node`) diagnostics rather than being silently ignored.
 
 ---
 
@@ -39,7 +40,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
 **Project targets:**
 - Type-safe accessors: `projects.<path>` and root-prefixed `projects.<rootProject.name>.<path>` (failing closed as ambiguous on top-level subproject collisions)
 - Literal project references: `project(":module:path")`
-- Gradle Kotlin DSL built-in dependency helpers: `gradleApi()`, `localGroovy()`, `gradleTestKit()` (treated as `org.gradle` external coordinates)
+- Gradle Kotlin DSL built-in dependency helpers: `gradleApi()`, `localGroovy()`, `gradleTestKit()` (treated as `org.gradle` external coordinates), and `kotlin("<module>"[, "<version>"])` (`org.jetbrains.kotlin:kotlin-<module>`, including named `module`/`version` and optional `null` version)
 
 **Target wrappers (`TargetRequest`):**
 - `testFixtures(...)` → `TestFixtures`

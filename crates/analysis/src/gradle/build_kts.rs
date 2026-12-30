@@ -2180,6 +2180,22 @@ pub fn parse_kotlin_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTarge
                     );
                 }
 
+                // Gradle Kotlin DSL built-in `kotlin("<module>"[, "<version>"])` helper.
+                let is_allowed_kotlin_recv = is_kotlin_bare(callee)
+                    || nav_segs.as_deref().is_some_and(|s| {
+                        matches!(
+                            s,
+                            ["dependencies", "kotlin"] | ["project", "dependencies", "kotlin"]
+                        )
+                    });
+                if cname == "kotlin"
+                    && is_allowed_kotlin_recv
+                    && lambda_opt.is_none()
+                    && let Some(kind) = parse_kotlin_stdlib_dep_helper(&args, source)
+                {
+                    return (kind, outer_request.unwrap_or(TargetRequest::Default));
+                }
+
                 // `project(...)` or `rootProject.project(...)` only — reject `other.project(...)`!
                 let is_root_receiver = nav_segs
                     .as_deref()
@@ -2257,6 +2273,61 @@ pub fn parse_kotlin_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTarge
             }
         }
     }
+}
+
+fn parse_kotlin_stdlib_dep_helper(
+    args: &[(Option<Node<'_>>, Node<'_>)],
+    source: &str,
+) -> Option<GradleRawTargetKind> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let mut module: Option<String> = None;
+    let mut version: Option<Option<String>> = None;
+    for (idx, (name_opt, val)) in args.iter().enumerate() {
+        let key = name_opt.map(|k| node_text(k, source).trim());
+        let v = unwrap_kotlin_expr(*val);
+        match (key, idx) {
+            (Some("module"), _) | (None, 0) => {
+                if module.is_some() {
+                    return None;
+                }
+                match kotlin_string_literal(v, source) {
+                    StringExpr::Literal(m) if !m.is_empty() && !m.contains(':') => {
+                        module = Some(m);
+                    }
+                    _ => return None,
+                }
+            }
+            (Some("version"), _) | (None, 1) => {
+                if version.is_some() {
+                    return None;
+                }
+                if v.kind() == "identifier" && node_text(v, source).trim() == "null" {
+                    version = Some(None);
+                } else {
+                    match kotlin_string_literal(v, source) {
+                        StringExpr::Literal(ver) if !ver.contains(':') => {
+                            version = Some(Some(ver));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    let module = module?;
+    let coord = match version.flatten() {
+        Some(ver) => format!("org.jetbrains.kotlin:kotlin-{module}:{ver}"),
+        None => format!("org.jetbrains.kotlin:kotlin-{module}"),
+    };
+    let (group, artifact, ver) = parse_validated_external_coord(&coord)?;
+    Some(GradleRawTargetKind::ExternalCoord {
+        group,
+        artifact,
+        version: ver,
+    })
 }
 
 fn parse_kotlin_project_args(
