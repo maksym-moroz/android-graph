@@ -757,6 +757,18 @@ impl<'a> GradleResolver<'a> {
             }
         }
 
+        if dir.is_root() && !self.opts.gradle_settings.include_globs.is_empty() {
+            let paths = self.discover_include_glob_paths(&dir, &settings);
+            if !paths.is_empty() {
+                expanded_custom_includes.push(GradleIncludeSite {
+                    paths,
+                    conditional: false,
+                    dynamic: false,
+                    span: Span::point(1, 1).expect("1:1 is valid"),
+                });
+            }
+        }
+
         let mut ops: Vec<(Span, SettingsOp<'_>)> = Vec::new();
         for inc in &settings.includes {
             ops.push((inc.span, SettingsOp::Include(inc)));
@@ -1688,6 +1700,83 @@ impl<'a> GradleResolver<'a> {
             }
         }
         discovered
+    }
+
+    fn discover_include_glob_paths(
+        &self,
+        build_dir: &RepoPath,
+        settings: &GradleSettingsFacts,
+    ) -> Vec<String> {
+        let default_ignores = ["build", "src", "gradle"];
+        let extra_ignores = &self.opts.gradle_settings.ignore_dirs;
+        let included_dirs: BTreeSet<String> = settings
+            .build_inclusions
+            .iter()
+            .filter_map(|inc| match &inc.target_literal {
+                Some(DeclaredLiteral::Relative(rel)) => {
+                    join_relative_repo_path(build_dir, rel.as_str()).map(|p| p.as_str().to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        let nested_settings_dirs: BTreeSet<String> = self
+            .files_by_str
+            .iter()
+            .filter_map(|(p, rp)| {
+                let fname = rp.file_name()?;
+                if fname == "settings.gradle.kts" || fname == "settings.gradle" {
+                    let parent = p.rsplit_once('/').map(|(d, _)| d)?;
+                    Some(parent.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut discovered = BTreeSet::new();
+        for (p, rp) in &self.files_by_str {
+            let Some(fname) = rp.file_name() else {
+                continue;
+            };
+            if fname != "build.gradle.kts" && fname != "build.gradle" {
+                continue;
+            }
+            let Some((mod_dir, _)) = p.rsplit_once('/') else {
+                continue;
+            };
+            if mod_dir.is_empty() {
+                continue;
+            }
+            let skip_seg = mod_dir.split('/').any(|seg| {
+                seg.starts_with('.')
+                    || default_ignores.contains(&seg)
+                    || extra_ignores.contains(seg)
+            });
+            if skip_seg {
+                continue;
+            }
+            let under_nested = included_dirs.iter().chain(nested_settings_dirs.iter()).any(|root| {
+                mod_dir == root.as_str()
+                    || mod_dir
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if under_nested {
+                continue;
+            }
+            if self
+                .opts
+                .gradle_settings
+                .include_globs
+                .iter()
+                .any(|pat| simple_glob_match(pat, mod_dir))
+            {
+                let gradle_path = format!(":{}", mod_dir.replace('/', ":"));
+                if is_valid_gradle_project_path(&gradle_path, false) {
+                    discovered.insert(gradle_path);
+                }
+            }
+        }
+        discovered.into_iter().collect()
     }
 
     fn check_unindexed_build_scripts(&mut self) {
@@ -3350,11 +3439,24 @@ impl<'a> GradleResolver<'a> {
         let mut decl_guards: Vec<Guard> = chain_guards.to_vec();
         decl_guards.extend(dep.guards.iter().cloned());
 
-        let interp = classify_configuration(
+        let mut interp = classify_configuration(
             &dep.configuration,
             dep.source_set.as_deref(),
             dep.target_request,
         );
+        if interp.dep_role == crate::model::gradle::DepRole::Unknown
+            && let Some(&role) = self
+                .opts
+                .gradle_dependencies
+                .custom_configurations
+                .get(&dep.configuration)
+        {
+            interp = crate::gradle::classify_custom_configuration(
+                role,
+                dep.source_set.as_deref(),
+                dep.target_request,
+            );
+        }
         if interp.dep_role == crate::model::gradle::DepRole::Unknown {
             self.emit_source_diag(
                 evidence_file,
@@ -3931,7 +4033,16 @@ impl<'a> GradleResolver<'a> {
                     dep.span,
                 )
             }
-            GradleRawTargetKind::Unresolved { reason } => {
+            GradleRawTargetKind::Unresolved { reason, callee } => {
+                if let Some(name) = callee.as_deref()
+                    && self
+                        .opts
+                        .gradle_dependencies
+                        .external_helpers
+                        .contains(name)
+                {
+                    return Vec::new();
+                }
                 if !self.opts.include_unresolved_placeholders {
                     return Vec::new();
                 }
@@ -4905,4 +5016,50 @@ fn sanitize_reason_detail(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Pure segment-aware glob matcher supporting `*`, `?`, and `**` without external crate deps.
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let txt_segs: Vec<&str> = text.split('/').collect();
+    glob_segs_match(&pat_segs, &txt_segs)
+}
+
+fn glob_segs_match(pat: &[&str], txt: &[&str]) -> bool {
+    match (pat.first(), txt.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_segs_match(&pat[1..], txt)
+                || (!txt.is_empty() && glob_segs_match(pat, &txt[1..]))
+        }
+        (Some(p), Some(t)) => glob_part_match(p, t) && glob_segs_match(&pat[1..], &txt[1..]),
+        _ => false,
+    }
+}
+
+fn glob_part_match(pat: &str, txt: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = txt.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

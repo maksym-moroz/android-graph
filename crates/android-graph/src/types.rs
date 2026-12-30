@@ -43,7 +43,7 @@ pub struct FreshnessOptions {
 }
 
 impl FreshnessOptions {
-    pub const DEFAULT_QUICK_TIMEOUT_MS: u64 = 250;
+    pub const DEFAULT_QUICK_TIMEOUT_MS: u64 = 1_000;
     pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 15_000;
 
     pub const fn for_verify(verify: bool) -> Self {

@@ -63,7 +63,19 @@ fn verify_full(
         );
     }
 
-    let reader = match SafeFsReader::open_index(repo_root, IndexDiscoveryOptions::default()) {
+    let repo_cfg = match crate::config::load_repo_config(repo_root) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            return (
+                FreshnessState::Unknown,
+                Some("invalid_repo_config".to_string()),
+            );
+        }
+    };
+    let reader = match SafeFsReader::open_index(
+        repo_root,
+        IndexDiscoveryOptions::with_repo_config(&repo_cfg),
+    ) {
         Ok(r) => r,
         Err(SourceIoError::UnsupportedPlatform) => {
             return (
@@ -92,9 +104,10 @@ fn verify_full(
         QuickOutcome::AllMatched => {}
     }
 
+    let extra_room_schema_dirs: Vec<String> = repo_cfg.room.schema_dirs.iter().cloned().collect();
     // Full two-pass finalized inventory (extracting only declared-ref sources) and exact
     // input_manifest_digest comparison.
-    match capture_inventory_for_freshness(&reader, deadline) {
+    match capture_inventory_for_freshness(&reader, deadline, &extra_room_schema_dirs) {
         Ok(inventory) => finalize_freshness_against_inventory(meta, &inventory, deadline),
         Err(AppError::Io(msg)) if msg == "freshness_check_timed_out" => (
             FreshnessState::Unknown,
@@ -156,7 +169,19 @@ fn check_stored_files_bounded(
         );
     }
 
-    let reader = match SafeFsReader::open_index(repo_root, IndexDiscoveryOptions::default()) {
+    let repo_cfg = match crate::config::load_repo_config(repo_root) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            return (
+                FreshnessState::Unknown,
+                Some("invalid_repo_config".to_string()),
+            );
+        }
+    };
+    let reader = match SafeFsReader::open_index(
+        repo_root,
+        IndexDiscoveryOptions::with_repo_config(&repo_cfg),
+    ) {
         Ok(r) => r,
         Err(SourceIoError::UnsupportedPlatform) => {
             return (
@@ -573,7 +598,11 @@ room {
         // Even with matching inventory, an already-elapsed deadline MUST return Unknown (never Fresh).
         let reader = SafeFsReader::open_index(&canon, IndexDiscoveryOptions::default()).unwrap();
         let inv =
-            crate::indexer::capture_inventory_for_freshness(&reader, Instant::now() + Duration::from_secs(5))
+            crate::indexer::capture_inventory_for_freshness(
+                &reader,
+                Instant::now() + Duration::from_secs(5),
+                &[],
+            )
                 .unwrap();
         let expired = Instant::now() - Duration::from_millis(1);
         let (state, reason) = finalize_freshness_against_inventory(&meta, &inv, expired);

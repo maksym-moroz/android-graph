@@ -378,7 +378,11 @@ pub enum GradleRawTargetKind {
     CatalogLibrary { catalog: String, alias: String },
     CatalogBundle { catalog: String, alias: String },
     ExternalCoord { group: String, artifact: String, version: Option<String> },
-    Unresolved { reason: String },
+    Unresolved {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callee: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

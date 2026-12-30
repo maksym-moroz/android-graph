@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use analysis::contracts::{
-    DomainKind, EXTRACTOR_VERSION, QUERY_SEMANTICS_VERSION, RESOLVER_VERSION,
+    ConfigAssumption, DomainKind, EXTRACTOR_VERSION, QUERY_SEMANTICS_VERSION, RESOLVER_VERSION,
 };
 use analysis::model::room::{RoomDiffReport, RoomExportIssue};
 use serde::Serialize;
@@ -101,6 +101,8 @@ pub struct CliStatusJson {
     pub edge_counts_by_domain: BTreeMap<DomainKind, u64>,
     pub knowledge_counts: BTreeMap<String, u64>,
     pub top_unresolved_reasons: Vec<store::query::LimitationCount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_assumptions: Vec<ConfigAssumption>,
 }
 
 /// Resolves canonical repo directory root and effective DB path for query commands.
@@ -321,6 +323,9 @@ pub fn execute_status(
     })();
 
     let db_path_str = db_path.to_string_lossy().into_owned();
+    let config_assumptions = crate::config::load_repo_config(Path::new(canonical_root))
+        .map(|c| c.tier_b_assumptions())
+        .unwrap_or_default();
     let data = match loaded {
         Ok(d) => d,
         Err(QueryError::IndexMissing) => {
@@ -336,6 +341,7 @@ pub fn execute_status(
                 edge_counts_by_domain: BTreeMap::new(),
                 knowledge_counts: BTreeMap::new(),
                 top_unresolved_reasons: Vec::new(),
+                config_assumptions,
             });
         }
         Err(e) => return Err(e.into()),
@@ -365,6 +371,7 @@ pub fn execute_status(
         edge_counts_by_domain: data.edge_counts_by_domain,
         knowledge_counts: data.knowledge_counts,
         top_unresolved_reasons: data.top_unresolved_reasons,
+        config_assumptions,
     })
 }
 
@@ -995,6 +1002,19 @@ pub fn format_status(s: &CliStatusJson, format: OutputFormat) -> Result<String, 
         out.push_str("\nTop unresolved reasons:\n");
         for r in &s.top_unresolved_reasons {
             let _ = writeln!(out, "  - {}: {}", r.code, r.count);
+        }
+    }
+    if !s.config_assumptions.is_empty() {
+        out.push_str("\nConfig assumptions (Tier-B):\n");
+        for a in &s.config_assumptions {
+            match &a.value {
+                Some(v) => {
+                    let _ = writeln!(out, "  - {}.{} {} = {v}", a.domain, a.kind, a.key);
+                }
+                None => {
+                    let _ = writeln!(out, "  - {}.{} {}", a.domain, a.kind, a.key);
+                }
+            }
         }
     }
     Ok(out)
@@ -2100,6 +2120,7 @@ mod tests {
             }],
             freshness: None,
             unresolved_total: Some(1),
+            config_assumptions: Vec::new(),
         };
         assert!(
             format_doctor_report(&doc, OutputFormat::Text)

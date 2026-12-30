@@ -27,7 +27,7 @@ use analysis::contracts::{
 use analysis::dispatch::extract_intrinsic;
 use analysis::model::gradle::{GradleContextFacts, GradleFileFacts};
 use analysis::source::{
-    DeclaredPathRef, DeclaredResolutionOutcome, DiscoveredFile, RepoInventory,
+    DeclaredPathKind, DeclaredPathRef, DeclaredResolutionOutcome, DiscoveredFile, RepoInventory,
     RepoPath, SourceFile,
 };
 use analysis::{di, gradle, manifest, room};
@@ -89,11 +89,15 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
 
     let mut resolution_opts = ResolutionOptions::v1_default();
     let repo_cfg = crate::config::load_repo_config(&canonical_root_path)?;
-    resolution_opts.gradle_settings = repo_cfg.gradle.settings;
+    resolution_opts.apply_repo_config(&repo_cfg);
     resolution_opts.gradle_settings.merge(&opts.gradle_settings);
     let resolution_options_hash = resolution_opts.canonical_hash()?;
+    let extra_room_schema_dirs: Vec<String> = repo_cfg.room.schema_dirs.iter().cloned().collect();
 
-    let reader = SafeFsReader::open_index(&canonical_root_path, IndexDiscoveryOptions::default())?;
+    let reader = SafeFsReader::open_index(
+        &canonical_root_path,
+        IndexDiscoveryOptions::with_repo_config(&repo_cfg),
+    )?;
 
     let mut attempt = 0u8;
     loop {
@@ -114,7 +118,7 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
         };
         let cache_ref = baseline.as_ref().map(|b| &b.cached_files);
 
-        let captured = capture_finalized_inventory(&reader, cache_ref, opts.full)?;
+        let captured = capture_finalized_inventory(&reader, cache_ref, opts.full, &extra_room_schema_dirs)?;
         let input_manifest_digest =
             compute_input_manifest_digest(&captured.inventory, resolution_options_hash);
 
@@ -431,6 +435,7 @@ pub(crate) fn capture_finalized_inventory(
     reader: &SafeFsReader,
     cached_files: Option<&BTreeMap<RepoPath, IntrinsicFile>>,
     full: bool,
+    extra_room_schema_dirs: &[String],
 ) -> Result<CapturedPlan, AppError> {
     let initial = reader.discover_initial()?;
 
@@ -448,7 +453,16 @@ pub(crate) fn capture_finalized_inventory(
     )?;
 
     let (inventory, declared_refs) = loop {
-        let declared_refs = collect_declared_refs(files.values());
+        let mut declared_refs = collect_declared_refs(files.values());
+        for dir in extra_room_schema_dirs {
+            declared_refs.push(DeclaredPathRef::from_raw_literal(
+                RepoPath::root(),
+                dir,
+                DeclaredPathKind::RoomSchemaDir,
+            ));
+        }
+        declared_refs.sort();
+        declared_refs.dedup();
         let finalized = reader.finalize_inventory(&initial, &declared_refs)?;
 
         // Build O(log n) lookup over the authoritative finalized inventory and verify no previously
@@ -515,6 +529,7 @@ pub(crate) fn capture_finalized_inventory(
 pub(crate) fn capture_inventory_for_freshness(
     reader: &SafeFsReader,
     deadline: Instant,
+    extra_room_schema_dirs: &[String],
 ) -> Result<RepoInventory, AppError> {
     let dl = Some(deadline);
     check_deadline(dl)?;
@@ -542,7 +557,16 @@ pub(crate) fn capture_inventory_for_freshness(
 
     let inventory = loop {
         check_deadline(dl)?;
-        let declared_refs = collect_declared_refs(decl_files.values());
+        let mut declared_refs = collect_declared_refs(decl_files.values());
+        for dir in extra_room_schema_dirs {
+            declared_refs.push(DeclaredPathRef::from_raw_literal(
+                RepoPath::root(),
+                dir,
+                DeclaredPathKind::RoomSchemaDir,
+            ));
+        }
+        declared_refs.sort();
+        declared_refs.dedup();
         let finalized = reader.finalize_inventory(&initial, &declared_refs)?;
         check_deadline(dl)?;
 

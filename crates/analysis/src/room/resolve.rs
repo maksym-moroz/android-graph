@@ -51,7 +51,7 @@ pub fn resolve(
     facts: &[(&IntrinsicFile, &RoomFileFacts)],
     inv: &RepoInventory,
     gradle: &GradleContextFacts,
-    _opts: &ResolutionOptions,
+    opts: &ResolutionOptions,
 ) -> DomainOutput {
     let mut nodes: Vec<NodeRecord> = Vec::new();
     let mut edges: Vec<EdgeRecord> = Vec::new();
@@ -64,11 +64,18 @@ pub fn resolve(
     let mut auto_migration_evidence: Vec<AutoMigrationEvidence> = Vec::new();
     let mut diag_ord = 0usize;
 
-    let room_schema_roots: BTreeSet<&RepoPath> = gradle
+    let mut room_schema_roots: BTreeSet<RepoPath> = gradle
         .room_schema_dirs
         .iter()
         .chain(inv.room_schema_roots.iter())
+        .cloned()
         .collect();
+    for raw_dir in &opts.room.schema_dirs {
+        if let Ok(rp) = RepoPath::new_non_empty(raw_dir) {
+            room_schema_roots.insert(rp);
+        }
+    }
+    let room_schema_roots: BTreeSet<&RepoPath> = room_schema_roots.iter().collect();
 
     // 1. Collect JSON candidates (strictly order-independent).
     let mut json_files: Vec<DiscoveredJsonFile<'_>> = Vec::new();

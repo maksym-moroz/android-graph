@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use analysis::contracts::ParserKind;
+use analysis::contracts::{ConfigAssumption, ParserKind};
 use serde::{Deserialize, Serialize};
 use store::query::{GraphStatusRequest, QueryEngine, QueryError};
 
@@ -26,6 +26,8 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
     pub freshness: Option<Freshness>,
     pub unresolved_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_assumptions: Vec<ConfigAssumption>,
 }
 
 /// Runs repository accessibility, discoverability, SQLite index health, observational freshness,
@@ -34,6 +36,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
     let mut checks = Vec::new();
     let mut freshness = None;
     let mut unresolved_total = None;
+    let mut config_assumptions = Vec::new();
 
     // 1. Repository root accessibility.
     let target_root = opts
@@ -69,9 +72,33 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
         }
     };
 
-    // 2. Discoverability counts by domain category.
+    // 2. Load optional `.android-graph.toml` and discover candidates.
+    let mut discovery_opts = IndexDiscoveryOptions::default();
     if let Some((ref canonical_path, _)) = canonical_root_opt {
-        match SafeFsReader::open_index(canonical_path, IndexDiscoveryOptions::default())
+        match crate::config::load_repo_config(canonical_path) {
+            Ok(cfg) => {
+                discovery_opts = IndexDiscoveryOptions::with_repo_config(&cfg);
+                config_assumptions = cfg.tier_b_assumptions();
+                if !config_assumptions.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "config_assumptions".to_string(),
+                        status: "info".to_string(),
+                        detail: format!(
+                            "{} Tier-B assumption(s) active from .android-graph.toml",
+                            config_assumptions.len()
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "repo_config".to_string(),
+                    status: "fail".to_string(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+        match SafeFsReader::open_index(canonical_path, discovery_opts)
             .and_then(|r| r.discover_initial())
         {
             Ok(initial) => {
@@ -218,6 +245,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
         checks,
         freshness,
         unresolved_total,
+        config_assumptions,
     })
 }
 

@@ -21,7 +21,8 @@ use crate::contracts::{
 };
 use crate::model::gradle::{GradleFileFacts, GradlePropertiesFacts};
 
-pub use classify::classify_configuration;
+pub use ast_util::is_valid_gradle_configuration_name;
+pub use classify::{classify_configuration, classify_custom_configuration};
 pub use resolve::resolve;
 
 /// Phase A intrinsic extraction for Gradle settings, build scripts, catalogs, properties, and plugin sources.

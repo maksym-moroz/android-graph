@@ -1742,3 +1742,121 @@ fn android_graph_toml_change_triggers_rebuild_via_resolution_options_hash() {
         .unwrap_or(0);
     assert!(mods2 > mods1, "expected more gradle nodes after config: {mods2} vs {mods1}");
 }
+
+#[test]
+fn projections_loads_repo_config_in_standalone_and_stdin_modes_and_surfaces_assumptions() {
+    let tmp = TempDir::new("proj-repo-config");
+    tmp.write(
+        ".android-graph.toml",
+        r#"
+[gradle.dependencies]
+external_helpers = ["extLib"]
+
+[manifest]
+placeholders = { applicationId = "com.example.app" }
+"#,
+    );
+    tmp.write("settings.gradle.kts", "include(\":app\")\n");
+    tmp.write(
+        "app/build.gradle.kts",
+        "dependencies { implementation(extLib(\"junit\")) }\n",
+    );
+    tmp.write(
+        "app/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <provider android:name="androidx.core.content.FileProvider"
+      android:authorities="${applicationId}.provider"
+      android:exported="false" />
+  </application>
+</manifest>"#,
+    );
+
+    // 1. Standalone strict Gradle modules passes with Tier-B external_helpers and surfaces assumptions.
+    let g_opts = crate::types::ProjectionsEmitOptions {
+        extractor: crate::types::ExtractorKind::Modules,
+        view: None,
+        contract: 1,
+        completeness: Some("strict".to_string()),
+        projections_stdin: false,
+        repo_root: Some(tmp.path().to_path_buf()),
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let g_ctx = ProjectionsContext::from_standalone_repo(&g_opts).unwrap();
+    let g_repo = g_ctx.extract_repository().unwrap();
+    let g_out = crate::projections::gradle::emit(&g_ctx, &g_repo).unwrap();
+    assert!(
+        g_out.metadata.get("unresolved").is_none(),
+        "expected strict gradle clean with external_helpers: {:?}",
+        g_out.metadata
+    );
+    let assumptions = g_out
+        .metadata
+        .get("config_assumptions")
+        .and_then(Value::as_array)
+        .expect("config_assumptions must be present");
+    assert_eq!(assumptions.len(), 2);
+
+    // 2. Stdin mode auto-loads .android-graph.toml and resolves manifest placeholder cleanly.
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            ".android-graph.toml",
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/AndroidManifest.xml",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let req_json = json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-manifest", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    });
+    let req: super::protocol::ExtractorRequest = serde_json::from_value(req_json).unwrap();
+    let m_opts = crate::types::ProjectionsEmitOptions {
+        extractor: crate::types::ExtractorKind::Manifest,
+        view: None,
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let m_ctx = ProjectionsContext::from_request(req, &m_opts).unwrap();
+    let m_repo = m_ctx.extract_repository().unwrap();
+    let m_out = crate::projections::manifest::emit(&m_ctx, &m_repo).unwrap();
+    assert_eq!(
+        m_out.metadata.get("unresolved").and_then(Value::as_array).map(Vec::len),
+        Some(0),
+        "expected manifest placeholder resolved via .android-graph.toml: {:?}",
+        m_out.metadata
+    );
+    assert!(m_out.metadata.get("config_assumptions").is_some());
+
+    // 3. Invalid .android-graph.toml fails loud in stdin mode.
+    tmp.write(".android-graph.toml", "[unknown]\nflag = true\n");
+    let bad_req_json = json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-manifest", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    });
+    let bad_req: super::protocol::ExtractorRequest = serde_json::from_value(bad_req_json).unwrap();
+    assert!(ProjectionsContext::from_request(bad_req, &m_opts).is_err());
+}

@@ -63,6 +63,14 @@ pub struct IndexDiscoveryOptions {
     pub follow_contained_symlinks: bool,
 }
 
+impl IndexDiscoveryOptions {
+    pub fn with_repo_config(cfg: &analysis::contracts::RepoConfig) -> Self {
+        let mut opts = Self::default();
+        opts.excludes.extend(cfg.discovery.exclude_paths.iter().cloned());
+        opts
+    }
+}
+
 impl Default for IndexDiscoveryOptions {
     fn default() -> Self {
         Self {

@@ -959,6 +959,10 @@ fn exec_graph_status(
     let fetched_reasons = projected_reasons.len();
     let limit_applied = req.include_top_unresolved.then_some(req.unresolved_limit);
 
+    let config_assumptions = crate::config::load_repo_config(canonical_root_path)
+        .map(|c| c.tier_b_assumptions())
+        .unwrap_or_default();
+
     for k in (0..=fetched_reasons).rev() {
         if 2usize.saturating_mul(prefix_bytes[k]) > MAX_MCP_RESPONSE_BYTES {
             continue;
@@ -968,6 +972,7 @@ fn exec_graph_status(
             "meta": public_meta,
             "status": status,
             "freshness": freshness,
+            "config_assumptions": config_assumptions,
             "counts": {
                 "files": store_data.stored_files.len(),
                 "nodes": total_nodes,

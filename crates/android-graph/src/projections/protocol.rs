@@ -792,17 +792,74 @@ impl ProjectionsContext {
         let build_outputs =
             filter_to_project_and_scope(build_outputs_raw, &project, resolved_scope.as_deref());
 
-        let reader = SafeFsReader::open_projections(ProjectionInputs {
-            examined_root,
-            link_free_root,
+        let mut reader = SafeFsReader::open_projections(ProjectionInputs {
+            examined_root: examined_root.clone(),
+            link_free_root: link_free_root.clone(),
             project_dir: project.clone(),
-            files_list,
-            build_outputs,
+            files_list: files_list.clone(),
+            build_outputs: build_outputs.clone(),
             // Scope already enforced literally above before passing to SafeFsReader so characters
             // like `[` or `{` in resolved directory names are never misread as globs.
             scope: None,
         })
         .map_err(source_io_to_failure)?;
+
+        // Load optional `<project>/.android-graph.toml` (falling back to root if absent) strictly
+        // through the symlink-safe scoped `SafeFsReader`.
+        let mut resolution_opts = ResolutionOptions::v1_default();
+        let cfg_rel = if project.is_root() {
+            RepoPath::new_non_empty(crate::config::CONFIG_FILE_NAME).expect("static config path")
+        } else {
+            RepoPath::new_non_empty(format!(
+                "{}/{}",
+                project.as_str(),
+                crate::config::CONFIG_FILE_NAME
+            ))
+            .expect("valid project config path")
+        };
+        if files_list.iter().any(|p| p == &cfg_rel) {
+            let (raw_bytes, _) = reader.read_checked(&cfg_rel).map_err(source_io_to_failure)?;
+            let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
+                WireFailure::summary_only("invalid .android-graph.toml: file is not valid UTF-8")
+            })?;
+            let repo_cfg = crate::config::parse_repo_config(raw_str)
+                .map_err(|e| WireFailure::summary_only(e.to_string()))?;
+            if !repo_cfg.discovery.exclude_paths.is_empty() {
+                let mut builder = GlobSetBuilder::new();
+                for pat in &repo_cfg.discovery.exclude_paths {
+                    let g = GlobBuilder::new(pat)
+                        .literal_separator(true)
+                        .build()
+                        .map_err(|_| {
+                            WireFailure::summary_only(
+                                "invalid .android-graph.toml discovery.exclude_paths glob",
+                            )
+                        })?;
+                    builder.add(g);
+                }
+                let excludes = builder.build().map_err(|_| {
+                    WireFailure::summary_only(
+                        "invalid .android-graph.toml discovery.exclude_paths glob set",
+                    )
+                })?;
+                let keep = |p: &RepoPath| {
+                    let local = strip_project_prefix(p, &project).unwrap_or_else(|| p.clone());
+                    !excludes.is_match(local.as_str())
+                };
+                let filtered_files: Vec<RepoPath> = files_list.into_iter().filter(keep).collect();
+                let filtered_bos: Vec<RepoPath> = build_outputs.into_iter().filter(keep).collect();
+                reader = SafeFsReader::open_projections(ProjectionInputs {
+                    examined_root,
+                    link_free_root,
+                    project_dir: project.clone(),
+                    files_list: filtered_files,
+                    build_outputs: filtered_bos,
+                    scope: None,
+                })
+                .map_err(source_io_to_failure)?;
+            }
+            resolution_opts.apply_repo_config(&repo_cfg);
+        }
 
         let inputs = match req.projection.definition.get("inputs") {
             None => Map::new(),
@@ -815,7 +872,6 @@ impl ProjectionsContext {
         };
 
         let completeness = resolve_completeness(opts, &inputs)?;
-        let mut resolution_opts = ResolutionOptions::v1_default();
         if let Some(vals) = parse_optional_string_list_input(&inputs, "settingsIncludeCalls")? {
             resolution_opts.gradle_settings.include_calls.extend(vals);
         }
@@ -853,16 +909,19 @@ impl ProjectionsContext {
             .repo_root
             .as_ref()
             .ok_or_else(|| WireFailure::summary_only("standalone mode requires --repo <path>"))?;
-        let reader = SafeFsReader::open_index(repo_root, IndexDiscoveryOptions::default())
-            .map_err(source_io_to_failure)?;
+        let repo_cfg = crate::config::load_repo_config(repo_root)
+            .map_err(|e| WireFailure::summary_only(e.to_string()))?;
+        let reader = SafeFsReader::open_index(
+            repo_root,
+            IndexDiscoveryOptions::with_repo_config(&repo_cfg),
+        )
+        .map_err(source_io_to_failure)?;
         let completeness = match opts.completeness.as_deref() {
             Some(raw) => Completeness::parse(raw)?,
             None => default_completeness(opts.extractor),
         };
         let mut resolution_opts = ResolutionOptions::v1_default();
-        let repo_cfg = crate::config::load_repo_config(repo_root)
-            .map_err(|e| WireFailure::summary_only(e.to_string()))?;
-        resolution_opts.gradle_settings = repo_cfg.gradle.settings;
+        resolution_opts.apply_repo_config(&repo_cfg);
         resolution_opts.gradle_settings.merge(&opts.gradle_settings);
         Ok(Self {
             reader,
@@ -895,6 +954,13 @@ impl ProjectionsContext {
 
         let mut all_refs: BTreeSet<DeclaredPathRef> =
             collect_declared_refs(by_path.values()).into_iter().collect();
+        for dir in &self.resolution_opts.room.schema_dirs {
+            all_refs.insert(DeclaredPathRef::from_raw_literal(
+                self.project.clone(),
+                dir,
+                analysis::source::DeclaredPathKind::RoomSchemaDir,
+            ));
+        }
 
         let (finalized_inv, final_refs) = loop {
             let refs_vec: Vec<DeclaredPathRef> = all_refs.iter().cloned().collect();
@@ -1038,6 +1104,17 @@ impl ProjectionsContext {
         )
         .map_err(|e| WireFailure::summary_only(format!("extraction error: {e}")))?;
         Ok((bytes, intr))
+    }
+
+    /// Attaches active Tier-B `.android-graph.toml` assumptions to `metadata.config_assumptions`
+    /// whenever at least one Tier-B assumption is configured.
+    pub fn attach_config_assumptions(&self, metadata: &mut Map<String, Value>) {
+        let assumptions = self.resolution_opts.tier_b_assumptions();
+        if !assumptions.is_empty()
+            && let Ok(val) = serde_json::to_value(assumptions)
+        {
+            metadata.insert("config_assumptions".to_string(), val);
+        }
     }
 
     /// Resolves Gradle context in memory (reused by `gradle`, `room`, `manifest`, and `di`).

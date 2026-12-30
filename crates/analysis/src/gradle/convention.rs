@@ -807,6 +807,7 @@ impl<'a> KotlinPluginExtractor<'a> {
                         (
                             crate::model::gradle::GradleRawTargetKind::Unresolved {
                                 reason: "syntax_error_region".to_string(),
+                                callee: None,
                             },
                             TargetRequest::Default,
                         )

@@ -19,9 +19,9 @@ use crate::di::types::{
     QUAL_NAMED_STR_PREFIX, QUAL_NAMED_TYPE_PREFIX, make_meta, node_span, node_text,
 };
 use crate::model::di::{
-    BindingFamily, DiModuleKind, DiRawAnnotation, DiRawBindingFact, DiRawExposureFact,
-    DiRawImport, DiRawModuleFact, DiRawRequestFact, Lifetime, OriginTag, RequestContext,
-    RequestKind, RequestOwnerKind,
+    BindingFamily, DiModuleKind, DiRawAnnotation, DiRawBindingFact, DiRawCustomCall,
+    DiRawExposureFact, DiRawImport, DiRawModuleFact, DiRawRequestFact, Lifetime, OriginTag,
+    RequestContext, RequestKind, RequestOwnerKind,
 };
 use crate::provenance::Span;
 use crate::syntax::ParsedSyntax;
@@ -30,6 +30,7 @@ pub struct KoinExtractResult {
     pub modules: Vec<DiRawModuleFact>,
     pub bindings: Vec<DiRawBindingFact>,
     pub requests: Vec<DiRawRequestFact>,
+    pub custom_calls: Vec<DiRawCustomCall>,
     pub meta_annotations: Vec<DiRawAnnotation>,
     pub has_delegated_injection: bool,
     pub has_compose_injection: bool,
@@ -96,6 +97,11 @@ impl<'a> KoinFileCtx<'a> {
         clean == "Module" || clean == "org.koin.core.module.Module"
     }
 
+    fn is_scope_dsl_type(&self, ty: &str) -> bool {
+        let clean = ty.trim().trim_end_matches('?');
+        clean == "ScopeDSL" || clean == "org.koin.dsl.ScopeDSL"
+    }
+
     fn is_likely_koin_file(&self) -> bool {
         self.has_koin_module_import || self.has_koin_import
     }
@@ -113,6 +119,7 @@ pub fn extract_koin(
         modules: Vec::new(),
         bindings: Vec::new(),
         requests: Vec::new(),
+        custom_calls: Vec::new(),
         meta_annotations: Vec::new(),
         has_delegated_injection: false,
         has_compose_injection: false,
@@ -370,12 +377,12 @@ fn extract_koin_function(
         return;
     }
 
-    // `fun Module.developmentModuleAdditions() { ... }` -> KoinModuleExtension.
-    if recv.as_deref().is_some_and(|t| ctx.is_module_type(t)) && ctx.is_likely_koin_file() {
+    // `fun Module.foo() { ... }`, `fun Module.foo() = ...`, `fun ScopeDSL.foo() = scopedOf(::Bar)` -> KoinModuleExtension.
+    let is_ext_recv = recv
+        .as_deref()
+        .is_some_and(|t| ctx.is_module_type(t) || ctx.is_scope_dsl_type(t));
+    if is_ext_recv && ctx.is_likely_koin_file() {
         let Some(body) = first_child_of_kind(fn_node, "function_body") else {
-            return;
-        };
-        let Some(block) = first_child_of_kind(body, "block") else {
             return;
         };
         let mut km = KoinModule::new(
@@ -388,7 +395,56 @@ fn extract_koin_function(
             ),
             out,
         );
-        km.walk(block);
+        if let Some(block) = first_child_of_kind(body, "block") {
+            km.walk(block);
+        } else {
+            let mut has_eq = false;
+            let mut expr = None;
+            let mut c = body.walk();
+            for ch in body.children(&mut c) {
+                if ch.kind() == "=" {
+                    has_eq = true;
+                    continue;
+                }
+                if has_eq && ch.is_named() {
+                    expr = Some(ch);
+                    break;
+                }
+            }
+            if let Some(rhs) = expr {
+                let mut work = Vec::new();
+                km.parse_chain(rhs, None, &mut work);
+                let mut scope_stack: Vec<Option<String>> = vec![None];
+                while let Some(item) = work.pop() {
+                    match item {
+                        KoinBodyWork::ExitScope => {
+                            scope_stack.pop();
+                        }
+                        KoinBodyWork::EnterContainer(container, scope) => {
+                            scope_stack.push(scope);
+                            work.push(KoinBodyWork::ExitScope);
+                            let mut cc = container.walk();
+                            let children: Vec<Node<'_>> = container.children(&mut cc).collect();
+                            for ch in children.into_iter().rev() {
+                                if !ch.is_named() || ch.kind() == "lambda_parameters" {
+                                    continue;
+                                }
+                                let stmt = if ch.kind() == "statement" {
+                                    ch.named_child(0).unwrap_or(ch)
+                                } else {
+                                    ch
+                                };
+                                work.push(KoinBodyWork::Stmt(stmt));
+                            }
+                        }
+                        KoinBodyWork::Stmt(stmt) => {
+                            let cur_scope = scope_stack.last().and_then(|s| s.as_deref()).map(str::to_string);
+                            km.parse_chain(stmt, cur_scope.as_deref(), &mut work);
+                        }
+                    }
+                }
+            }
+        }
         let module_fact = km.module;
         if !module_fact.includes.is_empty()
             || !module_fact.invoked_extensions.is_empty()
@@ -802,7 +858,16 @@ impl<'a, 'src> KoinModule<'a, 'src> {
                 if is_possible_extension_call(callee_name, self.file) {
                     self.module.invoked_extensions.push(callee_name.to_string());
                 } else if !is_ignored_koin_stmt_helper(callee_name) {
-                    self.emit_custom_dsl(cur, callee_name, d.type_arg.as_deref(), current_scope);
+                    let span = node_span(self.file.syntax, cur);
+                    self.out.custom_calls.push(DiRawCustomCall {
+                        owner_module_symbol: self.module.symbol.clone(),
+                        callee: callee_name.to_string(),
+                        type_arg: d.type_arg.clone(),
+                        koin_scope_raw: current_scope.map(str::to_string),
+                        source_order: self.order,
+                        span,
+                    });
+                    self.order += 1;
                 }
                 return;
             }

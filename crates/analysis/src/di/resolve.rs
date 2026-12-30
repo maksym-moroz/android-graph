@@ -640,6 +640,7 @@ struct FileResolver<'a, 'facts> {
     facts: &'facts DiFileFacts,
     owner: &'a FileOwnership,
     index: &'a RepositoryIndex<'facts>,
+    opts: &'a ResolutionOptions,
     meta: FileMetaIndex,
     base_purpose: Purpose,
     graph: &'a mut GraphAccumulator,
@@ -695,11 +696,147 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             self.emit_binding(b, &mut owners, &mut binding_ordinals);
         }
 
+        self.emit_custom_calls(&mut owners, &mut binding_ordinals);
+
         self.emit_framework_targets(&mut owners);
 
         let mut req_ordinals: BTreeMap<String, usize> = BTreeMap::new();
         for req in &self.facts.requests {
             self.emit_request(req, &owners, &mut req_ordinals);
+        }
+    }
+
+    fn emit_custom_calls(
+        &mut self,
+        owners: &mut FileOwners,
+        binding_ordinals: &mut BTreeMap<String, usize>,
+    ) {
+        let pkg = self.pkg();
+        let sym = &self.index.symbols;
+        let base_dsl_count = self.meta.custom_dsls.len();
+        let mut custom_diag_idx = base_dsl_count;
+
+        for (call_idx, call) in self.facts.custom_calls.iter().enumerate() {
+            // 1. If no type arg, check indexed `Module`/`ScopeDSL` extensions first (zero config!).
+            if call.type_arg.is_none() {
+                let targets = resolve_koin_extension_targets(
+                    &call.callee,
+                    pkg,
+                    &self.facts.imports,
+                    sym,
+                    &self.owner.module_id,
+                    &self.owner.source_set,
+                );
+                if !targets.is_empty()
+                    && let Some((mod_id, _)) = owners.modules.get(&call.owner_module_symbol)
+                {
+                    let is_ambig = targets.len() > 1;
+                    let ev = Evidence {
+                        path: self.path.clone(),
+                        span: call.span,
+                        snippet_role: "koin_extension_call".to_string(),
+                    };
+                    for (t_idx, target_id) in targets.into_iter().enumerate() {
+                        let assessment = if is_ambig {
+                            (
+                                Knowledge::Heuristic,
+                                Some(ReasonCode::AmbiguousBinding),
+                                sanitize_reason_detail("multiple_variant_extensions"),
+                            )
+                        } else {
+                            (Knowledge::Derived, None, None)
+                        };
+                        self.graph.record_edge(
+                            "includes",
+                            (mod_id.as_node_id(), target_id.as_node_id()),
+                            &format!("ext_call:{call_idx}:{t_idx}"),
+                            assessment,
+                            json!({"extension": call.callee}),
+                            ev.clone(),
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Check declarative `[di.koin]` `*_type_arg_helpers` (Tier-A self-verifying!).
+            let helper_match = if self
+                .opts
+                .di_koin
+                .single_type_arg_helpers
+                .contains(&call.callee)
+            {
+                Some(("koin_single", crate::model::di::Lifetime::Singleton))
+            } else if self
+                .opts
+                .di_koin
+                .factory_type_arg_helpers
+                .contains(&call.callee)
+            {
+                Some(("koin_factory", crate::model::di::Lifetime::Transient))
+            } else if self
+                .opts
+                .di_koin
+                .scoped_type_arg_helpers
+                .contains(&call.callee)
+            {
+                Some(("koin_scoped", crate::model::di::Lifetime::Scoped))
+            } else {
+                None
+            };
+            if let Some((binding_kind, lifetime)) = helper_match
+                && let Some(raw_ty) = call.type_arg.as_deref()
+                && !raw_ty.trim().is_empty()
+            {
+                let binding = crate::model::di::DiRawBindingFact {
+                    family: BindingFamily::Koin,
+                    origin_tag: crate::model::di::OriginTag::Koin,
+                    owner_symbol: Some(call.owner_module_symbol.clone()),
+                    decl_signature: format!("{}<{}>", call.callee, raw_ty.trim()),
+                    binding_kind: binding_kind.to_string(),
+                    lifetime: Some(lifetime),
+                    scope_label: Some(call.callee.clone()),
+                    koin_scope_raw: call.koin_scope_raw.clone(),
+                    multibinding_kind: None,
+                    source_order: Some(call.source_order),
+                    declared_override_raw: None,
+                    exposures: vec![crate::model::di::DiRawExposureFact {
+                        declared_type: raw_ty.trim().to_string(),
+                        raw_qualifier: None,
+                        is_primary: true,
+                        span: call.span,
+                    }],
+                    alias_target: None,
+                    span: call.span,
+                };
+                self.emit_binding(&binding, owners, binding_ordinals);
+                continue;
+            }
+
+            // 3. Otherwise fail loud as `koin_custom_dsl` (preserving exact prior behavior).
+            let fp = format!(
+                "koin_dsl:{}:{}:{}",
+                crate::id::pct_enc(&call.callee),
+                crate::id::pct_enc(call.type_arg.as_deref().unwrap_or("*")),
+                crate::id::pct_enc(call.koin_scope_raw.as_deref().unwrap_or("root"))
+            );
+            let owner_key = format!("{}#{fp}#{call_idx}", call.owner_module_symbol);
+            owners.custom_dsls.insert(owner_key.clone());
+            let mut params = BTreeMap::new();
+            params.insert("dsl".to_string(), DiagnosticValue::String(call.callee.clone()));
+            self.graph.insert_diag(make_di_diagnostic(
+                ReasonCode::UnsupportedDsl,
+                DiagnosticSeverity::Info,
+                "koin_custom_dsl",
+                &format!("{}:{owner_key}", self.path.as_str()),
+                custom_diag_idx,
+                DiagnosticLocation::Source {
+                    path: self.path.clone(),
+                    span: call.span,
+                },
+                params,
+            ));
+            custom_diag_idx += 1;
         }
     }
 
@@ -1708,7 +1845,7 @@ pub fn resolve(
     facts: &[(&IntrinsicFile, &DiFileFacts)],
     _inv: &RepoInventory,
     gradle: &GradleContextFacts,
-    _opts: &ResolutionOptions,
+    opts: &ResolutionOptions,
 ) -> DomainOutput {
     let mut sorted_facts: Vec<(&IntrinsicFile, &DiFileFacts)> = facts.to_vec();
     sorted_facts.sort_by(|a, b| {
@@ -1737,6 +1874,7 @@ pub fn resolve(
             facts: di,
             owner,
             index: &index,
+            opts,
             meta,
             base_purpose,
             graph: &mut graph,

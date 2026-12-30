@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use analysis::contracts::{DomainProjections, IntrinsicFile, ParserKind, ResolutionOptions};
+use analysis::contracts::{DomainProjections, IntrinsicFile, ParserKind};
 use analysis::id::pct_enc;
 use analysis::model::manifest::{
     BooleanDeclaration, DataElement, ExportedState, StringAttribute, interpret_exported,
@@ -66,7 +66,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         &pairs,
         &repo.inventory,
         &gradle_ctx,
-        &ResolutionOptions::v1_default(),
+        &ctx.resolution_opts,
     );
 
     let DomainProjections::Manifest(ref mp) = domain_out.projections else {
@@ -100,6 +100,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 .map(|d| diag_to_unresolved_entry(d, ctx)),
         );
         metadata.insert("unresolved".to_string(), Value::Array(unresolved));
+        ctx.attach_config_assumptions(&mut metadata);
         return Ok(WireExtraction::empty_present(SCHEMA, Vec::new(), metadata));
     }
 
@@ -749,6 +750,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         Value::String("source-declarations".to_string()),
     );
     metadata.insert("unresolved".to_string(), Value::Array(unresolved));
+    ctx.attach_config_assumptions(&mut metadata);
     let any_declared_perm = entities
         .values()
         .any(|e| e.kind == "android-permission" && e.data.get("declared") == Some(&Value::Bool(true)));
