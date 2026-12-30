@@ -22,6 +22,8 @@ pub enum AppError {
     Query(#[from] QueryError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("I/O error: {0}")]
@@ -43,7 +45,7 @@ pub struct FreshnessOptions {
 }
 
 impl FreshnessOptions {
-    pub const DEFAULT_QUICK_TIMEOUT_MS: u64 = 1_000;
+    pub const DEFAULT_QUICK_TIMEOUT_MS: u64 = 250;
     pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 15_000;
 
     pub const fn for_verify(verify: bool) -> Self {
@@ -93,7 +95,6 @@ pub struct DoctorOptions {
     pub repo_root: Option<PathBuf>,
     pub db_path: Option<PathBuf>,
     pub verify: bool,
-    pub gradle_settings: GradleSettingsConfig,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

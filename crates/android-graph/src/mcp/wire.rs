@@ -419,6 +419,14 @@ pub fn map_app_error(
             None,
             None,
         ),
+        AppError::InvalidConfig(msg) => bounded_dual_error(
+            id,
+            protocol_version,
+            "INVALID_CONFIG",
+            msg,
+            Some("fix or remove .android-graph.toml and retry"),
+            None,
+        ),
         AppError::Io(_) => bounded_dual_error(
             id,
             protocol_version,

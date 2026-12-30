@@ -365,7 +365,7 @@ struct CoverageGaps {
 struct RepositoryIndex<'a> {
     symbols: SymbolIndex<'a>,
     owners: BTreeMap<String, FileOwnership>,
-    module_ids: BTreeMap<(String, String), DiModuleId>,
+    module_ids: BTreeMap<(String, usize), DiModuleId>,
     gaps: CoverageGaps,
 }
 
@@ -377,7 +377,7 @@ impl<'a> RepositoryIndex<'a> {
     ) -> Self {
         let mut symbols = SymbolIndex::default();
         let mut owners: BTreeMap<String, FileOwnership> = BTreeMap::new();
-        let mut module_ids: BTreeMap<(String, String), DiModuleId> = BTreeMap::new();
+        let mut module_ids: BTreeMap<(String, usize), DiModuleId> = BTreeMap::new();
         let mut module_ordinals: BTreeMap<String, usize> = BTreeMap::new();
         let mut gaps = CoverageGaps::default();
         let mut diag_ord = 0usize;
@@ -549,7 +549,7 @@ impl<'a> RepositoryIndex<'a> {
             }
 
             let proj_key = module_or_root_key(owner.module_id.as_ref(), &intrinsic.path);
-            for m in &di.modules {
+            for (m_idx, m) in di.modules.iter().enumerate() {
                 let fw = m.family.as_str();
                 let base_key = format!(
                     "{fw}|{}|{proj_key}|{}|{}",
@@ -570,7 +570,7 @@ impl<'a> RepositoryIndex<'a> {
                     ord,
                 );
                 module_ids.insert(
-                    (intrinsic.path.as_str().to_string(), m.symbol.clone()),
+                    (intrinsic.path.as_str().to_string(), m_idx),
                     mod_id.clone(),
                 );
 
@@ -843,11 +843,11 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
     fn emit_modules(&mut self, owners: &mut FileOwners) {
         let pkg = self.pkg();
         let sym = &self.index.symbols;
-        for m in &self.facts.modules {
+        for (m_idx, m) in self.facts.modules.iter().enumerate() {
             let Some(mod_id) = self
                 .index
                 .module_ids
-                .get(&(self.path.as_str().to_string(), m.symbol.clone()))
+                .get(&(self.path.as_str().to_string(), m_idx))
                 .cloned()
             else {
                 continue;

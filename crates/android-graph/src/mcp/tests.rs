@@ -551,6 +551,8 @@ fn publish_sample_db(repo_dir: &Path, db_path: &Path, manifest_count: usize, esc
         baseline: None,
         canonical_analysis_root: canonical_root,
         resolution_options_hash: [0u8; 32],
+        repo_config_hash: None,
+        config_assumptions: Vec::new(),
         input_manifest_digest: [1u8; 32],
         root_project_name: Some("DemoApp".to_string()),
         settings_path: Some(RepoPath::new_non_empty("settings.gradle.kts").unwrap()),

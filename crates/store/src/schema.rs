@@ -19,6 +19,8 @@ pub const MIN_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 pub const META_EXTRACTOR_VERSION: &str = "extractor_version";
 pub const META_RESOLVER_VERSION: &str = "resolver_version";
 pub const META_RESOLUTION_OPTIONS_HASH: &str = "resolution_options_hash";
+pub const META_REPO_CONFIG_HASH: &str = "repo_config_hash";
+pub const META_CONFIG_ASSUMPTIONS_JSON: &str = "config_assumptions_json";
 pub const META_DB_INSTANCE_ID: &str = "db_instance_id";
 pub const META_CANONICAL_ANALYSIS_ROOT: &str = "canonical_analysis_root";
 pub const META_ROOT_PROJECT_NAME: &str = "root_project_name";
@@ -682,6 +684,17 @@ fn parse_published_meta(map: &BTreeMap<String, String>) -> Result<SnapshotMeta, 
         .ok_or_else(|| "invalid input_manifest_digest hex".to_string())?;
     let resolution_options_hash = decode_hex32(&map[META_RESOLUTION_OPTIONS_HASH])
         .ok_or_else(|| "invalid resolution_options_hash hex".to_string())?;
+    let repo_config_hash = match map.get(META_REPO_CONFIG_HASH) {
+        Some(s) => Some(
+            decode_hex32(s).ok_or_else(|| "invalid repo_config_hash hex".to_string())?,
+        ),
+        None => None,
+    };
+    let config_assumptions = match map.get(META_CONFIG_ASSUMPTIONS_JSON) {
+        Some(s) => serde_json::from_str::<Vec<analysis::contracts::ConfigAssumption>>(s)
+            .map_err(|_| "invalid config_assumptions_json".to_string())?,
+        None => Vec::new(),
+    };
     let extractor_version: u32 = map[META_EXTRACTOR_VERSION]
         .parse()
         .map_err(|_| "invalid extractor_version".to_string())?;
@@ -713,6 +726,8 @@ fn parse_published_meta(map: &BTreeMap<String, String>) -> Result<SnapshotMeta, 
         resolver_version,
         query_semantics_version: QUERY_SEMANTICS_VERSION,
         resolution_options_hash,
+        repo_config_hash,
+        config_assumptions,
         canonical_analysis_root: map[META_CANONICAL_ANALYSIS_ROOT].clone(),
         root_project_name: map.get(META_ROOT_PROJECT_NAME).cloned(),
         settings_path_from_repo,

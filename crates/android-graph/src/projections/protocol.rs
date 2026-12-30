@@ -804,8 +804,8 @@ impl ProjectionsContext {
         })
         .map_err(source_io_to_failure)?;
 
-        // Load optional `<project>/.android-graph.toml` (falling back to root if absent) strictly
-        // through the symlink-safe scoped `SafeFsReader`.
+        // Load optional `<project>/.android-graph.toml` strictly through the symlink-safe
+        // scoped `SafeFsReader` (nested projects are intentionally isolated from repo root).
         let mut resolution_opts = ResolutionOptions::v1_default();
         let cfg_rel = if project.is_root() {
             RepoPath::new_non_empty(crate::config::CONFIG_FILE_NAME).expect("static config path")
@@ -825,26 +825,13 @@ impl ProjectionsContext {
             let repo_cfg = crate::config::parse_repo_config(raw_str)
                 .map_err(|e| WireFailure::summary_only(e.to_string()))?;
             if !repo_cfg.discovery.exclude_paths.is_empty() {
-                let mut builder = GlobSetBuilder::new();
-                for pat in &repo_cfg.discovery.exclude_paths {
-                    let g = GlobBuilder::new(pat)
-                        .literal_separator(true)
-                        .build()
-                        .map_err(|_| {
-                            WireFailure::summary_only(
-                                "invalid .android-graph.toml discovery.exclude_paths glob",
-                            )
-                        })?;
-                    builder.add(g);
-                }
-                let excludes = builder.build().map_err(|_| {
-                    WireFailure::summary_only(
-                        "invalid .android-graph.toml discovery.exclude_paths glob set",
-                    )
-                })?;
+                let exclude_pats: Vec<String> =
+                    repo_cfg.discovery.exclude_paths.iter().cloned().collect();
+                let excludes = crate::source::ExcludeMatcher::build(false, &exclude_pats)
+                    .map_err(source_io_to_failure)?;
                 let keep = |p: &RepoPath| {
                     let local = strip_project_prefix(p, &project).unwrap_or_else(|| p.clone());
-                    !excludes.is_match(local.as_str())
+                    !excludes.is_excluded_rel(&local)
                 };
                 let filtered_files: Vec<RepoPath> = files_list.into_iter().filter(keep).collect();
                 let filtered_bos: Vec<RepoPath> = build_outputs.into_iter().filter(keep).collect();
@@ -954,9 +941,19 @@ impl ProjectionsContext {
 
         let mut all_refs: BTreeSet<DeclaredPathRef> =
             collect_declared_refs(by_path.values()).into_iter().collect();
+        let cfg_anchor = if self.project.is_root() {
+            RepoPath::new_non_empty(crate::config::CONFIG_FILE_NAME).expect("static config path")
+        } else {
+            RepoPath::new_non_empty(format!(
+                "{}/{}",
+                self.project.as_str(),
+                crate::config::CONFIG_FILE_NAME
+            ))
+            .expect("valid project config anchor")
+        };
         for dir in &self.resolution_opts.room.schema_dirs {
             all_refs.insert(DeclaredPathRef::from_raw_literal(
-                self.project.clone(),
+                cfg_anchor.clone(),
                 dir,
                 analysis::source::DeclaredPathKind::RoomSchemaDir,
             ));

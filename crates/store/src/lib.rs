@@ -10,7 +10,7 @@ mod schema;
 
 use std::collections::BTreeMap;
 
-use analysis::contracts::{DomainKind, DomainOutput, IntrinsicFile};
+use analysis::contracts::{ConfigAssumption, DomainKind, DomainOutput, IntrinsicFile};
 use analysis::source::RepoPath;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,8 @@ pub struct PublicSnapshotMeta {
     pub resolver_version: u32,
     pub query_semantics_version: u32,
     pub resolution_options_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_config_hash: Option<[u8; 32]>,
     pub root_project_name: Option<String>,
     pub settings_path_from_repo: Option<RepoPath>,
     pub input_manifest_digest: [u8; 32],
@@ -53,6 +55,8 @@ pub struct SnapshotMeta {
     pub resolver_version: u32,
     pub query_semantics_version: u32,
     pub resolution_options_hash: [u8; 32],
+    pub repo_config_hash: Option<[u8; 32]>,
+    pub config_assumptions: Vec<ConfigAssumption>,
     pub canonical_analysis_root: String,
     pub root_project_name: Option<String>,
     pub settings_path_from_repo: Option<RepoPath>,
@@ -70,6 +74,7 @@ impl SnapshotMeta {
             resolver_version: self.resolver_version,
             query_semantics_version: self.query_semantics_version,
             resolution_options_hash: self.resolution_options_hash,
+            repo_config_hash: self.repo_config_hash,
             root_project_name: self.root_project_name.clone(),
             settings_path_from_repo: self.settings_path_from_repo.clone(),
             input_manifest_digest: self.input_manifest_digest,
@@ -97,6 +102,8 @@ pub struct PublicationPlan {
     pub baseline: Option<SnapshotIdentity>,
     pub canonical_analysis_root: String,
     pub resolution_options_hash: [u8; 32],
+    pub repo_config_hash: Option<[u8; 32]>,
+    pub config_assumptions: Vec<ConfigAssumption>,
     pub input_manifest_digest: [u8; 32],
     pub root_project_name: Option<String>,
     pub settings_path: Option<RepoPath>,

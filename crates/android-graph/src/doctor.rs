@@ -1,6 +1,5 @@
 //! Repository & environment doctor diagnostics (Wave 2C #1).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use analysis::contracts::{ConfigAssumption, ParserKind};
@@ -91,21 +90,22 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
                 }
             }
             Err(e) => {
+                let detail = match e {
+                    AppError::InvalidConfig(msg) => msg,
+                    _ => "failed to load .android-graph.toml".to_string(),
+                };
                 checks.push(DoctorCheck {
                     name: "repo_config".to_string(),
                     status: "fail".to_string(),
-                    detail: e.to_string(),
+                    detail,
                 });
             }
         }
         match SafeFsReader::open_index(canonical_path, discovery_opts)
-            .and_then(|r| r.discover_initial())
+            .and_then(|r| r.discover_candidate_counts())
         {
-            Ok(initial) => {
-                let mut counts: BTreeMap<ParserKind, usize> = BTreeMap::new();
-                for f in &initial.files {
-                    *counts.entry(f.parser_kind).or_insert(0) += 1;
-                }
+            Ok(counts) => {
+                let total: usize = counts.values().sum();
                 let gradle_cnt = counts.get(&ParserKind::GradleKts).copied().unwrap_or(0)
                     + counts.get(&ParserKind::GradleGroovy).copied().unwrap_or(0)
                     + counts.get(&ParserKind::Toml).copied().unwrap_or(0)
@@ -114,17 +114,12 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
                 let manifest_cnt = counts.get(&ParserKind::Xml).copied().unwrap_or(0);
                 let di_src_cnt = counts.get(&ParserKind::Kotlin).copied().unwrap_or(0)
                     + counts.get(&ParserKind::Java).copied().unwrap_or(0);
-                let status = if initial.files.is_empty() {
-                    "warn"
-                } else {
-                    "pass"
-                };
+                let status = if total == 0 { "warn" } else { "pass" };
                 checks.push(DoctorCheck {
                     name: "discovery".to_string(),
                     status: status.to_string(),
                     detail: format!(
-                        "scope=initial_candidates, total={}, gradle={gradle_cnt}, room_json={room_cnt}, manifests={manifest_cnt}, kt_java={di_src_cnt}",
-                        initial.files.len()
+                        "scope=initial_candidates, total={total}, gradle={gradle_cnt}, room_json={room_cnt}, manifests={manifest_cnt}, kt_java={di_src_cnt}"
                     ),
                 });
             }
@@ -181,9 +176,14 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport, AppError> {
                         &status.stored_files,
                         &f_opts,
                     );
-                    let f_status = match f.state {
-                        FreshnessState::Fresh => "pass",
-                        FreshnessState::Stale | FreshnessState::Unknown => "warn",
+                    let f_status = match (f.state, f.reason.as_deref()) {
+                        (FreshnessState::Fresh, _) => "pass",
+                        (
+                            FreshnessState::Unknown,
+                            Some("unverified_quick_check_no_divergence_observed")
+                            | Some("verification_not_requested"),
+                        ) => "info",
+                        (FreshnessState::Stale | FreshnessState::Unknown, _) => "warn",
                     };
                     let f_detail = match &f.reason {
                         Some(r) => format!("{:?} ({r})", f.state),
@@ -358,7 +358,6 @@ mod tests {
             repo_root: Some(dir.join("does-not-exist")),
             db_path: Some(db.clone()),
             verify: false,
-            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(!missing.ok);
@@ -368,7 +367,6 @@ mod tests {
             repo_root: Some(repo.clone()),
             db_path: Some(db.clone()),
             verify: false,
-            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(unindexed.ok);
@@ -395,7 +393,6 @@ mod tests {
             repo_root: Some(repo.clone()),
             db_path: Some(db.clone()),
             verify: true,
-            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(fresh.ok);
@@ -412,7 +409,6 @@ mod tests {
             repo_root: Some(repo),
             db_path: Some(db),
             verify: true,
-            gradle_settings: Default::default(),
         })
         .unwrap();
         assert!(stale.ok);

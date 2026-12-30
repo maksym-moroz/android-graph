@@ -505,10 +505,12 @@ fn lower_room_projections(
                     .map_err(map_sqlite_error)?;
             }
 
-            for fk in &table.foreign_keys {
+            for (fk_idx, fk) in table.foreign_keys.iter().enumerate() {
                 let matched_edge = find_matching_fk_edge(
                     fk_edges_by_from.get(table_id.as_str()).map(Vec::as_slice),
+                    table_id.as_str(),
                     ver_id.as_str(),
+                    fk_idx,
                     fk,
                     &used_fk_edges,
                 )?;
@@ -691,7 +693,9 @@ fn is_room_fk_edge_kind(kind: &str) -> bool {
 
 fn find_matching_fk_edge<'a>(
     candidates: Option<&[&'a EdgeRecord]>,
+    table_id: &str,
     schema_version_id: &str,
+    fk_idx: usize,
     fk: &RoomForeignKey,
     used: &BTreeSet<&str>,
 ) -> Result<&'a EdgeRecord, StoreError> {
@@ -705,6 +709,13 @@ fn find_matching_fk_edge<'a>(
         &analysis::id::RoomSchemaVersionId::from_raw(schema_version_id)
             .map_err(|e| StoreError::CorruptIndex(e.to_string()))?,
         &fk.to_table_name,
+    );
+    let expected_edge_id = analysis::id::EdgeId::new(
+        "room_fk",
+        &analysis::id::NodeId::from_raw(table_id.to_string())
+            .map_err(|e| StoreError::CorruptIndex(e.to_string()))?,
+        &expected_to_id.as_node_id(),
+        &format!("fk_{fk_idx}"),
     );
     let mut matches: Vec<&'a EdgeRecord> = Vec::new();
     for edge in candidates {
@@ -757,11 +768,17 @@ fn find_matching_fk_edge<'a>(
             "missing canonical room_fk edge for target '{}'",
             fk.to_table_name
         ))),
-        _ => Err(StoreError::CorruptIndex(format!(
-            "ambiguous canonical room_fk edges ({} matches) for target '{}'",
-            matches.len(),
-            fk.to_table_name
-        ))),
+        _ => {
+            if let Some(exact) = matches
+                .iter()
+                .copied()
+                .find(|e| e.id().as_str() == expected_edge_id.as_str())
+            {
+                return Ok(exact);
+            }
+            matches.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+            Ok(matches[0])
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use rmcp::service::{QuitReason, serve_server};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::stdio_pipes;
 
+use crate::source::SourceIoError;
 use crate::types::{AppError, McpServeOptions, default_db_path};
 
 use self::server::{AndroidGraphMcpServer, BoundedTransport};
@@ -21,8 +22,11 @@ use self::wire::MAX_REQUEST_LINE_BYTES;
 /// Uses a single-threaded Tokio runtime with `.enable_all()` so `rmcp`'s `sleep_until` shutdown
 /// drain never panics on a missing timer driver. Never writes non-protocol bytes to stdout.
 pub fn run_mcp_serve(opts: &McpServeOptions) -> Result<(), AppError> {
-    let canonical_root_path = std::fs::canonicalize(&opts.repo_root)
-        .map_err(|e| AppError::Io(format!("failed to canonicalize repo root: {e}")))?;
+    let canonical_root_path =
+        std::fs::canonicalize(&opts.repo_root).map_err(|_| SourceIoError::RootInaccessible)?;
+    if !canonical_root_path.is_dir() {
+        return Err(SourceIoError::RootInaccessible.into());
+    }
     let canonical_root = canonical_root_path
         .to_str()
         .ok_or_else(|| AppError::InvalidArgument("repo_root must be valid UTF-8".to_string()))?

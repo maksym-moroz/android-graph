@@ -279,6 +279,11 @@ impl QueryEngine {
         Ok(engine)
     }
 
+    /// Reads only snapshot metadata inside a short read transaction (zero graph/file scans).
+    pub fn snapshot_meta(&self) -> Result<SnapshotMeta, QueryError> {
+        self.with_read_tx(|_, meta| Ok(meta.clone()))
+    }
+
     fn with_read_tx<T>(
         &self,
         f: impl FnOnce(&Connection, &SnapshotMeta) -> Result<T, QueryError>,

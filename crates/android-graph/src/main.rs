@@ -188,6 +188,7 @@ fn classify_app_error(err: &AppError) -> (&'static str, String) {
             ),
         },
         AppError::InvalidArgument(_) => ("INVALID_ARGUMENT", "invalid argument".to_string()),
+        AppError::InvalidConfig(msg) => ("INVALID_CONFIG", msg.clone()),
         AppError::Unsupported(_) => ("UNSUPPORTED", "operation is not supported".to_string()),
         AppError::Io(_) => ("IO_ERROR", "I/O operation failed".to_string()),
     }

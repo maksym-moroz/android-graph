@@ -122,26 +122,33 @@ pub fn resolve_query_paths(args: &QueryArgs) -> Result<(String, std::path::PathB
     Ok((canonical_root, db_path))
 }
 
-/// Loads metadata + stored files from `qe`, strictly drops `qe` BEFORE invoking
-/// [`crate::freshness::assess_freshness`], guarantees same-snapshot binding by checking
-/// `status_data.meta.identity == query_identity`, and propagates operational store errors.
+/// Checks snapshot identity + live `.android-graph.toml` hash only (zero graph counts or
+/// source-file scans), strictly closing `qe` before touching the filesystem.
 fn assess_same_snapshot_freshness(
     qe: QueryEngine,
     query_identity: &SnapshotIdentity,
     canonical_root: &str,
 ) -> Result<Freshness, AppError> {
     let started = now_utc_rfc3339();
-    let status_res = qe.graph_status(&GraphStatusRequest {
-        verify: false,
-        include_top_unresolved: false,
-        unresolved_limit: 0,
-    });
-    // Strictly close the SQLite read handle BEFORE running any filesystem freshness check.
+    let meta_res = qe.snapshot_meta();
     drop(qe);
-
-    resolve_freshness_from_status(query_identity, status_res, canonical_root, started)
+    match meta_res {
+        Ok(meta) if &meta.identity == query_identity => {
+            Ok(crate::freshness::assess_config_only(
+                Path::new(canonical_root),
+                &meta,
+            ))
+        }
+        Ok(_) => Ok(unknown_freshness(
+            "SNAPSHOT_ROTATED_DURING_FRESHNESS_CHECK",
+            started,
+            now_utc_rfc3339(),
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
+#[cfg(test)]
 fn resolve_freshness_from_status(
     query_identity: &SnapshotIdentity,
     status_res: Result<GraphStatusStoreData, QueryError>,
@@ -149,12 +156,12 @@ fn resolve_freshness_from_status(
     started: String,
 ) -> Result<Freshness, AppError> {
     match status_res {
-        Ok(data) if &data.meta.identity == query_identity => Ok(crate::freshness::assess_freshness(
-            Path::new(canonical_root),
-            &data.meta,
-            &data.stored_files,
-            &FreshnessOptions::default(),
-        )),
+        Ok(data) if &data.meta.identity == query_identity => {
+            Ok(crate::freshness::assess_config_only(
+                Path::new(canonical_root),
+                &data.meta,
+            ))
+        }
         Ok(_) => Ok(unknown_freshness(
             "SNAPSHOT_ROTATED_DURING_FRESHNESS_CHECK",
             started,
@@ -323,9 +330,8 @@ pub fn execute_status(
     })();
 
     let db_path_str = db_path.to_string_lossy().into_owned();
-    let config_assumptions = crate::config::load_repo_config(Path::new(canonical_root))
-        .map(|c| c.tier_b_assumptions())
-        .unwrap_or_default();
+    // Validate live `.android-graph.toml` loudly (never swallow invalid config as empty assumptions).
+    let live_cfg = crate::config::load_repo_config(Path::new(canonical_root))?;
     let data = match loaded {
         Ok(d) => d,
         Err(QueryError::IndexMissing) => {
@@ -341,13 +347,13 @@ pub fn execute_status(
                 edge_counts_by_domain: BTreeMap::new(),
                 knowledge_counts: BTreeMap::new(),
                 top_unresolved_reasons: Vec::new(),
-                config_assumptions,
+                config_assumptions: live_cfg.tier_b_assumptions(),
             });
         }
         Err(e) => return Err(e.into()),
     };
 
-    // SQLite handle is now strictly closed.
+    // SQLite handle is now strictly closed. Report persisted snapshot assumptions (not live disk).
     let freshness = crate::freshness::assess_freshness(
         Path::new(canonical_root),
         &data.meta,
@@ -358,6 +364,7 @@ pub fn execute_status(
         FreshnessState::Stale => "stale",
         FreshnessState::Fresh | FreshnessState::Unknown => "ok",
     };
+    let config_assumptions = data.meta.config_assumptions.clone();
 
     Ok(CliStatusJson {
         status: status.to_string(),
@@ -1763,6 +1770,8 @@ mod tests {
                 baseline: None,
                 canonical_analysis_root: root.to_string(),
                 resolution_options_hash: [0u8; 32],
+                repo_config_hash: None,
+                config_assumptions: Vec::new(),
                 input_manifest_digest: [if include_extra_dep { 9 } else { 8 }; 32],
                 root_project_name: Some("Demo".to_string()),
                 settings_path: None,
@@ -2060,6 +2069,8 @@ mod tests {
             resolver_version: report.base.resolver_version,
             query_semantics_version: report.base.query_semantics_version,
             resolution_options_hash: report.base.resolution_options_hash,
+            repo_config_hash: None,
+            config_assumptions: Vec::new(),
             canonical_analysis_root: "/repo-b".to_string(),
             root_project_name: None,
             settings_path_from_repo: None,

@@ -702,8 +702,6 @@ pub struct DoctorArgs {
     /// Output format (deterministic text default; never sniffs TTY).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
-    #[command(flatten)]
-    pub gradle_settings: GradleSettingsArgs,
 }
 
 impl DoctorArgs {
@@ -712,7 +710,6 @@ impl DoctorArgs {
             repo_root: self.repo.clone(),
             db_path: self.db.clone(),
             verify: self.verify,
-            gradle_settings: self.gradle_settings.to_config(),
         }
     }
 }

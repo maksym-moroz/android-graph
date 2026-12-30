@@ -22,12 +22,13 @@ use crate::lower::{
     lower_domain, lower_file_diagnostics, verify_di_exposes_match, verify_foreign_keys,
 };
 use crate::schema::{
-    DbState, META_CANONICAL_ANALYSIS_ROOT, META_CANONICAL_DIGEST, META_DB_INSTANCE_ID,
-    META_EXTRACTOR_VERSION, META_GIT_COMMIT, META_GIT_DIRTY, META_INDEXED_AT,
-    META_INPUT_MANIFEST_DIGEST, META_RESOLUTION_OPTIONS_HASH, META_RESOLVER_VERSION,
-    META_ROOT_PROJECT_NAME, META_SETTINGS_PATH_FROM_REPO, META_WRITE_GENERATION, blob_to_array32,
-    check_analysis_versions, check_sqlite_version, encode_hex32, inspect_db_state,
-    install_schema_in_tx, map_sqlite_error, read_meta_value, set_optional_meta, upsert_meta_value,
+    DbState, META_CANONICAL_ANALYSIS_ROOT, META_CANONICAL_DIGEST, META_CONFIG_ASSUMPTIONS_JSON,
+    META_DB_INSTANCE_ID, META_EXTRACTOR_VERSION, META_GIT_COMMIT, META_GIT_DIRTY, META_INDEXED_AT,
+    META_INPUT_MANIFEST_DIGEST, META_REPO_CONFIG_HASH, META_RESOLUTION_OPTIONS_HASH,
+    META_RESOLVER_VERSION, META_ROOT_PROJECT_NAME, META_SETTINGS_PATH_FROM_REPO,
+    META_WRITE_GENERATION, blob_to_array32, check_analysis_versions, check_sqlite_version,
+    encode_hex32, inspect_db_state, install_schema_in_tx, map_sqlite_error, read_meta_value,
+    set_optional_meta, upsert_meta_value,
 };
 use crate::{BaselineSnapshot, PublicationPlan, PublishReceipt, SnapshotIdentity, StoreError};
 
@@ -839,6 +840,21 @@ fn publish_in_tx(
         META_RESOLUTION_OPTIONS_HASH,
         &encode_hex32(&plan.resolution_options_hash),
     )?;
+    let repo_cfg_hex = plan.repo_config_hash.as_ref().map(encode_hex32);
+    set_optional_meta(conn, META_REPO_CONFIG_HASH, repo_cfg_hex.as_deref())?;
+    let assumptions_json = if plan.config_assumptions.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&plan.config_assumptions)
+                .map_err(|e| StoreError::CorruptIndex(format!("config_assumptions serialize: {e}")))?,
+        )
+    };
+    set_optional_meta(
+        conn,
+        META_CONFIG_ASSUMPTIONS_JSON,
+        assumptions_json.as_deref(),
+    )?;
     upsert_meta_value(
         conn,
         META_CANONICAL_ANALYSIS_ROOT,
@@ -893,6 +909,8 @@ fn is_true_noop(
     }
     if plan.input_manifest_digest != meta.input_manifest_digest
         || plan.resolution_options_hash != meta.resolution_options_hash
+        || plan.repo_config_hash != meta.repo_config_hash
+        || plan.config_assumptions != meta.config_assumptions
         || plan.root_project_name != meta.root_project_name
         || plan.settings_path != meta.settings_path_from_repo
         || plan.git_commit != meta.git_commit

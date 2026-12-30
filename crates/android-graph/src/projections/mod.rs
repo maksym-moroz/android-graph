@@ -13,7 +13,7 @@ mod room;
 mod tests;
 
 use crate::projections::protocol::{
-    ProjectionsContext, WireFailure, decode_stdin_request, publish_extraction, publish_failure,
+    ProjectionsContext, decode_stdin_request, publish_extraction, publish_failure,
 };
 use crate::types::{AppError, ExtractorKind, ExtractorView, ProjectionsEmitOptions};
 
@@ -23,16 +23,11 @@ use crate::types::{AppError, ExtractorKind, ExtractorView, ProjectionsEmitOption
 /// `1` on structured `protocolVersion: 0` failure report).
 pub fn run_projections_emit(opts: &ProjectionsEmitOptions) -> Result<i32, AppError> {
     if opts.projections_stdin {
-        // Decode stdin FIRST so any subsequent validation error (including `--view`, `--contract`,
-        // `protocolVersion`, `git-objects`, bad `files.json`, or inaccessible repo) still publishes
-        // its structured failure report to `result.file` when supplied!
+        // Decode stdin FIRST so any subsequent validation error (`--contract`, `protocolVersion`,
+        // `git-objects`, bad `files.json`, or inaccessible repo) still publishes its structured
+        // failure report to `result.file` when supplied!
         let (req_res, result_target) = decode_stdin_request();
         let target_ref = result_target.as_ref();
-
-        if opts.view.is_some() && opts.extractor != ExtractorKind::Di {
-            let fail = WireFailure::summary_only("--view is only valid with --extractor di");
-            return publish_failure(&fail, target_ref, opts.out_path.as_deref());
-        }
 
         let req = match req_res {
             Ok(r) => r,
@@ -45,11 +40,6 @@ pub fn run_projections_emit(opts: &ProjectionsEmitOptions) -> Result<i32, AppErr
         };
 
         return execute_and_publish(&ctx, opts, target_ref);
-    }
-
-    if opts.view.is_some() && opts.extractor != ExtractorKind::Di {
-        let fail = WireFailure::summary_only("--view is only valid with --extractor di");
-        return publish_failure(&fail, None, opts.out_path.as_deref());
     }
 
     let ctx = match ProjectionsContext::from_standalone_repo(opts) {

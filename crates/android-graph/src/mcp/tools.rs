@@ -97,7 +97,7 @@ pub struct ModuleBlastRadiusArgs {
     /// Output section: "summary" (default) or an impact/unresolved bucket.
     #[serde(default = "default_summary")]
     pub section: String,
-    /// Include test and codegen components during traversal (default: true).
+    /// Include test components during traversal (default: true).
     #[serde(default = "default_true")]
     pub include_tests: bool,
     /// Include unresolved rows when querying section="unresolved" (default: true).
@@ -903,6 +903,21 @@ fn exec_graph_status(
         return bounded_dual_error(id, protocol_version, "CANCELLED", "request cancelled", None, None);
     }
 
+    if let Err(err) = crate::config::load_repo_config(canonical_root_path) {
+        let msg = match err {
+            crate::types::AppError::InvalidConfig(m) => m,
+            _ => "failed to load .android-graph.toml".to_string(),
+        };
+        return bounded_dual_error(
+            id,
+            protocol_version,
+            "INVALID_CONFIG",
+            &msg,
+            Some("fix or remove .android-graph.toml and retry"),
+            None,
+        );
+    }
+
     let freshness_opts = FreshnessOptions::for_verify(req.verify);
     let freshness = assess_freshness(
         canonical_root_path,
@@ -959,20 +974,42 @@ fn exec_graph_status(
     let fetched_reasons = projected_reasons.len();
     let limit_applied = req.include_top_unresolved.then_some(req.unresolved_limit);
 
-    let config_assumptions = crate::config::load_repo_config(canonical_root_path)
-        .map(|c| c.tier_b_assumptions())
-        .unwrap_or_default();
+    let projected_assumptions: Vec<Value> = store_data
+        .meta
+        .config_assumptions
+        .iter()
+        .map(|a| json!(a))
+        .collect();
+    let assumptions_prefix_bytes = cumulative_json_bytes(&projected_assumptions);
+    let total_assumptions = projected_assumptions.len();
 
+    // First trim top_unresolved_reasons while keeping all assumptions if possible;
+    // if assumptions alone exceed the 32 KiB wire budget, trim assumptions too so
+    // graph_status remains usable instead of failing with ITEM_TOO_LARGE.
+    let mut reason_budget_attempts = Vec::with_capacity(fetched_reasons + 1);
     for k in (0..=fetched_reasons).rev() {
-        if 2usize.saturating_mul(prefix_bytes[k]) > MAX_MCP_RESPONSE_BYTES {
+        reason_budget_attempts.push((total_assumptions, k));
+    }
+    for a in (0..total_assumptions).rev() {
+        reason_budget_attempts.push((a, 0));
+    }
+
+    for (a_len, k) in reason_budget_attempts {
+        if 2usize
+            .saturating_mul(prefix_bytes[k].saturating_add(assumptions_prefix_bytes[a_len]))
+            > MAX_MCP_RESPONSE_BYTES
+        {
             continue;
         }
         let wire_truncated = k < fetched_reasons;
+        let assumptions_wire_truncated = a_len < total_assumptions;
         let payload = json!({
             "meta": public_meta,
             "status": status,
             "freshness": freshness,
-            "config_assumptions": config_assumptions,
+            "config_assumptions": &projected_assumptions[..a_len],
+            "config_assumptions_total": total_assumptions,
+            "config_assumptions_wire_truncated": assumptions_wire_truncated,
             "counts": {
                 "files": store_data.stored_files.len(),
                 "nodes": total_nodes,
