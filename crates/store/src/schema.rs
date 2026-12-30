@@ -1,4 +1,4 @@
-//! Canonical SQLite schema (`STRICT`, 22 tables, 24 indexes, `PRAGMA user_version = 1`),
+//! Canonical SQLite schema (`STRICT`, 22 tables, 24 indexes, `PRAGMA user_version = 3`),
 //! 4-state DB lifecycle inspection, metadata helpers, and error mapping.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use crate::{SnapshotIdentity, SnapshotMeta, StoreError};
 
 /// Sole physical schema compatibility gate (`PRAGMA user_version`).
-pub const SCHEMA_USER_VERSION: i64 = 1;
+pub const SCHEMA_USER_VERSION: i64 = 3;
 
 /// Minimum bundled SQLite version required for WAL-reset corruption safety + `STRICT` tables.
 pub const MIN_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
@@ -19,6 +19,8 @@ pub const MIN_SQLITE_VERSION: (u32, u32, u32) = (3, 51, 3);
 pub const META_EXTRACTOR_VERSION: &str = "extractor_version";
 pub const META_RESOLVER_VERSION: &str = "resolver_version";
 pub const META_RESOLUTION_OPTIONS_HASH: &str = "resolution_options_hash";
+pub const META_REPO_CONFIG_HASH: &str = "repo_config_hash";
+pub const META_CONFIG_ASSUMPTIONS_JSON: &str = "config_assumptions_json";
 pub const META_DB_INSTANCE_ID: &str = "db_instance_id";
 pub const META_CANONICAL_ANALYSIS_ROOT: &str = "canonical_analysis_root";
 pub const META_ROOT_PROJECT_NAME: &str = "root_project_name";
@@ -394,28 +396,45 @@ CREATE TABLE manifest_intent_filters (
 
 CREATE TABLE di_modules (
     node_id              TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    binding_family       TEXT NOT NULL CHECK(binding_family IN ('dagger','koin')),
-    kind                 TEXT NOT NULL CHECK(kind IN ('dagger_module','koin_module','koin_module_extension','expect_module_ref')),
+    binding_family       TEXT NOT NULL CHECK(binding_family IN ('dagger','koin','metro')),
+    kind                 TEXT NOT NULL CHECK(kind IN (
+                             'dagger_module','koin_module','koin_module_extension','expect_module_ref',
+                             'metro_graph','metro_graph_extension','metro_binding_container'
+                         )),
     build_id             TEXT NOT NULL,
     gradle_project_id    TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
     source_set           TEXT NOT NULL,
     purpose              TEXT NOT NULL CHECK(purpose IN ('production','test_support','test','test_replacement','unknown')),
     installed_in_json    TEXT NOT NULL CHECK(json_valid(installed_in_json) AND json_type(installed_in_json) = 'array'),
     replaces_json        TEXT NOT NULL CHECK(json_valid(replaces_json) AND json_type(replaces_json) = 'array'),
-    implements_expect_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED
+    scopes_json          TEXT NOT NULL CHECK(json_valid(scopes_json) AND json_type(scopes_json) = 'array'),
+    excludes_json        TEXT NOT NULL CHECK(json_valid(excludes_json) AND json_type(excludes_json) = 'array'),
+    implements_expect_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK(
+        (binding_family = 'dagger' AND kind = 'dagger_module')
+     OR (binding_family = 'koin' AND kind IN ('koin_module','koin_module_extension','expect_module_ref'))
+     OR (binding_family = 'metro' AND kind IN ('metro_graph','metro_graph_extension','metro_binding_container'))
+    )
 ) STRICT;
 
 CREATE TABLE di_bindings (
     node_id           TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    binding_family    TEXT NOT NULL CHECK(binding_family IN ('dagger','koin')),
-    origin_tag        TEXT NOT NULL CHECK(origin_tag IN ('hilt','dagger','jsr330','koin')),
+    binding_family    TEXT NOT NULL CHECK(binding_family IN ('dagger','koin','metro')),
+    origin_tag        TEXT NOT NULL CHECK(origin_tag IN ('hilt','dagger','jsr330','koin','metro')),
     owner_kind        TEXT NOT NULL CHECK(owner_kind IN ('module','class')),
     owner_id          TEXT NOT NULL REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
     gradle_project_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED,
     build_id          TEXT NOT NULL,
     source_set        TEXT NOT NULL,
     purpose           TEXT NOT NULL CHECK(purpose IN ('production','test_support','test','test_replacement','unknown')),
-    binding_kind      TEXT NOT NULL,
+    binding_kind      TEXT NOT NULL CHECK(
+                          binding_kind IN (
+                              'constructor','provider','alias','instance_binding',
+                              'multibind_declaration','optional_binding','contributes_binding',
+                              'koin_single','koin_factory','koin_scoped','koin_viewModel','koin_worker',
+                              'koin_singleOf','koin_factoryOf','koin_scopedOf','koin_viewModelOf','koin_workerOf'
+                          )
+                      ),
     lifetime          TEXT CHECK(lifetime IS NULL OR lifetime IN ('singleton','scoped','transient')),
     scope_label       TEXT,
     koin_scope_kind   TEXT CHECK(koin_scope_kind IS NULL OR koin_scope_kind IN ('root','qualified','unknown')),
@@ -425,6 +444,17 @@ CREATE TABLE di_bindings (
     CHECK(
         (binding_family = 'koin' AND origin_tag = 'koin' AND koin_scope_kind IS NOT NULL AND declared_override != 'not_applicable')
      OR (binding_family = 'dagger' AND origin_tag IN ('hilt','dagger','jsr330') AND koin_scope_kind IS NULL AND declared_override = 'not_applicable' AND source_order IS NULL)
+     OR (binding_family = 'metro' AND origin_tag = 'metro' AND koin_scope_kind IS NULL AND declared_override = 'not_applicable' AND source_order IS NULL)
+    ),
+    CHECK(
+        (binding_family = 'koin' AND binding_kind IN (
+            'koin_single','koin_factory','koin_scoped','koin_viewModel','koin_worker',
+            'koin_singleOf','koin_factoryOf','koin_scopedOf','koin_viewModelOf','koin_workerOf'
+        ))
+     OR (binding_family IN ('dagger','metro') AND binding_kind IN (
+            'constructor','provider','alias','instance_binding',
+            'multibind_declaration','optional_binding','contributes_binding'
+        ))
     )
 ) STRICT;
 
@@ -682,6 +712,17 @@ fn parse_published_meta(map: &BTreeMap<String, String>) -> Result<SnapshotMeta, 
         .ok_or_else(|| "invalid input_manifest_digest hex".to_string())?;
     let resolution_options_hash = decode_hex32(&map[META_RESOLUTION_OPTIONS_HASH])
         .ok_or_else(|| "invalid resolution_options_hash hex".to_string())?;
+    let repo_config_hash = match map.get(META_REPO_CONFIG_HASH) {
+        Some(s) => Some(
+            decode_hex32(s).ok_or_else(|| "invalid repo_config_hash hex".to_string())?,
+        ),
+        None => None,
+    };
+    let config_assumptions = match map.get(META_CONFIG_ASSUMPTIONS_JSON) {
+        Some(s) => serde_json::from_str::<Vec<analysis::contracts::ConfigAssumption>>(s)
+            .map_err(|_| "invalid config_assumptions_json".to_string())?,
+        None => Vec::new(),
+    };
     let extractor_version: u32 = map[META_EXTRACTOR_VERSION]
         .parse()
         .map_err(|_| "invalid extractor_version".to_string())?;
@@ -713,6 +754,8 @@ fn parse_published_meta(map: &BTreeMap<String, String>) -> Result<SnapshotMeta, 
         resolver_version,
         query_semantics_version: QUERY_SEMANTICS_VERSION,
         resolution_options_hash,
+        repo_config_hash,
+        config_assumptions,
         canonical_analysis_root: map[META_CANONICAL_ANALYSIS_ROOT].clone(),
         root_project_name: map.get(META_ROOT_PROJECT_NAME).cloned(),
         settings_path_from_repo,

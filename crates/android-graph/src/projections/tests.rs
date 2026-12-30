@@ -890,6 +890,58 @@ val koinMod = module {
         let err = di::emit(&ctx_k, &repo_k, ExtractorView::Di)
             .expect_err("Koin multi-exposure must fail loudly in both modes");
         assert!(err.summary.contains("multi-service exposure"));
+        assert_eq!(
+            err.first.as_deref().and_then(|d| d.code.as_deref()),
+            Some("MULTI_SERVICE_EXPOSURE")
+        );
+    }
+
+    // 2b. Remaining Koin single / factory (`koin_factory`) bindings MUST fail loudly with
+    //     `UNSUPPORTED_DI_FAMILY` under `ExtractorView::Di` (closing the `koin_factory` loophole).
+    for (name, body) in [
+        ("KoinSingle", "single { ToggleLogger() }"),
+        ("KoinFactory", "factory { ToggleLogger() }"),
+    ] {
+        let tmp_kf = TempDir::new(&format!("di-koin-{name}"));
+        tmp_kf.write(
+            "app/src/main/kotlin/com/example/KoinOnly.kt",
+            &format!(
+                r#"
+package com.example
+import org.koin.dsl.module
+
+class ToggleLogger
+
+val koinOnly = module {{
+    {body}
+}}
+"#
+            ),
+        );
+        let kf_files =
+            write_files_list(&tmp_kf, "_files.json", &["app/src/main/kotlin/com/example/KoinOnly.kt"]);
+        for mode in ["strict", "exploration"] {
+            let req_kf = make_request(
+                tmp_kf.path(),
+                &kf_files,
+                "",
+                None,
+                None,
+                json!({"completeness": mode}),
+                None,
+            );
+            let ctx_kf =
+                ProjectionsContext::from_request(req_kf, &default_opts(ExtractorKind::Di)).unwrap();
+            let repo_kf = ctx_kf.extract_repository().unwrap();
+            let err = di::emit(&ctx_kf, &repo_kf, ExtractorView::Di)
+                .expect_err("Koin single/factory must be rejected by strict android-di");
+            assert_eq!(
+                err.first.as_deref().and_then(|d| d.code.as_deref()),
+                Some("UNSUPPORTED_DI_FAMILY"),
+                "expected UNSUPPORTED_DI_FAMILY for {name} ({mode}), got: {}",
+                err.summary
+            );
+        }
     }
 
     // 3. `--view graph` emits lossless unified graph for Koin multi-exposure!
@@ -1859,4 +1911,354 @@ placeholders = { applicationId = "com.example.app" }
     });
     let bad_req: super::protocol::ExtractorRequest = serde_json::from_value(bad_req_json).unwrap();
     assert!(ProjectionsContext::from_request(bad_req, &m_opts).is_err());
+}
+
+#[test]
+fn slice4_strict_completeness_and_absent_config_assumptions() {
+    let tmp = TempDir::new("slice4_strict");
+    tmp.write(
+        ".android-graph.toml",
+        "[manifest.placeholders]\nAPP_HOST = \"example.com\"\n",
+    );
+    tmp.write(
+        "app/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<application>
+  <activity android:name=".MainActivity" android:exported="${UNRESOLVED_FLAG}" />
+</application>
+</manifest>"#,
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            ".android-graph.toml",
+            "app/src/main/AndroidManifest.xml",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Manifest defaults to Exploration (succeeds with unresolved), but rejects Strict.
+    let exp_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Manifest,
+        view: None,
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let req_json = json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-manifest", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    });
+    let req: super::protocol::ExtractorRequest = serde_json::from_value(req_json.clone()).unwrap();
+    let ctx = ProjectionsContext::from_request(req, &exp_opts).unwrap();
+    let repo = ctx.extract_repository().unwrap();
+    assert_eq!(ctx.completeness, Completeness::Exploration);
+    let ok = crate::projections::manifest::emit(&ctx, &repo).unwrap();
+    assert!(!ok.metadata["unresolved"].as_array().unwrap().is_empty());
+
+    let strict_opts = ProjectionsEmitOptions {
+        completeness: Some("strict".to_string()),
+        ..exp_opts
+    };
+    let req2: super::protocol::ExtractorRequest = serde_json::from_value(req_json).unwrap();
+    let ctx2 = ProjectionsContext::from_request(req2, &strict_opts).unwrap();
+    let repo2 = ctx2.extract_repository().unwrap();
+    assert!(
+        crate::projections::manifest::emit(&ctx2, &repo2).is_err(),
+        "manifest with unresolved diagnostics must reject completeness=strict"
+    );
+
+    // 2. Absent Gradle extraction preserves metadata.config_assumptions.
+    let abs_tmp = TempDir::new("slice4_absent");
+    abs_tmp.write(
+        ".android-graph.toml",
+        "[discovery]\nexclude_paths = [\"generated\"]\n",
+    );
+    let abs_list = abs_tmp.path().join("files.json");
+    std::fs::write(&abs_list, serde_json::to_string(&vec![".android-graph.toml"]).unwrap()).unwrap();
+    let g_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Modules,
+        view: None,
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let g_req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-gradle-modules", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": abs_tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": abs_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let g_ctx = ProjectionsContext::from_request(g_req, &g_opts).unwrap();
+    let g_repo = g_ctx.extract_repository().unwrap();
+    let abs_out = crate::projections::gradle::emit(&g_ctx, &g_repo).unwrap();
+    assert_eq!(abs_out.presence, super::protocol::Presence::Absent);
+    assert!(
+        abs_out.metadata.get("config_assumptions").is_some(),
+        "absent Gradle extraction must retain config_assumptions: {:?}",
+        abs_out.metadata
+    );
+
+    // 3. DI --view graph defaults to Exploration (not Strict).
+    let di_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Di,
+        view: Some(crate::types::ExtractorView::Graph),
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let di_req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-di-discovery", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": abs_tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": abs_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let di_ctx = ProjectionsContext::from_request(di_req, &di_opts).unwrap();
+    assert_eq!(di_ctx.completeness, Completeness::Exploration);
+}
+
+#[test]
+fn gradle_projections_emit_relation_edges_and_extended_plugin_kinds() {
+    let tmp = TempDir::new("gradle_rels_and_kinds");
+    tmp.write(
+        "settings.gradle.kts",
+        "include(\":app\", \":bench\", \":build-plugin\")\n",
+    );
+    tmp.write(
+        "app/build.gradle.kts",
+        "plugins {\n  id(\"com.android.application\")\n}\nbaselineProfile(project(\":bench\"))\n",
+    );
+    tmp.write(
+        "bench/build.gradle.kts",
+        "plugins {\n  id(\"com.android.test\")\n}\nextensions.configure<TestExtension> {\n  targetProjectPath = \":app\"\n}\n",
+    );
+    tmp.write(
+        "build-plugin/build.gradle.kts",
+        "plugins {\n  id(\"java-gradle-plugin\")\n}\n",
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "bench/build.gradle.kts",
+            "build-plugin/build.gradle.kts",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-gradle-modules-exploration", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Modules,
+        view: None,
+        contract: 1,
+        completeness: Some("exploration".to_string()),
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let ctx = ProjectionsContext::from_request(req, &opts).unwrap();
+    let repo = ctx.extract_repository().unwrap();
+    let out = crate::projections::gradle::emit(&ctx, &repo).unwrap();
+
+    let kind_of = |label: &str| {
+        out.entities
+            .iter()
+            .find(|e| e.label == label)
+            .and_then(|e| e.data.get("pluginKind"))
+            .and_then(Value::as_str)
+    };
+    assert_eq!(kind_of(":app"), Some("android-app"));
+    assert_eq!(kind_of(":bench"), Some("android-test"));
+    assert_eq!(kind_of(":build-plugin"), Some("gradle-plugin"));
+
+    let rels: std::collections::BTreeSet<(&str, &str, &str)> = out
+        .relationships
+        .iter()
+        .map(|r| {
+            let from_l = out.entities.iter().find(|e| e.id == r.from).unwrap().label.as_str();
+            let to_l = out.entities.iter().find(|e| e.id == r.to).unwrap().label.as_str();
+            (r.kind.as_str(), from_l, to_l)
+        })
+        .collect();
+    assert!(
+        rels.contains(&("tests-target", ":bench", ":app")),
+        "missing tests-target edge: {rels:?}"
+    );
+    assert!(
+        rels.contains(&("produces-profile", ":app", ":bench")),
+        "missing produces-profile edge: {rels:?}"
+    );
+}
+
+#[test]
+fn metro_projections_strict_and_discovery_and_rejections() {
+    let tmp = TempDir::new("metro_proj");
+    tmp.write("settings.gradle.kts", "include(\":app\")\n");
+    tmp.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    tmp.write(
+        "app/src/main/kotlin/com/example/Metro.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesTo
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provides
+import dev.zacsweers.metro.SingleIn
+
+interface Api
+interface Repo
+
+@BindingContainer
+@ContributesTo(AppScope::class)
+interface NetBindings {
+    @Provides @SingleIn(AppScope::class) fun provideApi(): Api = error("stub")
+}
+
+@DependencyGraph(AppScope::class)
+interface AppGraph {
+    val repo: Repo
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+class RealRepo(val api: Api) : Repo
+"#,
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/kotlin/com/example/Metro.kt",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let make_ctx = |view: ExtractorView, id: &str| {
+        let req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+            "protocolVersion": 0,
+            "projection": { "id": id, "definition": {} },
+            "repository": {
+                "mode": "in-place",
+                "root": tmp.path().to_str().unwrap(),
+                "revision": "HEAD",
+                "files": { "file": file_list.to_str().unwrap() }
+            },
+            "capabilities": { "trusted": true, "network": false }
+        }))
+        .unwrap();
+        let opts = ProjectionsEmitOptions {
+            extractor: ExtractorKind::Di,
+            view: Some(view),
+            contract: 1,
+            completeness: Some("exploration".to_string()),
+            projections_stdin: true,
+            repo_root: None,
+            out_path: None,
+            gradle_settings: Default::default(),
+        };
+        ProjectionsContext::from_request(req, &opts).unwrap()
+    };
+
+    let ctx_di = make_ctx(ExtractorView::Di, "android-di");
+    let repo_di = ctx_di.extract_repository().unwrap();
+    let strict_out = crate::projections::di::emit(&ctx_di, &repo_di, ExtractorView::Di)
+        .expect("strict android-di should accept fully wired Metro graph");
+    assert_eq!(strict_out.schema, "architecture/v0");
+    assert!(strict_out.entities.iter().any(|e| e.kind == "registration"));
+
+    let ctx_g = make_ctx(ExtractorView::Graph, "android-di-discovery");
+    let repo_g = ctx_g.extract_repository().unwrap();
+    let graph_out = crate::projections::di::emit(&ctx_g, &repo_g, ExtractorView::Graph).unwrap();
+    assert_eq!(graph_out.schema, "graph/v0");
+    assert!(graph_out.relationships.iter().any(|r| r.kind == "contributes_to"));
+
+    // Unattached Metro @BindingContainer must fail strict `android-di`.
+    tmp.write(
+        "app/src/main/kotlin/com/example/Orphan.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.BindingContainer
+import dev.zacsweers.metro.Provides
+
+interface Orphan
+
+@BindingContainer
+interface OrphanBindings {
+    @Provides fun provideOrphan(): Orphan = error("stub")
+}
+"#,
+    );
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            "settings.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/kotlin/com/example/Metro.kt",
+            "app/src/main/kotlin/com/example/Orphan.kt",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let ctx_bad = make_ctx(ExtractorView::Di, "android-di");
+    let repo_bad = ctx_bad.extract_repository().unwrap();
+    let err = crate::projections::di::emit(&ctx_bad, &repo_bad, ExtractorView::Di).unwrap_err();
+    assert!(
+        err.summary.contains("uninstalled Metro @BindingContainer"),
+        "unexpected error: {}",
+        err.summary
+    );
 }

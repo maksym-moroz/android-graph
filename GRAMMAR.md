@@ -1,6 +1,6 @@
 # Closed v1 DSL Grammar Specification
 
-This document defines the closed v1 static extraction grammar for `android-graph` across all four extractors: Gradle Module DAG, DI (Koin 4 + Hilt/Dagger/JSR-330), Room Schema & DAO, and `AndroidManifest.xml`, along with discovery and identity-stability invariants.
+This document defines the closed v1 static extraction grammar for `android-graph` across all four extractors: Gradle Module DAG, DI (Koin 4 + Hilt/Dagger/JSR-330 + Metro), Room Schema & DAO, and `AndroidManifest.xml`, along with discovery and identity-stability invariants.
 
 ## Design Guarantee: Closed Grammar, Fail-Loud Diagnostics
 
@@ -77,7 +77,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
 
 ---
 
-## 2. Dependency Injection (Koin 4 + Hilt/Dagger/JSR-330)
+## 2. Dependency Injection (Koin 4 + Hilt/Dagger/JSR-330 + Metro)
 
 ### 2.1 Koin 4 (Kotlin DSL)
 
@@ -94,7 +94,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
 - Constructor DSL: `singleOf`, `factoryOf`, `viewModelOf`, `scopedOf`, `workerOf`
 - Explicit lambda builders: `single`, `factory`, `viewModel`, `scoped`, `worker`
 
-**Secondary bindings, qualifiers, lifecycle hooks, and options:**
+**Secondary bindings, qualifiers, lifecycle hooks, and options (`withOptions`):**
 - Secondary bindings: `.bind<T>()`, `.bind(T::class)`, infix `bind T::class`, `.binds(arrayOf(...))`, infix `binds arrayOf(...)`
 - Qualifiers: `named(...)` (string literal, `const val`, enum, or dynamic flagged explicitly), `named<T>()`
 - Lifecycle hooks: dotted `.onClose { ... }` and infix `onClose { ... }` (chained in any order with `bind`/`binds`/`withOptions`)
@@ -129,10 +129,18 @@ Recognized structural annotations and bindings (extracted without requiring a `d
 
 Java DI bindings and consumers are not parsed into full binding graphs in v1 and emit global `UNSUPPORTED_DSL` coverage-gap diagnostics (`coverage_gap_java_di_bindings`, `coverage_gap_java_di_consumers`).
 
+### 2.3 Metro (`dev.zacsweers.metro`)
+
+Metro declarations share the annotation-DI engine (`annotation_di/`) with package-aware `AnnotationOrigin` isolation (`Metro` vs. `Hilt`/`Dagger`/`Jsr330`) so mixed migration repositories preserve clean per-framework semantics:
+
+- **Graphs & containers:** `@DependencyGraph`, `@GraphExtension`, `@ContributesGraphExtension`, `@BindingContainer`, `@DependencyGraph.Factory` / `@GraphExtension.Factory` / `@ContributesGraphExtension.Factory` (including `@Provides` and `@Includes` factory parameters), and `@ContributesTo` (with `replaces`, `excludes`, `additionalScopes`, and `bindingContainers`). Concrete helper/override members on graph interfaces are ignored.
+- **Bindings & contributions:** Class-level `@Inject` (with or without explicit `constructor`), zero-arg `@Inject` classes, `@AssistedInject`, `@Provides`, `@Binds` (including extension-receiver functions/properties with `@receiver:` qualifiers), and repeatable `@ContributesBinding` / `@ContributesIntoSet` / `@ContributesIntoMap` (using single-supertype inference or explicit `binding = binding<T>()`). Multi-supertype `@ContributesBinding` classes without `binding<T>()` fail loudly with `metro_ambiguous_contributed_supertype`.
+- **Scopes, map keys, and wrappers:** `@SingleIn`, `@Includes`, Metro `@StringKey` / `@IntKey` / `@LongKey` / `@ClassKey` (`kotlin.reflect.KClass<*>`), `dev.zacsweers.metro.Provider<T>`, `kotlin.Lazy<T>`, and zero-arg non-suspend `() -> T` / `() -> Lazy<T>` wrappers (unlike Hilt/Dagger, which intentionally do not unwrap `kotlin.Lazy<T>`).
+
 ### Strict vs. Discovery Projection Contract
 
-- **`android-di`** (`dependency-injection/v0`) rejects graphs that cannot be faithfully represented in the strict card schema (multi-service Koin exposures via `bind`/`binds`, duplicate/ambiguous registrations, uninstalled or multi-component Dagger/Hilt modules containing bindings, unresolved aliases, or analyzer coverage-gap warnings).
-- **`android-di-discovery`** (`graph/v0`) preserves the lossless unified DI discovery graph (with the default `Purpose::Test` exclusion and `untypedRequestCount` aggregation described in Section 5).
+- **`android-di`** (`dependency-injection/v0`) enforces static single-card Dagger/Hilt and Metro graphs and rejects unrepresentable constructs in both strict and exploration modes: multi-service exposures (`MULTI_SERVICE_EXPOSURE`, e.g., Koin `bind`/`binds`), duplicate/ambiguous registrations (`AMBIGUOUS_BINDING`), any remaining `BindingFamily::Koin` binding (`UNSUPPORTED_DI_FAMILY`), uninstalled or multi-component Dagger/Hilt modules or Metro `@BindingContainer`s with bindings, unknown component/graph ownership, unsupported binding kinds (multibindings, optional), unresolved aliases, or analyzer coverage-gap warnings.
+- **`android-di-discovery`** (`graph/v0`) preserves the lossless unified Dagger/Hilt/JSR-330, Metro, and Koin discovery graph (with the default `Purpose::Test` exclusion and `untypedRequestCount` aggregation described in Section 5).
 
 ---
 
@@ -199,8 +207,9 @@ Static extraction works best when treated as a two-way street between the analyz
 Pair `android-graph` with lightweight architecture or lint rules (such as Konsist, Detekt, or custom Gradle checks) tailored to your team's conventions:
 
 - **Gradle:** Enforce literal `project(":...")` or `projects.<path>` accessors, standard configuration names, and version catalog entries in `gradle/libs.versions.toml` / `versionCatalogs`. Disallow computed project lists, string-interpolated includes, and ad-hoc dependency helper functions in `build.gradle(.kts)`.
-- **Koin:** Restrict modules to top-level `val`/`fun` returning `module { ... }` or `lazyModule { ... }`, prefer constructor DSL (`singleOf`, `factoryOf`, `viewModelOf`, `scopedOf`, `workerOf`) or explicit typed `get<T>()` / `getOrNull<T>()` inside lambdas, and ban service-locator calls (`getKoin()`, `GlobalContext`) and undocumented module-wrapper DSLs outside approved boundaries.
-- **Hilt / Dagger:** Keep `@Module` + `@InstallIn` declarations explicit and single-purpose; avoid mixing Kotlin bindings with unindexed Java DI modules when relying on strict single-graph checks.
+- **Koin:** Restrict modules to top-level `val`/`fun` returning `module { ... }` or `lazyModule { ... }`, prefer constructor DSL (`singleOf`, `factoryOf`, `viewModelOf`, `scopedOf`, `workerOf`) or explicit typed `get<T>()` / `getOrNull<T>()` calls inside lambdas, and ban service-locator calls (`getKoin()`, `GlobalContext`) and undocumented module-wrapper DSLs outside approved boundaries. `includes(...)` unwraps module properties, parameterized module-factory calls (`fooModule(arg)`, `fooModule(bar = baz)`, `Holder.fooModule(...)`), outer named arguments, and `listOf`/`arrayOf`/`mutableListOf` collections to their callee symbol without evaluating runtime arguments.
+- **Hilt / Dagger:** Keep `@Module` + `@InstallIn` declarations explicit and single-purpose; avoid mixing Kotlin bindings with unindexed Java DI modules when relying on strict single-graph checks. `kotlin.Lazy<T>` is intentionally **not** unwrapped for Dagger/Hilt.
+- **Metro (`dev.zacsweers.metro`):** Supported natively via the shared annotation-DI engine (`annotation_di/`), including `@DependencyGraph`, `@GraphExtension`, `@ContributesGraphExtension`, `@BindingContainer`, `@ContributesTo`, repeatable `@ContributesBinding` / `@ContributesIntoSet` / `@ContributesIntoMap` (with single-supertype inference or explicit `binding = binding<T>()`), `replaces`, `excludes`, `additionalScopes`, `bindingContainers`, `@SingleIn`, `@Includes`, factory `@Provides` params, class-level `@Inject`, `@Binds` receiver functions/properties (and `@receiver:` qualifiers), Metro `@StringKey`/`@IntKey`/`@LongKey`/`@ClassKey` (`kotlin.reflect.KClass<*>`), `dev.zacsweers.metro.Provider<T>`, `kotlin.Lazy<T>`, and zero-arg non-suspend `() -> T` / `() -> Lazy<T>` (see Section 2.3). Multi-supertype `@ContributesBinding` classes without `binding<T>()` fail loud with `metro_ambiguous_contributed_supertype`. Concrete helper/override members on graphs are ignored.
 - **Room:** Commit exported `schemas/**/*.json` for every `@Database` version so structural diffs and index checks stay authoritative.
 - **Manifest:** Declare explicit `android:exported` booleans on components with `<intent-filter>` and avoid hiding critical routing behind unresolved placeholders where static verification matters.
 - **CI feedback loop:** Treat unexpected `UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNKNOWN_CONFIGURATION`, and `DYNAMIC_CONTEXT_MUTATION` diagnostics as architecture-drift signals to simplify the source declaration back into the closed grammar.

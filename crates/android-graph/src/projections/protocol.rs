@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::source::{IndexDiscoveryOptions, ProjectionInputs, SafeFsReader, SourceIoError};
-use crate::types::{AppError, ExtractorKind, ProjectionsEmitOptions};
+use crate::types::{AppError, ExtractorKind, ExtractorView, ProjectionsEmitOptions};
 
 pub const PROTOCOL_VERSION: u32 = 0;
 pub const MAX_WARNINGS: usize = 20;
@@ -423,10 +423,11 @@ pub struct WireExtraction {
 }
 
 impl WireExtraction {
-    pub fn absent(
+    pub fn absent_with_metadata(
         schema: &'static str,
         vocabularies: Vec<&'static str>,
         mut missing_inputs: Vec<String>,
+        metadata: Map<String, Value>,
     ) -> Result<Self, WireFailure> {
         missing_inputs.sort();
         missing_inputs.dedup();
@@ -446,7 +447,7 @@ impl WireExtraction {
             relationships: Vec::new(),
             missing_inputs,
             presence: Presence::Absent,
-            metadata: Map::new(),
+            metadata,
         })
     }
 
@@ -804,8 +805,8 @@ impl ProjectionsContext {
         })
         .map_err(source_io_to_failure)?;
 
-        // Load optional `<project>/.android-graph.toml` (falling back to root if absent) strictly
-        // through the symlink-safe scoped `SafeFsReader`.
+        // Load optional `<project>/.android-graph.toml` strictly through the symlink-safe
+        // scoped `SafeFsReader` (nested projects are intentionally isolated from repo root).
         let mut resolution_opts = ResolutionOptions::v1_default();
         let cfg_rel = if project.is_root() {
             RepoPath::new_non_empty(crate::config::CONFIG_FILE_NAME).expect("static config path")
@@ -825,26 +826,13 @@ impl ProjectionsContext {
             let repo_cfg = crate::config::parse_repo_config(raw_str)
                 .map_err(|e| WireFailure::summary_only(e.to_string()))?;
             if !repo_cfg.discovery.exclude_paths.is_empty() {
-                let mut builder = GlobSetBuilder::new();
-                for pat in &repo_cfg.discovery.exclude_paths {
-                    let g = GlobBuilder::new(pat)
-                        .literal_separator(true)
-                        .build()
-                        .map_err(|_| {
-                            WireFailure::summary_only(
-                                "invalid .android-graph.toml discovery.exclude_paths glob",
-                            )
-                        })?;
-                    builder.add(g);
-                }
-                let excludes = builder.build().map_err(|_| {
-                    WireFailure::summary_only(
-                        "invalid .android-graph.toml discovery.exclude_paths glob set",
-                    )
-                })?;
+                let exclude_pats: Vec<String> =
+                    repo_cfg.discovery.exclude_paths.iter().cloned().collect();
+                let excludes = crate::source::ExcludeMatcher::build(false, &exclude_pats)
+                    .map_err(source_io_to_failure)?;
                 let keep = |p: &RepoPath| {
                     let local = strip_project_prefix(p, &project).unwrap_or_else(|| p.clone());
-                    !excludes.is_match(local.as_str())
+                    !excludes.is_excluded_rel(&local)
                 };
                 let filtered_files: Vec<RepoPath> = files_list.into_iter().filter(keep).collect();
                 let filtered_bos: Vec<RepoPath> = build_outputs.into_iter().filter(keep).collect();
@@ -918,7 +906,7 @@ impl ProjectionsContext {
         .map_err(source_io_to_failure)?;
         let completeness = match opts.completeness.as_deref() {
             Some(raw) => Completeness::parse(raw)?,
-            None => default_completeness(opts.extractor),
+            None => default_completeness(opts.extractor, opts.view),
         };
         let mut resolution_opts = ResolutionOptions::v1_default();
         resolution_opts.apply_repo_config(&repo_cfg);
@@ -954,9 +942,19 @@ impl ProjectionsContext {
 
         let mut all_refs: BTreeSet<DeclaredPathRef> =
             collect_declared_refs(by_path.values()).into_iter().collect();
+        let cfg_anchor = if self.project.is_root() {
+            RepoPath::new_non_empty(crate::config::CONFIG_FILE_NAME).expect("static config path")
+        } else {
+            RepoPath::new_non_empty(format!(
+                "{}/{}",
+                self.project.as_str(),
+                crate::config::CONFIG_FILE_NAME
+            ))
+            .expect("valid project config anchor")
+        };
         for dir in &self.resolution_opts.room.schema_dirs {
             all_refs.insert(DeclaredPathRef::from_raw_literal(
-                self.project.clone(),
+                cfg_anchor.clone(),
                 dir,
                 analysis::source::DeclaredPathKind::RoomSchemaDir,
             ));
@@ -1282,10 +1280,12 @@ fn require_abs_path(raw: &str, field: &str) -> Result<(), WireFailure> {
     Ok(())
 }
 
-fn default_completeness(extractor: ExtractorKind) -> Completeness {
-    match extractor {
-        ExtractorKind::Modules | ExtractorKind::Di => Completeness::Strict,
-        ExtractorKind::RoomSchema | ExtractorKind::Manifest => Completeness::Exploration,
+fn default_completeness(extractor: ExtractorKind, view: Option<ExtractorView>) -> Completeness {
+    match (extractor, view) {
+        (ExtractorKind::Modules, _) => Completeness::Strict,
+        (ExtractorKind::Di, Some(ExtractorView::Graph)) => Completeness::Exploration,
+        (ExtractorKind::Di, _) => Completeness::Strict,
+        (ExtractorKind::RoomSchema, _) | (ExtractorKind::Manifest, _) => Completeness::Exploration,
     }
 }
 
@@ -1304,7 +1304,7 @@ fn resolve_completeness(
         })?;
         return Completeness::parse(raw);
     }
-    Ok(default_completeness(opts.extractor))
+    Ok(default_completeness(opts.extractor, opts.view))
 }
 
 fn parse_project_path(raw: &str) -> Result<RepoPath, WireFailure> {

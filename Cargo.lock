@@ -13,9 +13,10 @@ dependencies = [
 
 [[package]]
 name = "analysis"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dekobon-tree-sitter-groovy",
+ "globset",
  "roxmltree",
  "serde",
  "serde_json",
@@ -30,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "android-graph"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "analysis",
  "clap",
@@ -998,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "analysis",
  "base64",

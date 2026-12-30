@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use analysis::contracts::parse_json_no_dup_keys;
-use analysis::model::di::{BindingFamily, Purpose};
+use analysis::model::di::{BindingFamily, DiBindingKind, Purpose};
 use analysis::provenance::{Knowledge, Span};
 use analysis::source::RepoPath;
 use rusqlite::{Connection, OptionalExtension};
@@ -105,8 +105,8 @@ impl FindDiBindingRequest {
 }
 
 impl QueryEngine {
-    /// 2. `find_di_binding` — Hilt/Dagger/JSR-330 + Koin lookup with `COUNT(DISTINCT reg_id)`
-    ///    cardinality, `include_tests: false` default, and null-safe `COLLATE BINARY` keyset pagination.
+    /// 2. `find_di_binding` — Hilt/Dagger/JSR-330 + Metro + Koin lookup with `COUNT(DISTINCT reg_id)`
+    ///    cardinality, `include_tests: false` default, and `COLLATE BINARY` keyset pagination.
     pub fn find_di_binding(
         &self,
         req: &FindDiBindingRequest,
@@ -125,7 +125,7 @@ impl QueryEngine {
                     "find_di_binding",
                     params_hash,
                     None,
-                    &[CursorKind::NonNullMarker, CursorKind::Text, CursorKind::Text],
+                    &[CursorKind::Text, CursorKind::Text],
                 )?;
                 Some(decoded.sort_tuple)
             } else {
@@ -160,8 +160,7 @@ impl QueryEngine {
                      JOIN nodes n ON n.id = b.node_id
                      JOIN edges e ON e.id = x.edge_id
                      JOIN nodes sn ON sn.id = x.service_id
-                     ORDER BY (b.source_set IS NULL) ASC,
-                              COALESCE(b.source_set, '') COLLATE BINARY ASC,
+                     ORDER BY b.source_set COLLATE BINARY ASC,
                               b.node_id COLLATE BINARY ASC,
                               x.is_primary DESC,
                               x.edge_id COLLATE BINARY ASC",
@@ -181,7 +180,10 @@ impl QueryEngine {
             {
                 let reg_id: String = r.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let family_str: String = r.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                let binding_kind: String = r.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                let binding_kind_str: String = r.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                let binding_kind = DiBindingKind::from_db_str(&binding_kind_str).ok_or_else(|| {
+                    QueryError::CorruptIndex(format!("unknown binding_kind '{binding_kind_str}'"))
+                })?;
                 let purpose_str: String = r.get(3).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let source_set: String = r.get(4).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let build_id: String = r.get(5).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
@@ -201,7 +203,15 @@ impl QueryEngine {
                 let end_line_opt: Option<i64> = r.get(19).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let end_col_opt: Option<i64> = r.get(20).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
 
-                if !matches_di_type(&req.type_query, effective_mode, &type_lookup_key, &declared_type) {
+                let is_unresolved_type = type_lookup_key == "<unresolved>"
+                    || type_lookup_key.starts_with("alias:")
+                    || type_lookup_key.starts_with("alias_generic:")
+                    || type_lookup_key.starts_with("alias_cycle:")
+                    || type_lookup_key.starts_with("alias_budget:")
+                    || type_lookup_key.starts_with("typeparam:");
+                if !is_unresolved_type
+                    && !matches_di_type(&req.type_query, effective_mode, &type_lookup_key, &declared_type)
+                {
                     continue;
                 }
                 // Preserve unresolved qualifiers through qualifier_filter as blocker candidates
@@ -256,8 +266,11 @@ impl QueryEngine {
                 let binding_kn = parse_knowledge(&binding_kn_str)?;
                 let edge_kn = parse_knowledge(&edge_kn_str)?;
                 let svc_kn = parse_knowledge(&svc_kn_str)?;
+                // `di/resolve.rs` retains best-case knowledge on shared `di_service` key nodes,
+                // so unrelated test/wildcard consumers cannot poison exact production bindings,
+                // while exact `Derived` vs `Declared` semantics stay intact.
                 let exposure_kn = weakest_knowledge(weakest_knowledge(binding_kn, edge_kn), svc_kn);
-                let effective_kn = if is_unresolved_qualifier {
+                let effective_kn = if is_unresolved_qualifier || is_unresolved_type {
                     Knowledge::Unresolved
                 } else {
                     exposure_kn
@@ -304,7 +317,7 @@ impl QueryEngine {
                     .or_insert(DiBindingItem {
                         reg_id,
                         family,
-                        binding_kind,
+                        binding_kind: binding_kind.as_str().to_string(),
                         declared_type,
                         qualifier_key,
                         purpose,
@@ -334,7 +347,6 @@ impl QueryEngine {
                 .into_values()
                 .map(|item| {
                     let cursor_key = vec![
-                        CursorValue::Int(0),
                         CursorValue::Text(item.source_set.clone()),
                         CursorValue::Text(item.reg_id.clone()),
                     ];
@@ -353,9 +365,10 @@ impl QueryEngine {
             {
                 let mut dstmt = conn
                     .prepare(
-                        "SELECT params_json, related_node_id, file_id
+                        "SELECT message_key, params_json, related_node_id, file_id
                          FROM diagnostics
-                         WHERE domain = 'di' AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL')",
+                         WHERE domain = 'di'
+                           AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL','UNSUPPORTED_DSL','UNSUPPORTED_EXPRESSION')",
                     )
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let mut drows = dstmt
@@ -366,11 +379,13 @@ impl QueryEngine {
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?
                 {
                     di_diag_count += 1;
-                    let params_json: String = dr.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let related: Option<String> = dr.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let file_id: Option<i64> = dr.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let message_key: String = dr.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let params_json: String = dr.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let related: Option<String> = dr.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let file_id: Option<i64> = dr.get(3).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                     if is_di_diag_relevant(
                         conn,
+                        &message_key,
                         &params_json,
                         related.as_deref(),
                         file_id,
@@ -514,12 +529,34 @@ fn matches_di_qualifier_exact(
 
 fn is_di_diag_relevant(
     conn: &Connection,
+    message_key: &str,
     params_json: &str,
     related_node_id: Option<&str>,
     file_id: Option<i64>,
     req: &FindDiBindingRequest,
     match_mode: &str,
 ) -> Result<bool, QueryError> {
+    // Recognise real resolver blind-spot diagnostics that can hide bindings of the queried type.
+    if matches!(
+        message_key,
+        "java_di_binding_unsupported" | "coverage_gap_java_di_bindings"
+    ) {
+        return Ok(matches!(req.family, None | Some(BindingFamily::Dagger)));
+    }
+    if matches!(
+        message_key,
+        "koin_custom_dsl" | "koin_unresolved_include" | "koin_unresolved_extension"
+    ) {
+        return Ok(matches!(req.family, None | Some(BindingFamily::Koin)));
+    }
+    if matches!(
+        message_key,
+        "metro_ambiguous_contributed_supertype"
+            | "metro_unresolved_include"
+            | "metro_unsupported_contribution"
+    ) {
+        return Ok(matches!(req.family, None | Some(BindingFamily::Metro)));
+    }
     // 1. Check explicit classifier in params_json FIRST.
     //    - Explicit mismatch rejects immediately (prevents global unrelated poisoning).
     //    - Explicit match records `classifier_matched = true` and MUST STILL pass all

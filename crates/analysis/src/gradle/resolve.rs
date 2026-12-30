@@ -1614,8 +1614,13 @@ impl<'a> GradleResolver<'a> {
         if trimmed.is_empty() || trimmed.contains('\\') || trimmed.starts_with('/') {
             return Vec::new();
         }
-        let Some(tree_root) = join_relative_repo_path(build_dir, trimmed) else {
-            return Vec::new();
+        let tree_root = if trimmed == "." {
+            build_dir.clone()
+        } else {
+            let Some(tr) = join_relative_repo_path(build_dir, trimmed) else {
+                return Vec::new();
+            };
+            tr
         };
         let extra_ignores = &self.opts.gradle_settings.ignore_dirs;
         let default_ignores = ["build", "src", "gradle", "build-logic", "buildSrc"];
@@ -1632,21 +1637,29 @@ impl<'a> GradleResolver<'a> {
             })
             .collect();
 
-        // Collect nested settings.gradle(.kts) directories under tree_root so we never claim
-        // standalone/included builds as submodules.
-        let lower = format!("{}/", tree_root.as_str());
-        let upper = format!("{}0", tree_root.as_str());
+        // Collect nested settings.gradle(.kts) directories strictly below tree_root so we never
+        // claim standalone/included builds as submodules.
         let nested_settings_dirs: BTreeSet<String> = self
             .files_by_str
-            .range(lower.clone()..upper.clone())
+            .iter()
             .filter_map(|(p, rp)| {
                 let fname = rp.file_name()?;
-                if fname == "settings.gradle.kts" || fname == "settings.gradle" {
-                    let parent = p.rsplit_once('/').map(|(d, _)| d)?;
-                    Some(parent.to_string())
-                } else {
-                    None
+                if fname != "settings.gradle.kts" && fname != "settings.gradle" {
+                    return None;
                 }
+                let parent = p.rsplit_once('/').map(|(d, _)| d)?;
+                if parent == build_dir.as_str() {
+                    return None;
+                }
+                if !tree_root.is_root()
+                    && parent != tree_root.as_str()
+                    && !parent
+                        .strip_prefix(tree_root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    return None;
+                }
+                Some(parent.to_string())
             })
             .collect();
 
@@ -1657,7 +1670,14 @@ impl<'a> GradleResolver<'a> {
         };
 
         let mut discovered = Vec::new();
-        for (p, rp) in self.files_by_str.range(lower..upper) {
+        let iter: Box<dyn Iterator<Item = (&String, &RepoPath)>> = if tree_root.is_root() {
+            Box::new(self.files_by_str.iter())
+        } else {
+            let lower = format!("{}/", tree_root.as_str());
+            let upper = format!("{}0", tree_root.as_str());
+            Box::new(self.files_by_str.range(lower..upper))
+        };
+        for (p, rp) in iter {
             let Some(fname) = rp.file_name() else {
                 continue;
             };
@@ -1707,8 +1727,20 @@ impl<'a> GradleResolver<'a> {
         build_dir: &RepoPath,
         settings: &GradleSettingsFacts,
     ) -> Vec<String> {
-        let default_ignores = ["build", "src", "gradle"];
+        let default_ignores = ["build", "src", "gradle", "buildSrc"];
         let extra_ignores = &self.opts.gradle_settings.ignore_dirs;
+        let mut glob_builder = globset::GlobSetBuilder::new();
+        for pat in &self.opts.gradle_settings.include_globs {
+            if let Ok(g) = globset::GlobBuilder::new(pat)
+                .literal_separator(true)
+                .build()
+            {
+                glob_builder.add(g);
+            }
+        }
+        let Ok(glob_set) = glob_builder.build() else {
+            return Vec::new();
+        };
         let included_dirs: BTreeSet<String> = settings
             .build_inclusions
             .iter()
@@ -1763,13 +1795,7 @@ impl<'a> GradleResolver<'a> {
             if under_nested {
                 continue;
             }
-            if self
-                .opts
-                .gradle_settings
-                .include_globs
-                .iter()
-                .any(|pat| simple_glob_match(pat, mod_dir))
-            {
+            if glob_set.is_match(mod_dir) {
                 let gradle_path = format!(":{}", mod_dir.replace('/', ":"));
                 if is_valid_gradle_project_path(&gradle_path, false) {
                     discovered.insert(gradle_path);
@@ -1786,19 +1812,33 @@ impl<'a> GradleResolver<'a> {
             .filter(|b| !b.dir.is_root())
             .map(|b| b.dir.as_str().to_string())
             .collect();
+        // Also exclude standalone nested Gradle builds so sample/demo sub-builds never falsely
+        // poison the root build's `has_unresolved_dynamic_include` flag.
+        for (p, rp) in &self.files_by_str {
+            if matches!(
+                rp.file_name(),
+                Some("settings.gradle.kts" | "settings.gradle")
+            ) && let Some((parent, _)) = p.rsplit_once('/')
+                && !parent.is_empty()
+            {
+                all_build_dirs.insert(parent.to_string());
+            }
+        }
         if self.has_build_src() {
             all_build_dirs.insert("buildSrc".to_string());
         }
         let build_ids: Vec<BuildId> = self.builds.keys().cloned().collect();
-        let default_ignores = ["build", "src", "gradle"];
+        let default_ignores = ["build", "src", "gradle", "buildSrc"];
         let mut to_emit: Vec<(BuildId, RepoPath, usize)> = Vec::new();
 
         for bid in build_ids {
             let Some(build) = self.builds.get(&bid) else {
                 continue;
             };
+            let has_applied_settings_plugin =
+                build.settings_plugins.iter().any(|p| !p.apply_false);
             let suspicious = build.has_unhandled_custom_settings_call
-                || (!build.settings_plugins.is_empty()
+                || (has_applied_settings_plugin
                     && (build.modules.len() <= 1 || !build.plugin_inclusions.is_empty()));
             if !suspicious {
                 continue;
@@ -1853,14 +1893,21 @@ impl<'a> GradleResolver<'a> {
                 {
                     continue;
                 }
-                let under_other_build = all_build_dirs.iter().any(|other| {
-                    other.as_str() != bdir_str.as_str()
+                // Only exclude other builds strictly nested BENEATH the build currently inspected
+                // (never let an ancestor build suppress its nested included build's warning!).
+                let under_nested_build = all_build_dirs.iter().any(|other| {
+                    let strictly_below = if build_prefix.is_empty() {
+                        !other.is_empty()
+                    } else {
+                        other.starts_with(&build_prefix)
+                    };
+                    strictly_below
                         && (mod_dir == other.as_str()
                             || mod_dir
                                 .strip_prefix(other.as_str())
                                 .is_some_and(|rest| rest.starts_with('/')))
                 });
-                if under_other_build {
+                if under_nested_build {
                     continue;
                 }
                 unowned_dirs.insert(mod_dir.to_string());
@@ -3212,6 +3259,7 @@ impl<'a> GradleResolver<'a> {
                     let mut chain = Vec::new();
                     self.expand_convention_plugin(
                         &build,
+                        &mkey,
                         &mstate,
                         &module_id,
                         bs_path,
@@ -3220,6 +3268,7 @@ impl<'a> GradleResolver<'a> {
                         &combined_guards,
                         &mut active_stack,
                         &mut seen_plugin_builds,
+                        &mut seen_applied,
                         &mut chain,
                         0,
                         &mut budget,
@@ -3247,6 +3296,7 @@ impl<'a> GradleResolver<'a> {
     fn expand_convention_plugin(
         &mut self,
         build: &BuildState,
+        mkey: &str,
         mstate: &ResolvedModuleState,
         module_id: &ModuleId,
         build_script: &RepoPath,
@@ -3255,6 +3305,7 @@ impl<'a> GradleResolver<'a> {
         step_guards: &[Guard],
         active_stack: &mut BTreeSet<String>,
         seen_plugin_builds: &mut BTreeSet<BuildId>,
+        seen_applied: &mut BTreeSet<PluginId>,
         chain: &mut Vec<PluginApplyStep>,
         depth: usize,
         budget: &mut usize,
@@ -3275,6 +3326,14 @@ impl<'a> GradleResolver<'a> {
             return;
         }
         if !active_stack.insert(plugin_id.to_string()) {
+            self.emit_source_diag(
+                build_script,
+                apply_span,
+                DiagnosticSeverity::Warning,
+                ReasonCode::ConventionPluginPartial,
+                "convention_plugin_cycle",
+                Some(module_id.as_node_id()),
+            );
             return;
         }
         let (pbid, plugin, inclusion_guards) = match self.find_visible_plugin(build, plugin_id) {
@@ -3370,12 +3429,24 @@ impl<'a> GradleResolver<'a> {
                 }
                 break;
             }
-            match self.resolve_plugin_apply_id(build, nested) {
+            let plugin_owner_build = self.builds.get(&pbid).unwrap_or(build);
+            match self.resolve_plugin_apply_id(plugin_owner_build, nested) {
                 Ok(Some(ResolvedPluginApplyId {
                     plugin_id: nested_pid,
                     const_build_id: nested_cbid,
                     const_guards: nested_const_guards,
                 })) => {
+                    if is_valid_gradle_plugin_id(&nested_pid)
+                        && nested_const_guards.is_empty()
+                        && nested.guards.is_empty()
+                        && chain_guards.is_empty()
+                        && let Ok(pid_obj) = PluginId::try_new(&nested_pid)
+                        && seen_applied.insert(pid_obj.clone())
+                        && let Some(bs) = self.builds.get_mut(&build.id)
+                        && let Some(ms) = bs.modules.get_mut(mkey)
+                    {
+                        ms.applied_plugins.push(pid_obj);
+                    }
                     let inserted_const = nested_cbid
                         .as_ref()
                         .is_some_and(|cbid| seen_plugin_builds.insert(cbid.clone()));
@@ -3387,6 +3458,7 @@ impl<'a> GradleResolver<'a> {
                     combined.extend(nested.guards.iter().cloned());
                     self.expand_convention_plugin(
                         build,
+                        mkey,
                         mstate,
                         module_id,
                         &plugin.plugin_file,
@@ -3395,6 +3467,7 @@ impl<'a> GradleResolver<'a> {
                         &combined,
                         active_stack,
                         seen_plugin_builds,
+                        seen_applied,
                         chain,
                         depth + 1,
                         budget,
@@ -3439,24 +3512,36 @@ impl<'a> GradleResolver<'a> {
         let mut decl_guards: Vec<Guard> = chain_guards.to_vec();
         decl_guards.extend(dep.guards.iter().cloned());
 
-        let mut interp = classify_configuration(
-            &dep.configuration,
-            dep.source_set.as_deref(),
-            dep.target_request,
-        );
-        if interp.dep_role == crate::model::gradle::DepRole::Unknown
-            && let Some(&role) = self
-                .opts
-                .gradle_dependencies
-                .custom_configurations
-                .get(&dep.configuration)
+        let interp = if let Some(&role) = self
+            .opts
+            .gradle_dependencies
+            .custom_configurations
+            .get(&dep.configuration)
         {
-            interp = crate::gradle::classify_custom_configuration(
+            crate::gradle::classify_custom_configuration(
                 role,
                 dep.source_set.as_deref(),
                 dep.target_request,
-            );
-        }
+            )
+        } else if dep.is_unverified_config_callee {
+            if dep.has_project_ref_arg {
+                self.emit_source_diag(
+                    evidence_file,
+                    dep.span,
+                    DiagnosticSeverity::Warning,
+                    ReasonCode::UnsupportedDsl,
+                    "unknown_dependency_call",
+                    Some(module_id.as_node_id()),
+                );
+            }
+            return;
+        } else {
+            classify_configuration(
+                &dep.configuration,
+                dep.source_set.as_deref(),
+                dep.target_request,
+            )
+        };
         if interp.dep_role == crate::model::gradle::DepRole::Unknown {
             self.emit_source_diag(
                 evidence_file,
@@ -5018,48 +5103,3 @@ fn sanitize_reason_detail(raw: &str) -> String {
     }
 }
 
-/// Pure segment-aware glob matcher supporting `*`, `?`, and `**` without external crate deps.
-fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let pat_segs: Vec<&str> = pattern.split('/').collect();
-    let txt_segs: Vec<&str> = text.split('/').collect();
-    glob_segs_match(&pat_segs, &txt_segs)
-}
-
-fn glob_segs_match(pat: &[&str], txt: &[&str]) -> bool {
-    match (pat.first(), txt.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            glob_segs_match(&pat[1..], txt)
-                || (!txt.is_empty() && glob_segs_match(pat, &txt[1..]))
-        }
-        (Some(p), Some(t)) => glob_part_match(p, t) && glob_segs_match(&pat[1..], &txt[1..]),
-        _ => false,
-    }
-}
-
-fn glob_part_match(pat: &str, txt: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = txt.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}

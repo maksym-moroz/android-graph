@@ -22,6 +22,7 @@ use crate::contracts::{
 use crate::model::gradle::{GradleFileFacts, GradlePropertiesFacts};
 
 pub use ast_util::is_valid_gradle_configuration_name;
+pub(crate) use ast_util::match_kotlin_agp_configure;
 pub use classify::{classify_configuration, classify_custom_configuration};
 pub use resolve::resolve;
 

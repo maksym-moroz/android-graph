@@ -12,9 +12,9 @@ use analysis::id::{
     RoomHistoryId, RoomIndexId, RoomSchemaVersionId, RoomTableId,
 };
 use analysis::model::di::{
-    BindingFamily, BindingOwner, DaggerOriginTag, DiBindingProjection, DiBindingVariant,
-    DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections, KoinDeclaredOverride,
-    KoinScope, Lifetime, Purpose, QualifierRef,
+    BindingFamily, BindingOwner, DaggerOriginTag, DiBindingKind, DiBindingProjection,
+    DiBindingVariant, DiExposeProjection, DiModuleKind, DiModuleProjection, DiProjections,
+    KoinDeclaredOverride, KoinScope, Lifetime, Purpose, QualifierRef,
 };
 use analysis::model::gradle::{
     ApplicabilityKind, ComponentKind, DepOrigin, DepRole, DepVersionSpec, GradleDepProjection,
@@ -48,8 +48,8 @@ use crate::query::{
     validate_cursor_binding,
 };
 use crate::schema::{
-    DbState, EXPECTED_INDEXES, EXPECTED_TABLES, check_sqlite_version, inspect_db_state,
-    install_schema_in_tx, map_sqlite_error,
+    DbState, EXPECTED_INDEXES, EXPECTED_TABLES, SCHEMA_USER_VERSION, check_sqlite_version,
+    inspect_db_state, install_schema_in_tx, map_sqlite_error,
 };
 use crate::{PublicationPlan, SnapshotIdentity, StoreError};
 
@@ -116,6 +116,8 @@ fn base_plan() -> PublicationPlan {
         baseline: None,
         canonical_analysis_root: "/repo".to_string(),
         resolution_options_hash: [0u8; 32],
+        repo_config_hash: None,
+        config_assumptions: Vec::new(),
         input_manifest_digest: [1u8; 32],
         root_project_name: None,
         settings_path: None,
@@ -489,6 +491,8 @@ fn incremental_vs_clean_digest_noop_and_metadata_exclusions() {
             baseline: Some(r1.identity.clone()),
             canonical_analysis_root: "/repo-a".to_string(),
             resolution_options_hash: [7u8; 32],
+            repo_config_hash: None,
+            config_assumptions: Vec::new(),
             input_manifest_digest: [2u8; 32],
             root_project_name: Some("AlphaRenamed".to_string()),
             git_commit: Some("2222".to_string()),
@@ -510,6 +514,8 @@ fn incremental_vs_clean_digest_noop_and_metadata_exclusions() {
         &PublicationPlan {
             canonical_analysis_root: "/repo-clean".to_string(),
             resolution_options_hash: [7u8; 32],
+            repo_config_hash: None,
+            config_assumptions: Vec::new(),
             input_manifest_digest: [99u8; 32],
             root_project_name: Some("CleanName".to_string()),
             settings_path: Some(RepoPath::new_non_empty("a/build.gradle.kts").unwrap()),
@@ -655,7 +661,7 @@ fn deferred_fk_preserves_cross_domain_edge_and_restrict_blocks_file_delete() {
             NodeRecord::new_source_backed(
                 di_reg.as_node_id(),
                 DomainKind::Di,
-                "di_binding",
+                "di_registration",
                 "provideFoo",
                 Knowledge::Declared,
                 None,
@@ -717,6 +723,8 @@ fn deferred_fk_preserves_cross_domain_edge_and_restrict_blocks_file_delete() {
                 purpose: Purpose::Production,
                 installed_in: vec!["SingletonComponent".to_string()],
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![DiBindingProjection {
@@ -729,7 +737,7 @@ fn deferred_fk_preserves_cross_domain_edge_and_restrict_blocks_file_delete() {
                 build_id: b,
                 source_set: "main".to_string(),
                 purpose: Purpose::Production,
-                binding_kind: "provides".to_string(),
+                binding_kind: DiBindingKind::Provider,
                 lifetime: Some(Lifetime::Singleton),
                 scope_label: Some("Singleton".to_string()),
                 multibinding_kind: None,
@@ -1387,10 +1395,10 @@ fn codex_turn1_regressions_room_malformed_latest_and_di_certainty() {
         input_digest: [2u8; 32],
         nodes: vec![
             NodeRecord::new_source_backed(dm.as_node_id(), DomainKind::Di, "di_module", "M", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 1, 1)]).unwrap(),
-            NodeRecord::new_source_backed(reg_h.as_node_id(), DomainKind::Di, "di_binding", "h", Knowledge::Heuristic, Some(ReasonCode::VariantApplicabilityUnknown), None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
-            NodeRecord::new_source_backed(reg_d1.as_node_id(), DomainKind::Di, "di_binding", "d1", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 3, 1)]).unwrap(),
-            NodeRecord::new_source_backed(reg_d2.as_node_id(), DomainKind::Di, "di_binding", "d2", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 4, 1)]).unwrap(),
-            NodeRecord::new_source_backed(reg_blk.as_node_id(), DomainKind::Di, "di_binding", "b", Knowledge::Unresolved, Some(ReasonCode::UnresolvedSymbol), None, &empty_obj(), vec![ev("app/A.kt", 5, 1)]).unwrap(),
+            NodeRecord::new_source_backed(reg_h.as_node_id(), DomainKind::Di, "di_registration", "h", Knowledge::Heuristic, Some(ReasonCode::VariantApplicabilityUnknown), None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
+            NodeRecord::new_source_backed(reg_d1.as_node_id(), DomainKind::Di, "di_registration", "d1", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 3, 1)]).unwrap(),
+            NodeRecord::new_source_backed(reg_d2.as_node_id(), DomainKind::Di, "di_registration", "d2", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 4, 1)]).unwrap(),
+            NodeRecord::new_source_backed(reg_blk.as_node_id(), DomainKind::Di, "di_registration", "b", Knowledge::Unresolved, Some(ReasonCode::UnresolvedSymbol), None, &empty_obj(), vec![ev("app/A.kt", 5, 1)]).unwrap(),
             NodeRecord::new_source_backed(svc_h.as_node_id(), DomainKind::Di, "di_service", "Heur", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
             NodeRecord::new_source_backed(svc_m.as_node_id(), DomainKind::Di, "di_service", "Multi", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/A.kt", 3, 1)]).unwrap(),
         ],
@@ -1412,13 +1420,15 @@ fn codex_turn1_regressions_room_malformed_latest_and_di_certainty() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![
-                DiBindingProjection { node_id: reg_h.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
-                DiBindingProjection { node_id: reg_d1.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
-                DiBindingProjection { node_id: reg_d2.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
-                DiBindingProjection { node_id: reg_blk.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm }, gradle_project_id: Some(m_app.clone()), build_id: b, source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
+                DiBindingProjection { node_id: reg_h.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
+                DiBindingProjection { node_id: reg_d1.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
+                DiBindingProjection { node_id: reg_d2.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
+                DiBindingProjection { node_id: reg_blk.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm }, gradle_project_id: Some(m_app.clone()), build_id: b, source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
             ],
             exposes: vec![
                 DiExposeProjection { edge_id: eh, service_id: svc_h, reg_id: reg_h, is_primary: true, type_lookup_key: "com.example.Heur".to_string(), qualifier_key: "absent".to_string(), registry_key: None, declared_type: "com.example.Heur".to_string(), declared_qualifier: QualifierRef::Absent },
@@ -1940,7 +1950,7 @@ fn codex_turn2_settlement_gate_all_7_counterexamples() {
         input_digest: [2u8; 32],
         nodes: vec![
             NodeRecord::new_source_backed(dm.as_node_id(), DomainKind::Di, "di_module", "M", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 1, 1)]).unwrap(),
-            NodeRecord::new_source_backed(reg_uq.as_node_id(), DomainKind::Di, "di_binding", "uq", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
+            NodeRecord::new_source_backed(reg_uq.as_node_id(), DomainKind::Di, "di_registration", "uq", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
             NodeRecord::new_source_backed(svc_uq.as_node_id(), DomainKind::Di, "di_service", "RepoQ", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/A.kt", 2, 1)]).unwrap(),
         ],
         edges: vec![
@@ -1958,6 +1968,8 @@ fn codex_turn2_settlement_gate_all_7_counterexamples() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![DiBindingProjection {
@@ -1968,7 +1980,7 @@ fn codex_turn2_settlement_gate_all_7_counterexamples() {
                 build_id: b,
                 source_set: "main".to_string(),
                 purpose: Purpose::Production,
-                binding_kind: "provides".to_string(),
+                binding_kind: DiBindingKind::Provider,
                 lifetime: None,
                 scope_label: None,
                 multibinding_kind: None,
@@ -2419,8 +2431,8 @@ fn codex_turn3_final_settlement_regressions() {
                 input_digest: [3u8; 32],
                 nodes: vec![
                     NodeRecord::new_source_backed(dm.as_node_id(), DomainKind::Di, "di_module", "M", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 1, 1)]).unwrap(),
-                    NodeRecord::new_source_backed(reg_prod.as_node_id(), DomainKind::Di, "di_binding", "p", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 2, 1)]).unwrap(),
-                    NodeRecord::new_source_backed(reg_test.as_node_id(), DomainKind::Di, "di_binding", "t", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 5, 1)]).unwrap(),
+                    NodeRecord::new_source_backed(reg_prod.as_node_id(), DomainKind::Di, "di_registration", "p", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 2, 1)]).unwrap(),
+                    NodeRecord::new_source_backed(reg_test.as_node_id(), DomainKind::Di, "di_registration", "t", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 5, 1)]).unwrap(),
                     NodeRecord::new_source_backed(svc_repo.as_node_id(), DomainKind::Di, "di_service", "Repository", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/Di.kt", 2, 1)]).unwrap(),
                 ],
                 edges: vec![
@@ -2429,10 +2441,10 @@ fn codex_turn3_final_settlement_regressions() {
                 ],
                 diagnostics: vec![unrel_diag, test_diag],
                 projections: DomainProjections::Di(DiProjections {
-                    modules: vec![DiModuleProjection { node_id: dm.clone(), binding_family: BindingFamily::Dagger, kind: DiModuleKind::DaggerModule, build_id: b.clone(), gradle_project_id: Some(m_app.clone()), source_set: "main".to_string(), purpose: Purpose::Production, installed_in: Vec::new(), replaces: Vec::new(), implements_expect_id: None }],
+                    modules: vec![DiModuleProjection { node_id: dm.clone(), binding_family: BindingFamily::Dagger, kind: DiModuleKind::DaggerModule, build_id: b.clone(), gradle_project_id: Some(m_app.clone()), source_set: "main".to_string(), purpose: Purpose::Production, installed_in: Vec::new(), replaces: Vec::new(), scopes: Vec::new(), excludes: Vec::new(), implements_expect_id: None }],
                     bindings: vec![
-                        DiBindingProjection { node_id: reg_prod.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
-                        DiBindingProjection { node_id: reg_test.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm }, gradle_project_id: Some(m_app), build_id: b, source_set: "test".to_string(), purpose: Purpose::Test, binding_kind: "provides".to_string(), lifetime: None, scope_label: None, multibinding_kind: None },
+                        DiBindingProjection { node_id: reg_prod.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm.clone() }, gradle_project_id: Some(m_app.clone()), build_id: b.clone(), source_set: "main".to_string(), purpose: Purpose::Production, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
+                        DiBindingProjection { node_id: reg_test.clone(), variant: DiBindingVariant::Dagger { origin_tag: DaggerOriginTag::Hilt }, owner: BindingOwner::Module { id: dm }, gradle_project_id: Some(m_app), build_id: b, source_set: "test".to_string(), purpose: Purpose::Test, binding_kind: DiBindingKind::Provider, lifetime: None, scope_label: None, multibinding_kind: None },
                     ],
                     exposes: vec![
                         DiExposeProjection { edge_id: ep, service_id: svc_repo.clone(), reg_id: reg_prod, is_primary: true, type_lookup_key: "com.example.Repository".to_string(), qualifier_key: "absent".to_string(), registry_key: None, declared_type: "com.example.Repository".to_string(), declared_qualifier: QualifierRef::Absent },
@@ -2534,8 +2546,8 @@ fn di_room_and_manifest_query_engines() {
             NodeRecord::new_source_backed(kmod.as_node_id(), DomainKind::Di, "di_module", "appMod", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 1, 1)]).unwrap(),
             NodeRecord::new_source_backed(class_repo.as_node_id(), DomainKind::Di, "di_class", "RepoImpl", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 2, 1)]).unwrap(),
             NodeRecord::new_source_backed(class_fake.as_node_id(), DomainKind::Di, "di_class", "FakeRepo", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 5, 1)]).unwrap(),
-            NodeRecord::new_source_backed(kreg_prod.as_node_id(), DomainKind::Di, "di_binding", "singleRepo", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 3, 1)]).unwrap(),
-            NodeRecord::new_source_backed(kreg_test.as_node_id(), DomainKind::Di, "di_binding", "testRepo", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 6, 1)]).unwrap(),
+            NodeRecord::new_source_backed(kreg_prod.as_node_id(), DomainKind::Di, "di_registration", "singleRepo", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 3, 1)]).unwrap(),
+            NodeRecord::new_source_backed(kreg_test.as_node_id(), DomainKind::Di, "di_registration", "testRepo", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Di.kt", 6, 1)]).unwrap(),
             NodeRecord::new_source_backed(s_primary.as_node_id(), DomainKind::Di, "di_service", "com.example.Repo", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/Di.kt", 3, 1)]).unwrap(),
             NodeRecord::new_source_backed(s_secondary.as_node_id(), DomainKind::Di, "di_service", "com.example.RepoBase", Knowledge::Derived, None, None, &empty_obj(), vec![ev("app/Di.kt", 3, 1)]).unwrap(),
         ],
@@ -2556,6 +2568,8 @@ fn di_room_and_manifest_query_engines() {
                 purpose: Purpose::Production,
                 installed_in: Vec::new(),
                 replaces: Vec::new(),
+                scopes: Vec::new(),
+                excludes: Vec::new(),
                 implements_expect_id: None,
             }],
             bindings: vec![
@@ -2567,7 +2581,7 @@ fn di_room_and_manifest_query_engines() {
                     build_id: b.clone(),
                     source_set: "main".to_string(),
                     purpose: Purpose::Production,
-                    binding_kind: "single".to_string(),
+                    binding_kind: DiBindingKind::KoinSingle,
                     lifetime: Some(Lifetime::Singleton),
                     scope_label: None,
                     multibinding_kind: None,
@@ -2580,7 +2594,7 @@ fn di_room_and_manifest_query_engines() {
                     build_id: b,
                     source_set: "test".to_string(),
                     purpose: Purpose::TestReplacement,
-                    binding_kind: "single".to_string(),
+                    binding_kind: DiBindingKind::KoinSingle,
                     lifetime: Some(Lifetime::Singleton),
                     scope_label: None,
                     multibinding_kind: None,
@@ -3978,5 +3992,328 @@ fn boundary_sqlite_glob_checks_and_room_version_selectors() {
     }
     let ok = qe.load_room_diff_inputs(&RoomDiffQueryRequest { history_id: None, export_root: None, database_fqn: None, from_version: Some(2), to_version: Some(1) }).unwrap();
     assert!(matches!(ok.selection, RoomSelection::NoExports));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_v3_metro_round_trip_check_constraints_unsupported_expr_and_legacy_rejection() {
+    use analysis::id::{DiModuleId, DiRegistrationId, DiServiceId, DiagnosticId};
+    use analysis::provenance::{Diagnostic, DiagnosticLocation, DiagnosticScope, DiagnosticSeverity};
+
+    assert_eq!(SCHEMA_USER_VERSION, 3);
+
+    let dir = temp_dir("metro_v3");
+    let db = dir.join("graph.sqlite");
+    let b = BuildId::root();
+    let m_app = ModuleId::new(&b, ":app");
+    let g_id = DiModuleId::new("metro", &b, m_app.as_str(), "main", "app.AppGraph", 0);
+    let r_id = DiRegistrationId::new(g_id.as_str(), "provideApi()", 0);
+    let r2_id = DiRegistrationId::new(g_id.as_str(), "provideApi2()", 1);
+    let s_id = DiServiceId::new("metro", "app.Api", "absent");
+    let e_id = EdgeId::new("exposes", &s_id.as_node_id(), &r_id.as_node_id(), "primary");
+    let e2_id = EdgeId::new("exposes", &s_id.as_node_id(), &r2_id.as_node_id(), "secondary");
+
+    let mut w = open_writer(&db, "/repo").unwrap();
+    publish(
+        &mut w,
+        &PublicationPlan {
+            root_project_name: Some("MetroDemo".to_string()),
+            upserted_files: vec![mk_file("app/Graph.kt", 1, ParseStatus::Ok, Vec::new())],
+            affected_domains: vec![
+                empty_domain(DomainKind::Gradle, [1u8; 32]),
+                empty_domain(DomainKind::Room, [2u8; 32]),
+                empty_domain(DomainKind::Manifest, [3u8; 32]),
+                DomainOutput {
+                    domain: DomainKind::Di,
+                    input_digest: [4u8; 32],
+                    nodes: vec![
+                        NodeRecord::new_source_backed(g_id.as_node_id(), DomainKind::Di, "di_module", "app.AppGraph", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 1, 1)]).unwrap(),
+                        NodeRecord::new_source_backed(r_id.as_node_id(), DomainKind::Di, "di_registration", "provideApi()", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap(),
+                        NodeRecord::new_source_backed(r2_id.as_node_id(), DomainKind::Di, "di_registration", "provideApi2()", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 3, 1)]).unwrap(),
+                        NodeRecord::new_source_backed(s_id.as_node_id(), DomainKind::Di, "di_service", "app.Api", Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap(),
+                    ],
+                    edges: vec![
+                        EdgeRecord::new_source_backed(e_id.clone(), DomainKind::Di, "exposes", s_id.as_node_id(), r_id.as_node_id(), Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 2, 1)]).unwrap(),
+                        EdgeRecord::new_source_backed(e2_id.clone(), DomainKind::Di, "exposes", s_id.as_node_id(), r2_id.as_node_id(), Knowledge::Declared, None, None, &empty_obj(), vec![ev("app/Graph.kt", 3, 1)]).unwrap(),
+                    ],
+                    diagnostics: vec![
+                        Diagnostic {
+                            id: DiagnosticId::new("di", "UNSUPPORTED_DSL", "koin", 0),
+                            domain: DiagnosticScope::Di,
+                            severity: DiagnosticSeverity::Warning,
+                            reason_code: ReasonCode::UnsupportedDsl,
+                            message_key: "koin_custom_dsl".to_string(),
+                            params: BTreeMap::new(),
+                            location: DiagnosticLocation::Source { path: RepoPath::new_non_empty("app/Graph.kt").unwrap(), span: Span::point(1, 1).unwrap() },
+                            related_node_id: None,
+                        },
+                        Diagnostic {
+                            id: DiagnosticId::new("di", "UNSUPPORTED_EXPRESSION", "metro", 0),
+                            domain: DiagnosticScope::Di,
+                            severity: DiagnosticSeverity::Warning,
+                            reason_code: ReasonCode::UnsupportedExpression,
+                            message_key: "metro_unsupported_contribution".to_string(),
+                            params: BTreeMap::new(),
+                            location: DiagnosticLocation::Source { path: RepoPath::new_non_empty("app/Graph.kt").unwrap(), span: Span::point(1, 1).unwrap() },
+                            related_node_id: None,
+                        },
+                    ],
+                    projections: DomainProjections::Di(DiProjections {
+                        modules: vec![DiModuleProjection {
+                            node_id: g_id.clone(),
+                            binding_family: BindingFamily::Metro,
+                            kind: DiModuleKind::MetroGraph,
+                            build_id: b.clone(),
+                            gradle_project_id: None,
+                            source_set: "main".to_string(),
+                            purpose: Purpose::Production,
+                            installed_in: Vec::new(),
+                            replaces: Vec::new(),
+                            scopes: vec!["app.AppScope".to_string()],
+                            excludes: vec!["app.FakeImpl".to_string()],
+                            implements_expect_id: None,
+                        }],
+                        bindings: vec![
+                            DiBindingProjection {
+                                node_id: r_id.clone(),
+                                variant: DiBindingVariant::Metro,
+                                owner: BindingOwner::Module { id: g_id.clone() },
+                                gradle_project_id: None,
+                                build_id: b.clone(),
+                                source_set: "main".to_string(),
+                                purpose: Purpose::Production,
+                                binding_kind: DiBindingKind::Provider,
+                                lifetime: Some(Lifetime::Singleton),
+                                scope_label: Some("SingleIn(AppScope)".to_string()),
+                                multibinding_kind: None,
+                            },
+                            DiBindingProjection {
+                                node_id: r2_id.clone(),
+                                variant: DiBindingVariant::Metro,
+                                owner: BindingOwner::Module { id: g_id },
+                                gradle_project_id: None,
+                                build_id: b,
+                                source_set: "release".to_string(),
+                                purpose: Purpose::Production,
+                                binding_kind: DiBindingKind::Provider,
+                                lifetime: Some(Lifetime::Singleton),
+                                scope_label: Some("SingleIn(AppScope)".to_string()),
+                                multibinding_kind: None,
+                            },
+                        ],
+                        exposes: vec![
+                            DiExposeProjection {
+                                edge_id: e_id,
+                                service_id: s_id.clone(),
+                                reg_id: r_id,
+                                is_primary: true,
+                                type_lookup_key: "app.Api".to_string(),
+                                qualifier_key: "absent".to_string(),
+                                registry_key: None,
+                                declared_type: "app.Api".to_string(),
+                                declared_qualifier: QualifierRef::Absent,
+                            },
+                            DiExposeProjection {
+                                edge_id: e2_id,
+                                service_id: s_id,
+                                reg_id: r2_id,
+                                is_primary: true,
+                                type_lookup_key: "app.Api".to_string(),
+                                qualifier_key: "absent".to_string(),
+                                registry_key: None,
+                                declared_type: "app.Api".to_string(),
+                                declared_qualifier: QualifierRef::Absent,
+                            },
+                        ],
+                        requests: Vec::new(),
+                    }),
+                },
+            ],
+            ..base_plan()
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    drop(w);
+
+    // Verify `scopes_json`, `excludes_json`, and `PRAGMA user_version = 3` in SQLite schema v3.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(crate::schema::read_user_version(&conn).unwrap(), 3);
+    let (fam, scopes_json, excludes_json): (String, String, String) = conn
+        .query_row(
+            "SELECT binding_family, scopes_json, excludes_json FROM di_modules LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(fam, "metro");
+    assert_eq!(scopes_json, r#"["app.AppScope"]"#);
+    assert_eq!(excludes_json, r#"["app.FakeImpl"]"#);
+    drop(conn);
+
+    // Verify strict SQLite CHECK constraints reject mismatched di_modules (binding_family, kind)
+    // and invalid/mismatched di_bindings (binding_family, binding_kind).
+    let check_mem = Connection::open_in_memory().unwrap();
+    install_schema_atomic(&check_mem).unwrap();
+    let zero_hash = [0u8; 32];
+    check_mem
+        .execute(
+            "INSERT INTO nodes(id, domain, kind, label, knowledge, semantic_json, semantic_hash)
+             VALUES ('m1', 'di', 'di_module', 'M', 'declared', '{}', ?1),
+                    ('b1', 'di', 'di_registration', 'B', 'declared', '{}', ?1)",
+            [zero_hash.as_slice()],
+        )
+        .unwrap();
+    assert!(
+        check_mem
+            .execute(
+                "INSERT INTO di_modules(node_id, binding_family, kind, build_id, source_set, purpose, installed_in_json, replaces_json, scopes_json, excludes_json)
+                 VALUES ('m1', 'metro', 'dagger_module', 'root', 'main', 'production', '[]', '[]', '[]', '[]')",
+                [],
+            )
+            .is_err(),
+        "di_modules CHECK must reject metro + dagger_module"
+    );
+    assert!(
+        check_mem
+            .execute(
+                "INSERT INTO di_modules(node_id, binding_family, kind, build_id, source_set, purpose, installed_in_json, replaces_json, scopes_json, excludes_json)
+                 VALUES ('m1', 'koin', 'metro_graph', 'root', 'main', 'production', '[]', '[]', '[]', '[]')",
+                [],
+            )
+            .is_err(),
+        "di_modules CHECK must reject koin + metro_graph"
+    );
+    assert!(
+        check_mem
+            .execute(
+                "INSERT INTO di_bindings(node_id, binding_family, origin_tag, owner_kind, owner_id, build_id, source_set, purpose, binding_kind, declared_override)
+                 VALUES ('b1', 'metro', 'metro', 'module', 'm1', 'root', 'main', 'production', 'provides', 'not_applicable')",
+                [],
+            )
+            .is_err(),
+        "di_bindings CHECK must reject unknown legacy string 'provides'"
+    );
+    assert!(
+        check_mem
+            .execute(
+                "INSERT INTO di_bindings(node_id, binding_family, origin_tag, owner_kind, owner_id, build_id, source_set, purpose, binding_kind, declared_override)
+                 VALUES ('b1', 'metro', 'metro', 'module', 'm1', 'root', 'main', 'production', 'koin_single', 'not_applicable')",
+                [],
+            )
+            .is_err(),
+        "di_bindings CHECK must reject metro + koin_single"
+    );
+    assert!(
+        check_mem
+            .execute(
+                "INSERT INTO di_bindings(node_id, binding_family, origin_tag, owner_kind, owner_id, build_id, source_set, purpose, binding_kind, koin_scope_kind, source_order, declared_override)
+                 VALUES ('b1', 'koin', 'koin', 'module', 'm1', 'root', 'main', 'production', 'provider', 'root', 0, 'omitted')",
+                [],
+            )
+            .is_err(),
+        "di_bindings CHECK must reject koin + provider"
+    );
+
+    let qe = QueryEngine::open(&db, "/repo", false).unwrap();
+    // Metro query finds both Metro bindings and paginates with the 2-slot (source_set, reg_id) cursor.
+    let metro_req = FindDiBindingRequest {
+        type_query: "app.Api".to_string(),
+        match_mode: "exact_fqn".to_string(),
+        qualifier_filter: None,
+        build_id: None,
+        gradle_project: None,
+        source_set: None,
+        family: Some(BindingFamily::Metro),
+        include_tests: false,
+        include_multibindings: true,
+        include_unresolved: true,
+        limit: 1,
+        cursor: None,
+    };
+    let page1 = qe.find_di_binding(&metro_req).unwrap();
+    assert_eq!(page1.distinct_match_count, 2);
+    assert_eq!(page1.page.items.len(), 1);
+    assert!(page1.page.has_more_in_store);
+    assert_eq!(page1.page.items[0].item.source_set, "main");
+    assert_eq!(page1.page.items[0].item.binding_kind, "provider");
+    let params_hash = metro_req.cursor_params_hash().unwrap();
+    let cursor = encode_cursor(
+        &page1.page.meta.identity,
+        "find_di_binding",
+        params_hash,
+        None,
+        &page1.page.items[0].cursor_key,
+    );
+    let page2 = qe
+        .find_di_binding(&FindDiBindingRequest {
+            cursor: Some(cursor),
+            ..metro_req
+        })
+        .unwrap();
+    assert_eq!(page2.page.items.len(), 1);
+    assert!(!page2.page.has_more_in_store);
+    assert_eq!(page2.page.items[0].item.source_set, "release");
+
+    // Diagnostic family isolation: metro_unsupported_contribution (ReasonCode::UnsupportedExpression)
+    // marks Metro Missing -> Indeterminate, while Dagger stays Missing!
+    let dagger_missing = qe
+        .find_di_binding(&FindDiBindingRequest {
+            type_query: "app.Unbound".to_string(),
+            match_mode: "exact_fqn".to_string(),
+            qualifier_filter: None,
+            build_id: None,
+            gradle_project: None,
+            source_set: None,
+            family: Some(BindingFamily::Dagger),
+            include_tests: false,
+            include_multibindings: true,
+            include_unresolved: true,
+            limit: 10,
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(dagger_missing.lookup_outcome, LookupOutcome::Missing);
+
+    let metro_missing = qe
+        .find_di_binding(&FindDiBindingRequest {
+            type_query: "app.Unbound".to_string(),
+            match_mode: "exact_fqn".to_string(),
+            qualifier_filter: None,
+            build_id: None,
+            gradle_project: None,
+            source_set: None,
+            family: Some(BindingFamily::Metro),
+            include_tests: false,
+            include_multibindings: true,
+            include_unresolved: true,
+            limit: 10,
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(metro_missing.lookup_outcome, LookupOutcome::Indeterminate);
+
+    // Explicit legacy PRAGMA user_version = 1 and 2 DBs -> IncompatibleVersion / IncompatibleSchema.
+    for old_ver in [1i64, 2i64] {
+        let old_db = dir.join(format!("legacy_v{old_ver}.sqlite"));
+        {
+            let c = rusqlite::Connection::open(&old_db).unwrap();
+            c.execute_batch(&format!("CREATE TABLE dummy(x INTEGER); PRAGMA user_version = {old_ver};"))
+                .unwrap();
+            assert_eq!(
+                crate::schema::inspect_db_state(&c).unwrap(),
+                DbState::IncompatibleVersion(old_ver)
+            );
+        }
+        assert!(matches!(
+            QueryEngine::open(&old_db, "/repo", false),
+            Err(QueryError::IncompatibleSchema)
+        ));
+        assert!(matches!(
+            read_plan_snapshot(&old_db, "/repo"),
+            Err(StoreError::IncompatibleSchema(_))
+        ));
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

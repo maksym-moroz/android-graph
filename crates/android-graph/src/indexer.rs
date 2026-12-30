@@ -87,20 +87,23 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
         std::fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
     }
 
-    let mut resolution_opts = ResolutionOptions::v1_default();
-    let repo_cfg = crate::config::load_repo_config(&canonical_root_path)?;
-    resolution_opts.apply_repo_config(&repo_cfg);
-    resolution_opts.gradle_settings.merge(&opts.gradle_settings);
-    let resolution_options_hash = resolution_opts.canonical_hash()?;
-    let extra_room_schema_dirs: Vec<String> = repo_cfg.room.schema_dirs.iter().cloned().collect();
-
-    let reader = SafeFsReader::open_index(
-        &canonical_root_path,
-        IndexDiscoveryOptions::with_repo_config(&repo_cfg),
-    )?;
-
     let mut attempt = 0u8;
     loop {
+        let mut resolution_opts = ResolutionOptions::v1_default();
+        let (repo_cfg, repo_cfg_hash) =
+            crate::config::load_repo_config_with_hash(&canonical_root_path)?;
+        resolution_opts.apply_repo_config(&repo_cfg);
+        resolution_opts.gradle_settings.merge(&opts.gradle_settings);
+        let resolution_options_hash = resolution_opts.canonical_hash()?;
+        let config_assumptions = resolution_opts.tier_b_assumptions();
+        let extra_room_schema_dirs: Vec<String> =
+            repo_cfg.room.schema_dirs.iter().cloned().collect();
+
+        let reader = SafeFsReader::open_index(
+            &canonical_root_path,
+            IndexDiscoveryOptions::with_repo_config(&repo_cfg),
+        )?;
+
         let full_rebuild_baseline = if opts.full {
             read_full_rebuild_baseline(&db_path, &canonical_root)?
         } else {
@@ -336,6 +339,8 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
             baseline: baseline_identity,
             canonical_analysis_root: canonical_root.clone(),
             resolution_options_hash,
+            repo_config_hash: Some(repo_cfg_hash),
+            config_assumptions,
             input_manifest_digest,
             root_project_name: gradle_ctx.root_project_name.clone(),
             settings_path: gradle_ctx.settings_path.clone(),
@@ -352,6 +357,12 @@ pub fn run_index(opts: &IndexOptions) -> Result<IndexSummary, AppError> {
             open_writer(&db_path, &canonical_root)?
         };
         let pre_commit = || {
+            let (_live_cfg, live_cfg_hash) =
+                crate::config::load_repo_config_with_hash(&canonical_root_path)
+                    .map_err(|_| StoreError::ConcurrentMutation)?;
+            if live_cfg_hash != repo_cfg_hash {
+                return Err(StoreError::ConcurrentMutation);
+            }
             reader
                 .verify_unchanged(&captured.inventory, &captured.declared_refs)
                 .map_err(map_source_err_to_store)
@@ -533,7 +544,14 @@ pub(crate) fn capture_inventory_for_freshness(
 ) -> Result<RepoInventory, AppError> {
     let dl = Some(deadline);
     check_deadline(dl)?;
-    let initial = reader.discover_initial()?;
+    let initial = reader
+        .discover_initial_with_deadline(dl)
+        .map_err(|e| match e {
+            SourceIoError::Io(ref msg) if msg == "freshness_check_timed_out" => {
+                AppError::Io("freshness_check_timed_out".to_string())
+            }
+            other => AppError::SourceIo(other),
+        })?;
     check_deadline(dl)?;
 
     let mut decl_files: BTreeMap<RepoPath, IntrinsicFile> = BTreeMap::new();
@@ -567,7 +585,14 @@ pub(crate) fn capture_inventory_for_freshness(
         }
         declared_refs.sort();
         declared_refs.dedup();
-        let finalized = reader.finalize_inventory(&initial, &declared_refs)?;
+        let finalized = reader
+            .finalize_inventory_with_deadline(&initial, &declared_refs, dl)
+            .map_err(|e| match e {
+                SourceIoError::Io(ref msg) if msg == "freshness_check_timed_out" => {
+                    AppError::Io("freshness_check_timed_out".to_string())
+                }
+                other => AppError::SourceIo(other),
+            })?;
         check_deadline(dl)?;
 
         let finalized_map: BTreeMap<&RepoPath, &DiscoveredFile> = finalized

@@ -405,6 +405,29 @@ fn resolve_block_ctx<'a>(
             let idx = intern_ss_name(ss_names, (*ident).to_string());
             Some(BlockCtx::SourceSet(Some(idx)))
         }
+        (
+            BlockCtx::SourceSets,
+            [PathSeg::Ident(ident), PathSeg::Ident("manifest")],
+        ) if !is_container_or_scope_method(ident) && !is_collection_callback(ident) => {
+            let idx = intern_ss_name(ss_names, (*ident).to_string());
+            Some(BlockCtx::SourceSetManifest(Some(idx)))
+        }
+        (
+            BlockCtx::SourceSets,
+            [PathSeg::Ident(name), PathSeg::Ident("manifest")],
+        ) if is_collection_callback(name) => Some(BlockCtx::SourceSetManifest(None)),
+        (
+            BlockCtx::SourceSets,
+            [
+                PathSeg::Call { method, literal_arg, arg_count },
+                PathSeg::Ident("manifest"),
+            ],
+        ) if is_source_set_factory(method) && *arg_count == 1 => {
+            let idx = literal_arg
+                .as_ref()
+                .map(|s| intern_ss_name(ss_names, s.clone()));
+            Some(BlockCtx::SourceSetManifest(idx))
+        }
         (BlockCtx::SourceSet(ss_opt), [PathSeg::Ident("manifest")]) => {
             Some(BlockCtx::SourceSetManifest(ss_opt))
         }
@@ -644,6 +667,29 @@ fn walk_kotlin(
         }
 
         let next_cond = conditional || is_conditional_kind(kind);
+
+        if matches!(kind, "binary_expression" | "call_expression")
+            && matches!(ctx, BlockCtx::TopLevel)
+            && let Some((root_ident, lambda_node)) =
+                crate::gradle::match_kotlin_agp_configure(node, source)
+        {
+            if !root_ident_shadowed(
+                &[PathSeg::Ident(root_ident)],
+                shadowed,
+                &arena,
+                local_head,
+            ) {
+                push_seq(
+                    &mut stack,
+                    lambda_node,
+                    BlockCtx::Android,
+                    conditional,
+                    shadowed,
+                    local_head,
+                );
+            }
+            continue;
+        }
 
         match kind {
             "assignment"

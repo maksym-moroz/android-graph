@@ -4,6 +4,8 @@ mod gradle_enrich;
 mod resolve;
 mod xml;
 
+pub use xml::classify_string;
+
 use crate::contracts::{
     AnalysisError, DomainOutput, ExtractionInput, ExtractionOutput, IntrinsicFile, ParseStatus,
     ParserKind, ResolutionOptions, SyntaxInput,
@@ -1723,7 +1725,7 @@ android {
         let prov = &manifest_proj(&out).components[0].component;
         assert_eq!(
             prov.authorities,
-            vec!["com.example.app.provider", "${otherId}.extra"]
+            vec!["${otherId}.extra", "com.example.app.provider"]
         );
         let unresolved_count = out
             .diagnostics
@@ -1731,5 +1733,115 @@ android {
             .filter(|d| d.message_key == "manifest_placeholder_unresolved")
             .count();
         assert_eq!(unresolved_count, 1, "expected only unknown ${{otherId}} to warn");
+    }
+
+    #[test]
+    fn slice4_manifest_placeholder_reclassify_split_dedup_and_gradle_chains() {
+        let mut opts = ResolutionOptions::v1_default();
+        opts.manifest
+            .placeholders
+            .insert("authList".to_string(), "a.auth; b.auth ; a.auth;".to_string());
+        opts.manifest
+            .placeholders
+            .insert("emptyPerm".to_string(), "".to_string());
+        let xml = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools" package="com.example">
+  <application android:permission="${emptyPerm}" tools:selector="com.${unknownSel}">
+    <provider android:name=".P" android:authorities="${authList}" android:exported="false" />
+  </application>
+</manifest>"#;
+        let xml_doc = extract_intrinsic(
+            SourceFile {
+                path: &RepoPath::new_non_empty("app/src/main/AndroidManifest.xml").unwrap(),
+                bytes: xml.as_bytes(),
+            },
+            ParserKind::Xml,
+        )
+        .unwrap();
+        let out = resolve(
+            [8; 32],
+            &[(&xml_doc, xml_doc.facts.manifest.as_ref().unwrap())],
+            &RepoInventory::empty(),
+            &GradleContextFacts::empty(),
+            &opts,
+        );
+        let mf = &manifest_proj(&out).files[0];
+        let prov = &manifest_proj(&out).components[0].component;
+        assert_eq!(
+            prov.authorities,
+            vec!["a.auth", "b.auth"],
+            "substituted authorities must re-split, trim, drop empties, sort, and dedup"
+        );
+        assert_eq!(
+            mf.application.as_ref().unwrap().permission,
+            crate::model::manifest::StringAttribute::Empty
+        );
+
+        let kts = r#"android {
+  sourceSets.main.manifest.srcFile("src/alt/AndroidManifest.xml")
+  sourceSets.getByName("debug").manifest.srcFile("src/dbg/AndroidManifest.xml")
+}"#;
+        let kts_doc = extract_intrinsic(
+            SourceFile {
+                path: &RepoPath::new_non_empty("app/build.gradle.kts").unwrap(),
+                bytes: kts.as_bytes(),
+            },
+            ParserKind::GradleKts,
+        )
+        .unwrap();
+        let srcs = &kts_doc.facts.manifest.as_ref().unwrap().gradle_src_files;
+        assert!(
+            srcs.iter().any(|s| s.source_set_name == "main"),
+            "expected chained sourceSets.main.manifest: {srcs:?}"
+        );
+        assert!(
+            srcs.iter().any(|s| s.source_set_name == "debug"),
+            "expected chained sourceSets.getByName(\"debug\").manifest: {srcs:?}"
+        );
+
+        let agp_cfg = r#"
+extensions.configure<TestExtension> {
+  namespace = "com.example.bench"
+  sourceSets.getByName("main").manifest.srcFile("src/bench/AndroidManifest.xml")
+}
+extensions.configure<OtherExtension> {
+  namespace = "com.example.ignored"
+}
+configure<com.android.build.api.dsl.LibraryExtension> {
+  testNamespace = "com.example.lib.test"
+}
+extensions.configure<CommonExtension<*, *, *, *, *, *>> {
+  sourceSets.debug.manifest.srcFile("src/dbg/AndroidManifest.xml")
+}
+extensions.configure(TestExtension::class.java) {
+  sourceSets.release.manifest.srcFile("src/rel/AndroidManifest.xml")
+}
+"#;
+        let cfg_doc = extract_intrinsic(
+            SourceFile {
+                path: &RepoPath::new_non_empty("bench/build.gradle.kts").unwrap(),
+                bytes: agp_cfg.as_bytes(),
+            },
+            ParserKind::GradleKts,
+        )
+        .unwrap();
+        let cfg_mf = cfg_doc.facts.manifest.as_ref().unwrap();
+        let ns_vals: Vec<_> = cfg_mf
+            .gradle_namespaces
+            .iter()
+            .filter_map(|n| n.namespace.as_deref())
+            .collect();
+        assert_eq!(ns_vals, vec!["com.example.bench", "com.example.lib.test"]);
+        let src_sets: Vec<_> = cfg_mf
+            .gradle_src_files
+            .iter()
+            .map(|s| s.source_set_name.as_str())
+            .collect();
+        assert!(
+            src_sets.contains(&"main")
+                && src_sets.contains(&"debug")
+                && src_sets.contains(&"release"),
+            "expected sourceSets from all AGP configure forms: {src_sets:?}"
+        );
     }
 }

@@ -18,6 +18,7 @@ enum ScopeInfo {
     ScreenshotTest,
     Lint,
     BaselineProfile,
+    NonRuntime,
     Unknown,
 }
 
@@ -31,6 +32,7 @@ impl ScopeInfo {
             Self::ScreenshotTest => ComponentKind::ScreenshotTest,
             Self::Lint => ComponentKind::Lint,
             Self::BaselineProfile => ComponentKind::BaselineProfile,
+            Self::NonRuntime => ComponentKind::NonRuntime,
             Self::Unknown => ComponentKind::Unknown,
         }
     }
@@ -45,7 +47,7 @@ impl ScopeInfo {
             Self::AndroidTest => ApplicabilityKind::AndroidTest,
             Self::TestFixtures => ApplicabilityKind::TestFixtures,
             Self::ScreenshotTest => ApplicabilityKind::ScreenshotTest,
-            Self::Lint | Self::BaselineProfile => ApplicabilityKind::Global,
+            Self::Lint | Self::BaselineProfile | Self::NonRuntime => ApplicabilityKind::Global,
             Self::Unknown => ApplicabilityKind::Unknown,
         }
     }
@@ -233,7 +235,7 @@ pub fn classify_custom_configuration(
         CustomConfigRole::ScreenshotTest => (DepRole::Implementation, ScopeInfo::ScreenshotTest),
         CustomConfigRole::Processor => (DepRole::Processor, ScopeInfo::Main),
         CustomConfigRole::Lint => (DepRole::LintChecks, ScopeInfo::Lint),
-        CustomConfigRole::NonRuntime => (DepRole::RuntimeOnly, ScopeInfo::Unknown),
+        CustomConfigRole::NonRuntime => (DepRole::NonRuntime, ScopeInfo::NonRuntime),
     };
     let final_scope = if source_set.is_some() {
         resolve_scope_with_source_set(

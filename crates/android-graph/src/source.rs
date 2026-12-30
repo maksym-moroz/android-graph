@@ -17,7 +17,7 @@ use analysis::source::{
     DeclaredResolutionOutcome, DiscoveredFile, PathResolutionEntry, RepoInventory, RepoPath,
     ResolutionOutcome, ResolvedTargetKind,
 };
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 
 /// Hard single-file read cap (64 MiB) preventing unbounded allocation on huge or sparse files.
@@ -126,7 +126,7 @@ enum Policy {
 }
 
 #[derive(Clone, Debug)]
-struct ExcludeMatcher {
+pub(crate) struct ExcludeMatcher {
     exclude_build_dir_by_default: bool,
     explicit_dir_globs: GlobSet,
     explicit_dir_prefixes: Vec<String>,
@@ -134,7 +134,10 @@ struct ExcludeMatcher {
 }
 
 impl ExcludeMatcher {
-    fn build(exclude_build_dir_by_default: bool, patterns: &[String]) -> Result<Self, SourceIoError> {
+    pub(crate) fn build(
+        exclude_build_dir_by_default: bool,
+        patterns: &[String],
+    ) -> Result<Self, SourceIoError> {
         let mut dir_builder = GlobSetBuilder::new();
         let mut explicit_dir_prefixes = Vec::new();
         let mut glob_builder = GlobSetBuilder::new();
@@ -149,26 +152,36 @@ impl ExcludeMatcher {
             if pat.is_empty() {
                 continue;
             }
-            if let Some(dir) = pat.strip_suffix('/') {
-                let dir_clean = dir.trim_start_matches('/');
-                let g = Glob::new(dir_clean)
-                    .map_err(|e| SourceIoError::InvalidPath(pat.to_string(), e.to_string()))?;
-                dir_builder.add(g);
-                if !dir_clean.contains('/') {
-                    let nested = format!("**/{dir_clean}");
-                    let g2 = Glob::new(&nested)
-                        .map_err(|e| SourceIoError::InvalidPath(nested, e.to_string()))?;
-                    dir_builder.add(g2);
-                } else {
-                    explicit_dir_prefixes.push(dir_clean.to_string());
+            if let Some(dir) = pat.strip_suffix('/').or_else(|| pat.strip_suffix("/**")) {
+                let dir_clean = dir.trim_start_matches('/').trim_end_matches('/');
+                if !dir_clean.is_empty() {
+                    let g = GlobBuilder::new(dir_clean)
+                        .literal_separator(true)
+                        .build()
+                        .map_err(|e| SourceIoError::InvalidPath(pat.to_string(), e.to_string()))?;
+                    dir_builder.add(g);
+                    if !dir_clean.contains('/') {
+                        let nested = format!("**/{dir_clean}");
+                        let g2 = GlobBuilder::new(&nested)
+                            .literal_separator(true)
+                            .build()
+                            .map_err(|e| SourceIoError::InvalidPath(nested, e.to_string()))?;
+                        dir_builder.add(g2);
+                    } else if !dir_clean.contains(['*', '?', '[', '{']) {
+                        explicit_dir_prefixes.push(dir_clean.to_string());
+                    }
                 }
             } else {
-                let g = Glob::new(pat)
+                let g = GlobBuilder::new(pat)
+                    .literal_separator(true)
+                    .build()
                     .map_err(|e| SourceIoError::InvalidPath(pat.to_string(), e.to_string()))?;
                 glob_builder.add(g);
                 if !pat.contains('/') {
                     let nested = format!("**/{pat}");
-                    let g2 = Glob::new(&nested)
+                    let g2 = GlobBuilder::new(&nested)
+                        .literal_separator(true)
+                        .build()
                         .map_err(|e| SourceIoError::InvalidPath(nested, e.to_string()))?;
                     glob_builder.add(g2);
                 }
@@ -188,6 +201,10 @@ impl ExcludeMatcher {
             explicit_dir_prefixes,
             file_globs,
         })
+    }
+
+    pub(crate) fn is_excluded_rel(&self, rel: &RepoPath) -> bool {
+        self.is_single_file_excluded(rel, true)
     }
 
     fn is_single_dir_excluded(&self, rel_dir: &RepoPath, allow_default_build_dir: bool) -> bool {
@@ -358,6 +375,15 @@ impl SafeFsReader {
     /// Performs initial discovery returning BOTH discovered files AND all observed resolutions
     /// (including broken, escaping, and cyclic symlink entries).
     pub fn discover_initial(&self) -> Result<InitialDiscovery, SourceIoError> {
+        self.discover_initial_with_deadline(None)
+    }
+
+    /// Performs initial discovery aborting early with `Io("freshness_check_timed_out")` once
+    /// `deadline` elapses.
+    pub fn discover_initial_with_deadline(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<InitialDiscovery, SourceIoError> {
         let mut by_path = BTreeMap::new();
         let mut resolutions = BTreeMap::new();
         match &self.policy {
@@ -367,6 +393,9 @@ impl SafeFsReader {
                 ..
             } => {
                 for rel in allowed_files {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        return Err(SourceIoError::Io("freshness_check_timed_out".to_string()));
+                    }
                     if let Some(gs) = scope
                         && !gs.is_match(rel.as_str())
                     {
@@ -401,6 +430,7 @@ impl SafeFsReader {
                     *follow_contained_symlinks,
                     false,
                     false,
+                    deadline,
                     &mut visited_physical_dirs,
                     &mut by_path,
                     &mut resolutions,
@@ -413,6 +443,80 @@ impl SafeFsReader {
         })
     }
 
+    /// Counts initial candidate files by [`ParserKind`] using metadata ONLY (zero file reads or hashes).
+    pub fn discover_candidate_counts(&self) -> Result<BTreeMap<ParserKind, usize>, SourceIoError> {
+        let mut counts: BTreeMap<ParserKind, usize> = BTreeMap::new();
+        match &self.policy {
+            Policy::Projections { .. } => {
+                let initial = self.discover_initial()?;
+                for f in initial.files {
+                    *counts.entry(f.parser_kind).or_insert(0) += 1;
+                }
+            }
+            Policy::Index {
+                excludes,
+                follow_contained_symlinks,
+            } => {
+                #[cfg(not(unix))]
+                {
+                    let _ = (excludes, follow_contained_symlinks);
+                    return Err(SourceIoError::UnsupportedPlatform);
+                }
+                #[cfg(unix)]
+                {
+                    let mut visited_physical_dirs = BTreeSet::new();
+                    let mut seen_paths = BTreeSet::new();
+                    let mut physical_queue: VecDeque<(RepoPath, RepoPath, bool)> =
+                        VecDeque::from([(RepoPath::root(), RepoPath::root(), false)]);
+                    let mut symlink_queue: VecDeque<(RepoPath, RepoPath, bool)> = VecDeque::new();
+                    while let Some((logical_dir, resolved_dir, via_symlink)) = physical_queue
+                        .pop_front()
+                        .or_else(|| symlink_queue.pop_front())
+                    {
+                        let (dir_fd, dev_ino) =
+                            unix_impl::open_dir_for_walk(&self.root_fd, &resolved_dir, false)?;
+                        if !visited_physical_dirs.insert(dev_ino) {
+                            continue;
+                        }
+                        for name in unix_impl::list_dir_entries(&dir_fd)? {
+                            if name == "." || name == ".." {
+                                continue;
+                            }
+                            let child_logical = logical_dir
+                                .join_segment(&name)
+                                .map_err(|e| SourceIoError::InvalidPath(name.clone(), e.to_string()))?;
+                            let child_resolved = resolved_dir
+                                .join_segment(&name)
+                                .map_err(|e| SourceIoError::InvalidPath(name.clone(), e.to_string()))?;
+                            if let Some((kind, next_dir)) = unix_impl::inspect_dir_child_metadata(
+                                &self.root_fd,
+                                &dir_fd,
+                                &child_logical,
+                                &child_resolved,
+                                &name,
+                                excludes,
+                                *follow_contained_symlinks,
+                            )? {
+                                if let Some(pk) = kind {
+                                    if seen_paths.insert(child_logical) {
+                                        *counts.entry(pk).or_insert(0) += 1;
+                                    }
+                                } else if let Some((target, is_sym)) = next_dir {
+                                    if via_symlink || is_sym {
+                                        symlink_queue.push_back((child_logical, target, true));
+                                    } else {
+                                        physical_queue.push_back((child_logical, target, false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(counts)
+    }
+
     /// Resolves source-declared relative path references against the owning directory's real
     /// descriptor stack (no lexical normalization across symlinks), validates required target kinds,
     /// checks exclusions and eligibility before opening any target file, deduplicates accepted
@@ -421,6 +525,15 @@ impl SafeFsReader {
         &self,
         initial: &InitialDiscovery,
         refs: &[DeclaredPathRef],
+    ) -> Result<FinalizedInventory, SourceIoError> {
+        self.finalize_inventory_with_deadline(initial, refs, None)
+    }
+
+    pub fn finalize_inventory_with_deadline(
+        &self,
+        initial: &InitialDiscovery,
+        refs: &[DeclaredPathRef],
+        deadline: Option<std::time::Instant>,
     ) -> Result<FinalizedInventory, SourceIoError> {
         let mut files: BTreeMap<RepoPath, DiscoveredFile> = initial
             .files
@@ -442,6 +555,9 @@ impl SafeFsReader {
         let mut missing_paths: BTreeSet<RepoPath> = BTreeSet::new();
 
         for dref in refs {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(SourceIoError::Io("freshness_check_timed_out".to_string()));
+            }
             let lit_hash = dref.literal_sha256();
             let raw_rel = match &dref.literal {
                 DeclaredLiteral::InvalidOrAbsolute { .. } => {
@@ -783,6 +899,7 @@ impl SafeFsReader {
                 *follow_contained_symlinks,
                 true,
                 true,
+                deadline,
                 &mut visited_physical_dirs,
                 &mut files,
                 &mut resolutions,
@@ -805,6 +922,63 @@ impl SafeFsReader {
             },
             newly_discovered,
         })
+    }
+
+    /// Checks whether a repo-relative file matches this reader's explicit exclusion rules
+    /// (allowing default `build/` because Room schema dirs may live under `build/`).
+    pub fn is_file_excluded(&self, rel: &RepoPath) -> bool {
+        match &self.policy {
+            Policy::Index { excludes, .. } => excludes.is_excluded_rel(rel),
+            Policy::Projections { .. } => false,
+        }
+    }
+
+    /// Resolves a repo-relative regular file using metadata ONLY (zero file opens, reads, or hashes)
+    /// and returns its `st_size` in bytes.
+    pub fn stat_checked(&self, rel: &RepoPath) -> Result<u64, SourceIoError> {
+        if rel.is_root() {
+            return Err(SourceIoError::NonRegularFile(String::new()));
+        }
+        #[cfg(not(unix))]
+        rel.validate_windows_safe()
+            .map_err(|e| SourceIoError::InvalidPath(rel.as_str().to_string(), e.to_string()))?;
+        if !self.is_allowed_projection_path(rel) {
+            return Err(SourceIoError::OutOfScope(rel.as_str().to_string()));
+        }
+        let follow = matches!(
+            self.policy,
+            Policy::Index {
+                follow_contained_symlinks: true,
+                ..
+            }
+        );
+        #[cfg(unix)]
+        {
+            unix_impl::stat_regular_file(&self.root_fd, rel, follow)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = follow;
+            let path = join_validated_path(&self.canonical_root, rel);
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    SourceIoError::Missing(rel.as_str().to_string())
+                } else {
+                    SourceIoError::Io(e.to_string())
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(SourceIoError::SymlinkRejected(rel.as_str().to_string()));
+            }
+            if !meta.is_file() {
+                return Err(SourceIoError::NonRegularFile(rel.as_str().to_string()));
+            }
+            let len = meta.len();
+            if len > MAX_SOURCE_FILE_BYTES {
+                return Err(SourceIoError::FileTooLarge(rel.as_str().to_string()));
+            }
+            Ok(len)
+        }
     }
 
     /// Reads a validated repo-relative regular file and returns `(bytes, sha256)`.
@@ -924,6 +1098,7 @@ impl SafeFsReader {
         follow_contained_symlinks: bool,
         allow_default_build_dir: bool,
         room_json_only: bool,
+        deadline: Option<std::time::Instant>,
         visited_physical_dirs: &mut BTreeSet<(u64, u64)>,
         out: &mut BTreeMap<RepoPath, DiscoveredFile>,
         resolutions: &mut BTreeMap<RepoPath, PathResolutionEntry>,
@@ -957,6 +1132,9 @@ impl SafeFsReader {
             .pop_front()
             .or_else(|| symlink_queue.pop_front())
         {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(SourceIoError::Io("freshness_check_timed_out".to_string()));
+            }
             let WalkDirItem {
                 logical: logical_dir,
                 resolved: resolved_dir,
@@ -971,6 +1149,9 @@ impl SafeFsReader {
 
             let entries = unix_impl::list_dir_entries(&dir_fd)?;
             for name in entries {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Err(SourceIoError::Io("freshness_check_timed_out".to_string()));
+                }
                 if name == "." || name == ".." {
                     continue;
                 }
@@ -1960,6 +2141,20 @@ mod unix_impl {
                     | ResolutionOutcome::SymlinkBroken
                     | ResolutionOutcome::SymlinkCycle
                     | ResolutionOutcome::Missing => {
+                        // Respect explicit exclusions before recording broken/escaping symlink issues.
+                        if excludes.is_file_excluded_any(
+                            child_logical,
+                            h.resolved_path.as_ref(),
+                            allow_default_build_dir,
+                        ) || child_alias_paths.iter().any(|ap| {
+                            excludes.is_file_excluded_any(
+                                ap,
+                                h.resolved_path.as_ref(),
+                                allow_default_build_dir,
+                            )
+                        }) {
+                            return Ok(ChildStep::Skip);
+                        }
                         Ok(ChildStep::RecordedLinkIssue(PathResolutionEntry {
                             logical_path: child_logical.clone(),
                             resolved_path: h.resolved_path,
@@ -2086,6 +2281,232 @@ mod unix_impl {
         }
         names.sort();
         Ok(names)
+    }
+
+    /// Resolves a repo-relative regular file using metadata ONLY (never opens or reads bytes).
+    pub(super) fn stat_regular_file(
+        root_fd: &OwnedFd,
+        rel: &RepoPath,
+        follow_symlinks: bool,
+    ) -> Result<u64, SourceIoError> {
+        let segs: Vec<String> = rel.segments().map(str::to_string).collect();
+        let h = resolve_tokens(root_fd, rel.as_str(), segs, false, follow_symlinks, false)?;
+        match h.outcome {
+            ResolutionOutcome::Missing | ResolutionOutcome::SymlinkBroken => {
+                return Err(SourceIoError::Missing(rel.as_str().to_string()));
+            }
+            ResolutionOutcome::SymlinkOutsideRepo => {
+                return Err(SourceIoError::PathOutsideRepo(rel.as_str().to_string()));
+            }
+            ResolutionOutcome::SymlinkCycle => {
+                return Err(SourceIoError::SymlinkCycle(rel.as_str().to_string()));
+            }
+            ResolutionOutcome::Directory => {
+                return Err(SourceIoError::NonRegularFile(rel.as_str().to_string()));
+            }
+            ResolutionOutcome::RegularFile | ResolutionOutcome::SymlinkInRepo => {}
+        }
+        if h.target_kind != ResolvedTargetKind::File {
+            return Err(SourceIoError::NonRegularFile(rel.as_str().to_string()));
+        }
+        let (Some(parent_fd), Some(final_name)) = (h.parent_fd, h.final_name) else {
+            return Err(SourceIoError::Missing(rel.as_str().to_string()));
+        };
+        let st = lstat_at(parent_fd.as_raw_fd(), &final_name).map_err(|e| {
+            if e == libc::ENOENT {
+                SourceIoError::Missing(rel.as_str().to_string())
+            } else {
+                SourceIoError::Io(format!("fstatat failed on {}: errno {e}", rel.as_str()))
+            }
+        })?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(SourceIoError::NonRegularFile(rel.as_str().to_string()));
+        }
+        let len = u64::try_from(st.st_size.max(0)).unwrap_or(u64::MAX);
+        if len > MAX_SOURCE_FILE_BYTES {
+            return Err(SourceIoError::FileTooLarge(rel.as_str().to_string()));
+        }
+        Ok(len)
+    }
+
+    /// Reads an optional single-segment file at repo root strictly bounded & symlink-safe.
+    /// Returns `Ok(None)` ONLY when the entry itself does not exist (`ENOENT`); broken symlinks,
+    /// escaping symlinks, non-regular files, and oversized files all return `Err`.
+    pub(super) fn read_optional_root_file_safe(
+        root_fd: &OwnedFd,
+        rel_name: &str,
+        max_bytes: u64,
+    ) -> super::OptionalFileBytes {
+        let st = match lstat_at(root_fd.as_raw_fd(), rel_name) {
+            Ok(s) => s,
+            Err(libc::ENOENT) => return Ok(None),
+            Err(e) => {
+                return Err(SourceIoError::Io(format!(
+                    "fstatat failed on {rel_name}: errno {e}"
+                )));
+            }
+        };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => {
+                let len = u64::try_from(st.st_size.max(0)).unwrap_or(u64::MAX);
+                if len > max_bytes {
+                    return Err(SourceIoError::FileTooLarge(rel_name.to_string()));
+                }
+                let fd = open_regular_nofollow_at(root_fd.as_raw_fd(), rel_name, rel_name)?;
+                let bytes = read_fd_bounded_limit(fd, rel_name, max_bytes)?;
+                let sha = sha256_bytes(&bytes);
+                Ok(Some((bytes, sha)))
+            }
+            libc::S_IFLNK => {
+                let rel = RepoPath::new_non_empty(rel_name)
+                    .map_err(|e| SourceIoError::InvalidPath(rel_name.to_string(), e.to_string()))?;
+                let segs = vec![rel_name.to_string()];
+                let h = resolve_tokens(root_fd, rel.as_str(), segs, false, true, true)?;
+                match h.outcome {
+                    ResolutionOutcome::Missing | ResolutionOutcome::SymlinkBroken => {
+                        Err(SourceIoError::Missing(rel_name.to_string()))
+                    }
+                    ResolutionOutcome::SymlinkOutsideRepo => {
+                        Err(SourceIoError::PathOutsideRepo(rel_name.to_string()))
+                    }
+                    ResolutionOutcome::SymlinkCycle => {
+                        Err(SourceIoError::SymlinkCycle(rel_name.to_string()))
+                    }
+                    ResolutionOutcome::Directory => {
+                        Err(SourceIoError::NonRegularFile(rel_name.to_string()))
+                    }
+                    ResolutionOutcome::RegularFile | ResolutionOutcome::SymlinkInRepo => {
+                        let fd = h
+                            .fd
+                            .ok_or_else(|| SourceIoError::Missing(rel_name.to_string()))?;
+                        if h.target_kind != ResolvedTargetKind::File {
+                            return Err(SourceIoError::NonRegularFile(rel_name.to_string()));
+                        }
+                        let bytes = read_fd_bounded_limit(fd, rel_name, max_bytes)?;
+                        let sha = sha256_bytes(&bytes);
+                        Ok(Some((bytes, sha)))
+                    }
+                }
+            }
+            _ => Err(SourceIoError::NonRegularFile(rel_name.to_string())),
+        }
+    }
+
+    fn read_fd_bounded_limit(
+        fd: OwnedFd,
+        label: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, SourceIoError> {
+        let st = fstat_fd(fd.as_raw_fd()).map_err(|e| SourceIoError::Io(format!("fstat errno {e}")))?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(SourceIoError::NonRegularFile(label.to_string()));
+        }
+        let reported_size = u64::try_from(st.st_size.max(0)).unwrap_or(u64::MAX);
+        if reported_size > max_bytes {
+            return Err(SourceIoError::FileTooLarge(label.to_string()));
+        }
+        let cap = usize::try_from(reported_size)
+            .unwrap_or(INITIAL_READ_CAP_BYTES)
+            .min(INITIAL_READ_CAP_BYTES);
+        let mut file = std::fs::File::from(fd);
+        let mut buf = Vec::with_capacity(cap);
+        file.by_ref()
+            .take(max_bytes + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| SourceIoError::Io(e.to_string()))?;
+        if buf.len() as u64 > max_bytes {
+            return Err(SourceIoError::FileTooLarge(label.to_string()));
+        }
+        Ok(buf)
+    }
+
+    /// Metadata-only child inspection for `doctor` candidate counting (zero file reads or hashes).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn inspect_dir_child_metadata(
+        root_fd: &OwnedFd,
+        dir_fd: &OwnedFd,
+        child_logical: &RepoPath,
+        child_resolved: &RepoPath,
+        name: &str,
+        excludes: &ExcludeMatcher,
+        follow_symlinks: bool,
+    ) -> Result<Option<(Option<ParserKind>, Option<(RepoPath, bool)>)>, SourceIoError> {
+        let st = match lstat_at(dir_fd.as_raw_fd(), name) {
+            Ok(s) => s,
+            Err(libc::ENOENT) => return Ok(None),
+            Err(e) => {
+                return Err(SourceIoError::Io(format!(
+                    "fstatat failed on {}: errno {e}",
+                    child_logical.as_str()
+                )));
+            }
+        };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if excludes.is_dir_excluded_any(child_logical, Some(child_resolved), false) {
+                    return Ok(None);
+                }
+                Ok(Some((None, Some((child_resolved.clone(), false)))))
+            }
+            libc::S_IFREG => {
+                if excludes.is_file_excluded_any(child_logical, Some(child_resolved), false) {
+                    return Ok(None);
+                }
+                Ok(classify_initial_parser_kind(child_logical).map(|pk| (Some(pk), None)))
+            }
+            libc::S_IFLNK if follow_symlinks => {
+                let segs: Vec<String> = child_resolved.segments().map(str::to_string).collect();
+                let h = resolve_tokens(root_fd, child_logical.as_str(), segs, false, true, false)?;
+                let Some(target) = h.resolved_path else {
+                    return Ok(None);
+                };
+                match h.target_kind {
+                    ResolvedTargetKind::Directory => {
+                        if excludes.is_dir_excluded_any(child_logical, Some(&target), false) {
+                            return Ok(None);
+                        }
+                        Ok(Some((None, Some((target, true)))))
+                    }
+                    ResolvedTargetKind::File => {
+                        if excludes.is_file_excluded_any(child_logical, Some(&target), false) {
+                            return Ok(None);
+                        }
+                        Ok(classify_initial_parser_kind(child_logical).map(|pk| (Some(pk), None)))
+                    }
+                    ResolvedTargetKind::NonRegular => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+pub type OptionalFileBytes = Result<Option<(Vec<u8>, [u8; 32])>, SourceIoError>;
+
+/// Reads an optional single-segment file directly inside `repo_root` safely with a byte cap.
+///
+/// Returns `Ok(None)` ONLY when the entry genuinely does not exist. Broken/escaping/cyclic
+/// symlinks, non-regular files (FIFO/socket/device/dir), and files exceeding `max_bytes` fail.
+pub fn read_optional_repo_file_safe(
+    repo_root: &Path,
+    rel_name: &str,
+    max_bytes: u64,
+) -> OptionalFileBytes {
+    if rel_name.is_empty() || rel_name.contains('/') || rel_name.contains('\\') || rel_name == ".." || rel_name == "." {
+        return Err(SourceIoError::InvalidPath(
+            rel_name.to_string(),
+            "expected a single-segment root file name".to_string(),
+        ));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (repo_root, rel_name, max_bytes);
+        Err(SourceIoError::UnsupportedPlatform)
+    }
+    #[cfg(unix)]
+    {
+        let (root_fd, _canonical) = unix_impl::open_verified_root_dir(repo_root)?;
+        unix_impl::read_optional_root_file_safe(&root_fd, rel_name, max_bytes)
     }
 }
 

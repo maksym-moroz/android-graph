@@ -1522,17 +1522,37 @@ fn synthetic_mcp_stdio_lifecycle_pagination_cursor_binding_errors_and_freshness(
     );
     assert_eq!(after_noop["items"][0]["component_id"].as_str(), Some(expected_ids[6].as_str()));
 
-    // Same-length content edit: BOTH quick & full MUST detect stale!
+    // Same-length content edit: quick check is metadata-only (unknown), full verify detects stale!
     let repo_kt_path = repo.join("core/model/src/main/kotlin/com/example/synth/model/SampleRepository.kt");
     let orig_kt = std::fs::read_to_string(&repo_kt_path).unwrap();
     let edited_kt = orig_kt.replace("SampleRepository", "SampleRepositorX");
     assert_eq!(orig_kt.len(), edited_kt.len());
     std::fs::write(&repo_kt_path, &edited_kt).unwrap();
     let (st_edit_q, _) = client.call_tool("graph_status", json!({ "verify": false }));
-    assert_eq!(st_edit_q["freshness"]["state"].as_str(), Some("stale"));
+    assert_eq!(st_edit_q["freshness"]["state"].as_str(), Some("unknown"));
     let (st_edit_v, _) = client.call_tool("graph_status", json!({ "verify": true }));
     assert_eq!(st_edit_v["freshness"]["state"].as_str(), Some("stale"));
     std::fs::write(&repo_kt_path, &orig_kt).unwrap();
+
+    // Length-changing edit: BOTH quick (stat-only) & full detect stale!
+    let longer_kt = format!("{orig_kt}\n// longer edit\n");
+    std::fs::write(&repo_kt_path, &longer_kt).unwrap();
+    let (st_len_q, _) = client.call_tool("graph_status", json!({ "verify": false }));
+    assert_eq!(st_len_q["freshness"]["state"].as_str(), Some("stale"));
+    let (st_len_v, _) = client.call_tool("graph_status", json!({ "verify": true }));
+    assert_eq!(st_len_v["freshness"]["state"].as_str(), Some("stale"));
+    std::fs::write(&repo_kt_path, &orig_kt).unwrap();
+
+    // Creating .android-graph.toml without touching sources: BOTH quick & full detect stale!
+    let cfg_path = repo.join(".android-graph.toml");
+    std::fs::write(&cfg_path, "[manifest]\nplaceholders = { appId = \"com.example.test\" }\n").unwrap();
+    let (st_cfg_q, _) = client.call_tool("graph_status", json!({ "verify": false }));
+    assert_eq!(st_cfg_q["freshness"]["state"].as_str(), Some("stale"));
+    assert_eq!(st_cfg_q["freshness"]["reason"].as_str(), Some("repo_config_changed"));
+    let (st_cfg_v, _) = client.call_tool("graph_status", json!({ "verify": true }));
+    assert_eq!(st_cfg_v["freshness"]["state"].as_str(), Some("stale"));
+    assert_eq!(st_cfg_v["freshness"]["reason"].as_str(), Some("repo_config_changed"));
+    std::fs::remove_file(&cfg_path).unwrap();
 
     // Newly added source file: quick=unknown, full=stale!
     let extra_kt = repo.join("core/model/src/main/kotlin/com/example/synth/model/ExtraNew.kt");

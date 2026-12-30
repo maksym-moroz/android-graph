@@ -1,10 +1,10 @@
 # android-graph
 
-Static analyzer for Android architecture graphs—Gradle module dependencies, Room schemas and source declarations, pre-merger `AndroidManifest.xml` entrypoints, and Hilt/Dagger/JSR-330 & Koin DI—built on a canonical `STRICT` SQLite store with source provenance and explicit knowledge classifications.
+Static analyzer for Android architecture graphs—Gradle module dependencies, Room schemas and source declarations, pre-merger `AndroidManifest.xml` entrypoints, and Hilt/Dagger/JSR-330, Metro, & Koin DI—built on a canonical `STRICT` SQLite store with source provenance and explicit knowledge classifications.
 
 Runs without invoking Gradle, the JVM, KSP/kapt, or the network (local indexing invokes `git --no-optional-locks rev-parse`/`status` only to record optional repository metadata when `.git` is present). Feeds three frontends: a unified CLI, a read-only local stdio MCP server (`rmcp`), and a stateless [`githubnext/projections`](https://github.com/githubnext/projections) `v0` Android Pack.
 
-- **Version:** `0.4.0` (Rust edition `2024`; `rust-version = "1.90"`, verified locally on Rust `1.100.1`, checked on `1.90.0` in CI)
+- **Version:** `0.5.0` (Rust edition `2024`; `rust-version = "1.90"`, verified locally on Rust `1.100.1`, checked on `1.90.0` in CI)
 - **License:** Dual-licensed under [`MIT`](./LICENSE-MIT) or [`Apache-2.0`](./LICENSE-APACHE) · [Android Setup Guide](./docs/ANDROID_SETUP.md) · [Now in Android Examples](./examples/nowinandroid/README.md) · [Conventions](./docs/CONVENTIONS.md) · [ADRs](./docs/adr/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md)
 
 ---
@@ -39,21 +39,21 @@ flowchart LR
 ```
 
 - **`crates/analysis`**: Pure static extraction and domain resolution with zero filesystem I/O, SQLite, networking, or process spawning.
-- **`crates/store`**: Canonical `STRICT` SQLite WAL schema (`PRAGMA user_version = 1`), incremental `canonical_digest` publication, coverage-aware DB-to-DB diff, and cursor-bound pagination.
+- **`crates/store`**: Canonical `STRICT` SQLite WAL schema (`PRAGMA user_version = 3`), incremental `canonical_digest` publication, coverage-aware DB-to-DB diff, and cursor-bound pagination.
 - **`crates/android-graph`**: Unified binary owning `SafeFsReader` (`64 MiB` per-file cap), the `index` publishing orchestrator (`rayon` parallel extraction + optional `git` metadata capture), observational freshness checks, and all three frontends.
 
 ---
 
 ## Explicit v1 Scope & Closed-Grammar Guarantee
 
-`android-graph` enforces a **closed v1 DSL grammar** with a **fail-loud diagnostic policy** — see **[`GRAMMAR.md`](./GRAMMAR.md)** for the authoritative specification across all four extractors (Gradle, Koin 4 & Hilt/Dagger DI, Room, and `AndroidManifest.xml`), identity-stability invariants, and lint/architecture adoption guidance. Out-of-grammar constructs emit explicit diagnostics from the closed `ReasonCode` set (`UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNKNOWN_CONFIGURATION`, `UNRESOLVED_SYMBOL`, `DYNAMIC_CONTEXT_MUTATION`, etc.) rather than being silently dropped or guessed away.
+`android-graph` enforces a **closed v1 DSL grammar** with a **fail-loud diagnostic policy** — see **[`GRAMMAR.md`](./GRAMMAR.md)** for the authoritative specification across all four extractors (Gradle, Koin 4, Hilt/Dagger/JSR-330 & Metro DI, Room, and `AndroidManifest.xml`), identity-stability invariants, and lint/architecture adoption guidance. Out-of-grammar constructs emit explicit diagnostics from the closed `ReasonCode` set (`UNSUPPORTED_DSL`, `UNSUPPORTED_EXPRESSION`, `UNKNOWN_CONFIGURATION`, `UNRESOLVED_SYMBOL`, `DYNAMIC_CONTEXT_MUTATION`, etc.) rather than being silently dropped or guessed away.
 
 | Domain | Exact (`declared` / `derived`) | Confidence-Tagged / Classified Caveats | Explicitly Out of v1 |
 |---|---|---|---|
 | **Gradle** | `settings.gradle[.kts]`, `build.gradle[.kts]`, `*.versions.toml` catalogs, `gradle.properties` key names only, direct project deps, config roles/scopes | Convention plugins with partial static visibility, conditional guards/substitutions, dynamic DSL expressions | Gradle/JVM execution, variant evaluation, runtime dependency resolution, external Maven coordinate trace nodes |
 | **Room** | Exported Room schema JSON histories (`*.json`), tables, FTS4 metadata, columns, indices, PKs, FKs, ordered-prefix `hasSupportingIndex`, intra-snapshot diffs; plus `@Database`, DAO, and migration source-declaration analysis | Non-numeric stray files in history dirs emit classified export issues; missing declared schema roots can produce `presence: "absent"` in `projections` when no histories or unresolved export issues remain | Source-only schema reconstruction from `@Entity`/`@Database` without exported JSON, runtime `Migration` code execution |
 | **Manifest** | Pre-merger source `AndroidManifest.xml` components (`activity`, `activity-alias`, `service`, `receiver`, `provider`), intent filters, paired `<data>` attrs, permissions, `tools:node` directives; in the `projections` frontend, `missing-required-api31` and `provider-legacy-default` are classified internally as `declared` (wire `authoritative`) | In the `projections` frontend, `resource`, `placeholder`, `invalid`, and unknown `android:exported` states (`exportedResolution: "unresolved"`) are classified internally as `unresolved` (wire `inferred`) | Full merged-manifest simulation, `android:protectionLevel` XML diffs (surfaced in `metadata.limitations` when unavailable) |
-| **DI** | Kotlin Hilt/Dagger/JSR-330 & Koin declarations, qualifiers, bindings, requests, provenance spans (uninstalled/multi-component modules can still be exact declarations even when strict single-card projection rejects them) | Conditional/ambiguous/duplicate registrations, unresolved `@Binds` aliases, Java DI coverage gaps | Bytecode/KSP/kapt generated graphs, full JVM type resolution, generic type queries (e.g. `Foo<Bar>`), backtick-escaped identifier queries |
+| **DI** | Kotlin Hilt/Dagger/JSR-330, Metro (`dev.zacsweers.metro`), & Koin declarations, qualifiers, bindings, requests, scope contributions, provenance spans (uninstalled/multi-component modules or containers can still be exact declarations even when strict single-card projection rejects them) | Conditional/ambiguous/duplicate registrations, multi-supertype `@ContributesBinding` without `binding<T>()`, unresolved `@Binds` aliases, Java DI coverage gaps | Bytecode/KSP/kapt generated graphs, full JVM type resolution, generic type queries (e.g. `Foo<Bar>`), backtick-escaped identifier queries |
 
 ### Security & Trust Model
 
@@ -97,7 +97,7 @@ android-graph query --repo /path/to/android-app blast-radius :core:ui
 android-graph query --repo /path/to/android-app blast-radius :core:ui \
   --target-kind module --section compile-abi --max-depth 3 --include-tests --limit 50
 
-# 3. DI binding lookup (Hilt/Dagger/JSR-330 or Koin)
+# 3. DI binding lookup (Hilt/Dagger/JSR-330, Metro, or Koin)
 android-graph query --repo /path/to/android-app di AnalyticsHelper \
   --match-mode simple-name --family dagger --include-tests
 
@@ -127,7 +127,7 @@ android-graph diff --base-db base.db --head-db head.db --format markdown
 android-graph doctor --repo /path/to/android-app --verify --format json
 ```
 
-All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-relocated`, and `--format text|json`. Default CLI `query` runs a bounded `250 ms` quick freshness check on every non-`status` subcommand, whereas non-`graph_status` MCP tools skip per-call freshness checks. Run `android-graph <command> --help` for full flag details.
+All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-relocated`, and `--format text|json`. Ordinary CLI `query` subcommands perform a fast metadata-only `.android-graph.toml` hash check against the snapshot; `status` runs a bounded `250 ms` metadata-only quick freshness check (or exact verification with `--verify`) and reports persisted `config_assumptions`. Non-`graph_status` MCP tools skip per-call freshness checks. Run `android-graph <command> --help` for full flag details.
 
 ---
 
@@ -138,7 +138,7 @@ All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-rel
 Key strict-vs-exploration choices:
 
 - **`android-gradle-modules`** (`inputs.completeness: "strict"`) ships `rules.yaml` encoding `:core`/`:feature` conventions (including required no-direct-core-to-feature and no-module-cycles rules) and rejects convention plugins or dynamic DSL (e.g. `nowinandroid`). For partial/convention-plugin repos, install `projections-pack/android-gradle-modules/projection.exploration.json` at `.projections/android-gradle-modules-exploration/projection.json` **without** `rules.yaml`.
-- **`android-di`** (`dependency-injection/v0`) rejects unrepresentable graphs in **both** strict and exploration modes (e.g. multi-service Koin exposure via `bind`/`binds`, duplicate/ambiguous registrations, Dagger/Hilt modules **with bindings** that are uninstalled or multi-component, unresolved aliases, or analyzer coverage-gap warnings). Use **`android-di-discovery`** (`graph/v0`) for lossless unified discovery.
+- **`android-di`** (`dependency-injection/v0`) rejects unrepresentable graphs in **both** strict and exploration modes (e.g. multi-service Koin exposure via `bind`/`binds`, duplicate/ambiguous registrations, remaining Koin bindings via `UNSUPPORTED_DI_FAMILY`, Dagger/Hilt modules or Metro `@BindingContainer`s **with bindings** that are uninstalled or multi-component, unresolved aliases, or analyzer coverage-gap warnings). Use **`android-di-discovery`** (`graph/v0`) for lossless unified discovery.
 - **`android-room-schema`** and **`android-manifest`** ship `rules.yaml` and `comparator.yaml` persisting `potentialDataLossChangeIds` and `potentialExternalExposureChangeIds`.
 
 See [`projections-pack/README.md`](./projections-pack/README.md) for the full 6-projection matrix, `.github/projections/` path adjustments, and CI gate validation rules.
@@ -185,7 +185,7 @@ Supported MCP protocol versions: `2025-06-18` and `2025-11-25` (`rmcp = "=3.17.0
 | Tool | Purpose |
 |---|---|
 | `module_blast_radius` | Reverse-dependency blast radius with impact buckets and unresolved cone |
-| `find_di_binding` | Hilt/Dagger/JSR-330 & Koin binding lookup by nominal type |
+| `find_di_binding` | Hilt/Dagger/JSR-330, Metro, & Koin binding lookup by nominal type |
 | `room_schema_diff` | Intra-snapshot structural diff of exported Room schema JSON histories |
 | `manifest_entrypoints` | Pre-merger manifest components and intent filters (paired `module` + `source_set`, same-filter `<data>`) |
 | `trace_dependency_path` | Two-pass dependency path trace (shortest exact-verified path first, then broader fallback) |

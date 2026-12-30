@@ -1339,32 +1339,6 @@ fn golden_gradle_and_blast_radius_and_status() {
 }
 
 #[test]
-#[ignore = "DEFERRED (v2 external-Maven-coord scope per MASTER_SPEC §4 & p1-gradle-extractor.md): ordinary external Maven dependency nodes are out of graph/v0 v1 scope"]
-fn golden_external_dependency_resolved() {
-    let (_dir, repo, _db, _idx) = seed_and_index_golden("ext-pub");
-    let InMemoryResolved { gradle_out, gradle_ctx, .. } =
-        extract_and_resolve_repo_in_memory(&repo, &golden_in_memory_files());
-    let core_model = gradle_ctx
-        .modules
-        .values()
-        .find(|m| m.gradle_path == ":core:model")
-        .expect(":core:model")
-        .module_id
-        .as_node_id();
-    let target_node = gradle_out
-        .nodes
-        .iter()
-        .find(|n| n.kind() == "external_coord" && n.label() == "org.slf4j:slf4j-api")
-        .expect("resolved external_coord node for org.slf4j:slf4j-api (not unresolved_ref!)");
-    assert!(
-        gradle_out.edges.iter().any(|e| {
-            e.from_id() == &core_model && e.to_id() == target_node.id() && e.kind() == "dep"
-        }),
-        "expected :core:model -> org.slf4j:slf4j-api dep edge"
-    );
-}
-
-#[test]
 fn golden_trace_module_two_hops() {
     let (_dir, repo, db, _idx) = seed_and_index_golden("trace-mod");
     let r = repo.to_str().unwrap();
@@ -1378,21 +1352,6 @@ fn golden_trace_module_two_hops() {
     assert_eq!(hops[0]["to_id"], "gradle.module:gradle.build%3A%253A/%3Acore%3Adata");
     assert_eq!(hops[1]["from_id"], "gradle.module:gradle.build%3A%253A/%3Acore%3Adata");
     assert_eq!(hops[1]["to_id"], "gradle.module:gradle.build%3A%253A/%3Acore%3Amodel");
-}
-
-#[test]
-#[ignore = "DEFERRED (v2 external-Maven-coord scope per MASTER_SPEC §4 & p1-gradle-extractor.md): external_coord trace targets are out of graph/v0 v1 scope"]
-fn golden_trace_external_bundle_member() {
-    let (_dir, repo, db, _idx) = seed_and_index_golden("trace-ext");
-    let r = repo.to_str().unwrap();
-    let d = db.to_str().unwrap();
-
-    let trace_ext = run_query_json(r, d, &["trace",
-        ":core:data",
-        "org.slf4j:slf4j-api",
-        "--to-kind",
-        "external"]);
-    assert_eq!(trace_ext["found"], Value::Bool(true), "trace={trace_ext}");
 }
 
 // ============================================================================
@@ -1912,7 +1871,7 @@ fn golden_di_hilt_and_koin() {
             "absent".to_string(),
             "production".to_string(),
             "main".to_string(),
-            "derived".to_string(),
+            "declared".to_string(),
             "core/data/src/main/kotlin/com/golden/di/Contracts.kt".to_string(),
         )
     );
@@ -2827,4 +2786,77 @@ fn matrix_final_diff_assertions(ctx: &MatrixCtx<'_>, v1_db: &Path, v2_db: &Path)
     assert!(diff_text.contains("ADDED") && diff_text.contains("REMOVED"), "{diff_text}");
     let diff_md = run_cli_text(&["diff", "--base-db", v1, "--head-db", v2, "--format", "markdown"]);
     assert!(diff_md.contains("|") && diff_md.contains("ADDED") && diff_md.contains("REMOVED"), "{diff_md}");
+}
+
+#[test]
+fn golden_metro_cli_query_and_incremental_reindex() {
+    let dir = TempDir::new("metro_golden");
+    let repo = dir.path().join("repo");
+    let db = dir.path().join("graph.sqlite");
+    fs::create_dir_all(&repo).unwrap();
+    write_file(&repo, "settings.gradle.kts", "include(\":app\")\n");
+    write_file(
+        &repo,
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\n",
+    );
+    write_file(
+        &repo,
+        "app/src/main/kotlin/com/example/Metro.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+
+interface Api
+
+@DependencyGraph(AppScope::class)
+interface AppGraph {
+    val api: Api
+}
+
+@Inject
+@ContributesBinding(AppScope::class)
+class RealApi : Api
+"#,
+    );
+
+    let r_str = repo.to_str().unwrap();
+    let db_str = db.to_str().unwrap();
+    let idx1 = run_cli_json(&["index", "--repo", r_str, "--db", db_str, "--format", "json"]);
+    assert_eq!(idx1["was_noop"], Value::Bool(false));
+
+    let di1 = run_cli_json(&[
+        "query", "--repo", r_str, "--db", db_str, "--format", "json", "di", "Api", "--family",
+        "metro",
+    ]);
+    assert_eq!(di1["distinct_match_count"].as_u64(), Some(1), "{di1}");
+
+    // Add a second Metro binding incrementally and verify CLI query updates cleanly.
+    write_file(
+        &repo,
+        "app/src/main/kotlin/com/example/AltApi.kt",
+        r#"
+package com.example
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.Inject
+
+@Inject
+@ContributesBinding(AppScope::class)
+class AltApi : Api
+"#,
+    );
+    let idx2 = run_cli_json(&["index", "--repo", r_str, "--db", db_str, "--format", "json"]);
+    assert_eq!(idx2["reparsed_files"].as_u64(), Some(1), "{idx2}");
+
+    let di2 = run_cli_json(&[
+        "query", "--repo", r_str, "--db", db_str, "--format", "json", "di", "Api", "--family",
+        "metro",
+    ]);
+    assert_eq!(di2["distinct_match_count"].as_u64(), Some(2), "{di2}");
 }

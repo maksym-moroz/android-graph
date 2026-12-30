@@ -45,7 +45,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 "The anchor settings.gradle / settings.gradle.kts is outside the declared scope",
             ));
         }
-        return WireExtraction::absent(SCHEMA, Vec::new(), missing_anchors);
+        let mut metadata = Map::new();
+        ctx.attach_config_assumptions(&mut metadata);
+        return WireExtraction::absent_with_metadata(SCHEMA, Vec::new(), missing_anchors, metadata);
     }
 
     let (domain_out, gradle_ctx) = ctx.resolve_gradle(repo);
@@ -275,8 +277,6 @@ pub fn emit_from_resolved(
     }
 
     for diag in &domain_out.diagnostics {
-        unresolved_entries.push(diag_to_unresolved_entry(diag, ctx));
-        let wd = WireDiagnostic::from_analysis_diag(diag, ctx);
         if diag.reason_code == ReasonCode::ConventionPluginPartial {
             has_convention_plugin_partial = true;
         }
@@ -284,23 +284,25 @@ pub fn emit_from_resolved(
             diag.severity,
             DiagnosticSeverity::Error | DiagnosticSeverity::Warning
         ) {
-            completeness_findings.push(wd);
+            unresolved_entries.push(diag_to_unresolved_entry(diag, ctx));
+            completeness_findings.push(WireDiagnostic::from_analysis_diag(diag, ctx));
         }
     }
 
     struct MergedEdge {
+        rel_kind: &'static str,
         from_wire_id: String,
         to_wire_id: String,
-        configuration: String,
-        target_request: TargetRequest,
-        scope: &'static str,
+        label: String,
+        data: Map<String, Value>,
         evidence: BTreeSet<(String, u32, u32)>,
         worst_knowledge: Knowledge,
     }
     let mut merged: BTreeMap<String, MergedEdge> = BTreeMap::new();
 
     for edge in &domain_out.edges {
-        if edge.kind() != "dep" {
+        let edge_kind = edge.kind();
+        if !matches!(edge_kind, "dep" | "test_target" | "profile_producer") {
             continue;
         }
         let Some((from_wire, from_build, from_path)) =
@@ -329,6 +331,74 @@ pub fn emit_from_resolved(
             }
             continue;
         };
+
+        if edge_kind != "dep" {
+            let (rel_kind, base_label) = if edge_kind == "test_target" {
+                ("tests-target", "targetProjectPath")
+            } else {
+                ("produces-profile", "baselineProfile")
+            };
+            let qualifier = serde_json::from_str::<Value>(edge.semantic_json())
+                .ok()
+                .and_then(|v| v.get("qualifier").and_then(Value::as_str).map(str::to_string));
+            let rel_id = if let Some(ref q) = qualifier {
+                format!(
+                    "{rel_kind}:{}/{}/{}/{}/{}",
+                    pct_enc(from_build),
+                    pct_enc(from_path),
+                    pct_enc(to_build),
+                    pct_enc(to_path),
+                    pct_enc(q)
+                )
+            } else {
+                format!(
+                    "{rel_kind}:{}/{}/{}/{}",
+                    pct_enc(from_build),
+                    pct_enc(from_path),
+                    pct_enc(to_build),
+                    pct_enc(to_path)
+                )
+            };
+            let label = match qualifier {
+                Some(ref q) => format!("{base_label} ({q})"),
+                None => base_label.to_string(),
+            };
+            if matches!(edge.knowledge(), Knowledge::Heuristic | Knowledge::Unresolved) {
+                let mut wd = WireDiagnostic::message(
+                    edge.reason_code()
+                        .map_or("non_exact_relation", ReasonCode::as_str),
+                );
+                wd.code = edge.reason_code().map(|c| c.as_str().to_string());
+                if let Some(ev) = edge.evidence().first() {
+                    wd.path = Some(ctx.analysis_to_project_rel(&ev.path));
+                    wd.line = Some(ev.span.line());
+                    wd.column = Some(ev.span.col());
+                }
+                unresolved_entries.push(wire_diag_to_unresolved(&wd));
+                completeness_findings.push(wd);
+            }
+            let mut data = Map::new();
+            data.insert("relationKind".to_string(), Value::String(edge_kind.to_string()));
+            if let Some(q) = qualifier {
+                data.insert("qualifier".to_string(), Value::String(q));
+            }
+            let entry = merged.entry(rel_id).or_insert_with(|| MergedEdge {
+                rel_kind,
+                from_wire_id: from_wire.clone(),
+                to_wire_id: to_wire.clone(),
+                label,
+                data,
+                evidence: BTreeSet::new(),
+                worst_knowledge: edge.knowledge(),
+            });
+            for ev in edge.evidence() {
+                entry
+                    .evidence
+                    .insert((ctx.analysis_to_project_rel(&ev.path), ev.span.line(), ev.span.col()));
+            }
+            entry.worst_knowledge = worse_knowledge(entry.worst_knowledge, edge.knowledge());
+            continue;
+        }
 
         let dp = dep_proj_by_edge
             .get(edge.id().as_str())
@@ -390,12 +460,25 @@ pub fn emit_from_resolved(
                 pct_enc(target_request.as_str())
             )
         };
+        let label = match target_request {
+            TargetRequest::Default => configuration.clone(),
+            TargetRequest::TestFixtures => format!("{configuration} (testFixtures)"),
+            TargetRequest::Platform => format!("{configuration} (platform)"),
+            TargetRequest::EnforcedPlatform => format!("{configuration} (enforcedPlatform)"),
+        };
+        let mut data = Map::new();
+        data.insert("configuration".to_string(), Value::String(configuration));
+        data.insert("scope".to_string(), Value::String(scope.to_string()));
+        data.insert(
+            "targetRequest".to_string(),
+            Value::String(target_request.as_str().to_string()),
+        );
         let entry = merged.entry(rel_id).or_insert_with(|| MergedEdge {
+            rel_kind: "depends-on",
             from_wire_id: from_wire.clone(),
             to_wire_id: to_wire.clone(),
-            configuration,
-            target_request,
-            scope,
+            label,
+            data,
             evidence: BTreeSet::new(),
             worst_knowledge: edge.knowledge(),
         });
@@ -407,12 +490,29 @@ pub fn emit_from_resolved(
         entry.worst_knowledge = worse_knowledge(entry.worst_knowledge, edge.knowledge());
     }
 
+    // Deduplicate completeness findings BEFORE capping warnings or checking strictness so
+    // strict failures and `metadata.unresolved` share the exact same deduplicated ledger.
+    let deduped_unresolved = dedup_unresolved_entries(unresolved_entries);
+    let mut seen_wd: BTreeSet<(String, String, u32, u32, String)> = BTreeSet::new();
+    let deduped_findings: Vec<WireDiagnostic> = completeness_findings
+        .into_iter()
+        .filter(|wd| {
+            seen_wd.insert((
+                wd.code.clone().unwrap_or_default(),
+                wd.path.clone().unwrap_or_default(),
+                wd.line.unwrap_or(0),
+                wd.column.unwrap_or(0),
+                wd.message.clone(),
+            ))
+        })
+        .collect();
+
     // Unified completeness decision: strict fails on ANY finding; exploration marks `partial`.
-    let is_incomplete = !completeness_findings.is_empty()
-        || !unresolved_entries.is_empty()
+    let is_incomplete = !deduped_findings.is_empty()
+        || !deduped_unresolved.is_empty()
         || has_convention_plugin_partial;
     if ctx.completeness == Completeness::Strict && is_incomplete {
-        let first = completeness_findings.first().cloned().unwrap_or_else(|| {
+        let first = deduped_findings.first().cloned().unwrap_or_else(|| {
             WireDiagnostic::message("unresolved or convention-plugin Gradle declarations present")
         });
         let summary = if has_convention_plugin_partial {
@@ -421,23 +521,12 @@ pub fn emit_from_resolved(
             "strict Gradle extraction failed: unresolved or dynamic dependency declarations present; use android-gradle-modules-exploration without required negative rules"
         };
         return Err(
-            WireFailure::with_first(summary, first).with_warnings(cap_warnings(completeness_findings))
+            WireFailure::with_first(summary, first).with_warnings(cap_warnings(deduped_findings))
         );
     }
 
     let mut relationships: Vec<WireRelationship> = Vec::with_capacity(merged.len());
     for (rel_id, me) in merged {
-        let tr_str = me.target_request.as_str();
-        let label = match me.target_request {
-            TargetRequest::Default => me.configuration.clone(),
-            TargetRequest::TestFixtures => format!("{} (testFixtures)", me.configuration),
-            TargetRequest::Platform => format!("{} (platform)", me.configuration),
-            TargetRequest::EnforcedPlatform => format!("{} (enforcedPlatform)", me.configuration),
-        };
-        let mut data = Map::new();
-        data.insert("configuration".to_string(), Value::String(me.configuration));
-        data.insert("scope".to_string(), Value::String(me.scope.to_string()));
-        data.insert("targetRequest".to_string(), Value::String(tr_str.to_string()));
         let evidence = me
             .evidence
             .into_iter()
@@ -452,12 +541,12 @@ pub fn emit_from_resolved(
             .collect();
         relationships.push(WireRelationship {
             id: rel_id,
-            kind: "depends-on".to_string(),
+            kind: me.rel_kind.to_string(),
             from: me.from_wire_id,
             to: me.to_wire_id,
-            label: Some(label),
+            label: Some(me.label),
             label_format: Some("code"),
-            data,
+            data: me.data,
             evidence,
             confidence: Some(ProjectionsContext::confidence_for(me.worst_knowledge)),
         });
@@ -483,9 +572,8 @@ pub fn emit_from_resolved(
         "completeness".to_string(),
         Value::String(ctx.completeness.as_str().to_string()),
     );
-    if !unresolved_entries.is_empty() {
-        let deduped = dedup_unresolved_entries(unresolved_entries);
-        metadata.insert("unresolved".to_string(), Value::Array(deduped));
+    if !deduped_unresolved.is_empty() {
+        metadata.insert("unresolved".to_string(), Value::Array(deduped_unresolved));
     }
     ctx.attach_config_assumptions(&mut metadata);
 
@@ -539,14 +627,18 @@ fn infer_plugin_kind(module: &GradleModuleContext) -> &'static str {
     let prefix = analysis::id::PluginId::PREFIX;
     let mut is_android_app = false;
     let mut is_android_lib = false;
+    let mut is_android_test = false;
     let mut is_kmp = false;
+    let mut is_gradle_plugin = false;
     let mut is_jvm = false;
     for pid in &module.applied_plugins {
         let raw = pid.as_str().strip_prefix(prefix).unwrap_or(pid.as_str());
         match raw {
             "com.android.application" => is_android_app = true,
             "com.android.library" | "com.android.dynamic-feature" => is_android_lib = true,
+            "com.android.test" => is_android_test = true,
             "org.jetbrains.kotlin.multiplatform" => is_kmp = true,
+            "java-gradle-plugin" | "org.gradle.kotlin.kotlin-dsl" => is_gradle_plugin = true,
             "org.jetbrains.kotlin.jvm" | "java-library" | "java" | "application" => is_jvm = true,
             _ => {}
         }
@@ -555,8 +647,12 @@ fn infer_plugin_kind(module: &GradleModuleContext) -> &'static str {
         "android-app"
     } else if is_android_lib {
         "android-library"
+    } else if is_android_test {
+        "android-test"
     } else if is_kmp {
         "kmp"
+    } else if is_gradle_plugin {
+        "gradle-plugin"
     } else if is_jvm {
         "jvm-library"
     } else {
@@ -580,6 +676,7 @@ fn scope_label(component: ComponentKind, role: DepRole) -> &'static str {
         DepRole::CompileOnly => "compile-only",
         DepRole::RuntimeOnly => "runtime-only",
         DepRole::Processor => "processor",
+        DepRole::NonRuntime => "other",
         _ => "other",
     }
 }

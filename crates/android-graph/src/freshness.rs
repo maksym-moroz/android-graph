@@ -38,7 +38,7 @@ pub fn assess_freshness(
     let (state, reason) = if opts.verify {
         verify_full(repo_root, meta, stored_files, deadline)
     } else {
-        check_stored_files_bounded(repo_root, stored_files, deadline)
+        check_stored_files_bounded(repo_root, meta, stored_files, deadline)
     };
 
     Freshness {
@@ -63,8 +63,8 @@ fn verify_full(
         );
     }
 
-    let repo_cfg = match crate::config::load_repo_config(repo_root) {
-        Ok(cfg) => cfg,
+    let (repo_cfg, live_cfg_hash) = match crate::config::load_repo_config_with_hash(repo_root) {
+        Ok(pair) => pair,
         Err(_) => {
             return (
                 FreshnessState::Unknown,
@@ -72,6 +72,12 @@ fn verify_full(
             );
         }
     };
+    if meta.repo_config_hash.is_some_and(|stored| stored != live_cfg_hash) {
+        return (
+            FreshnessState::Stale,
+            Some("repo_config_changed".to_string()),
+        );
+    }
     let reader = match SafeFsReader::open_index(
         repo_root,
         IndexDiscoveryOptions::with_repo_config(&repo_cfg),
@@ -92,7 +98,7 @@ fn verify_full(
     };
 
     // Fast pre-check against stored_files catches edits/deletions without re-parsing sources.
-    match check_stored_files_with_reader(&reader, stored_files, deadline) {
+    match check_stored_files_full_with_reader(&reader, stored_files, deadline) {
         QuickOutcome::Diverged(reason) => return (FreshnessState::Stale, Some(reason)),
         QuickOutcome::TimedOut => {
             return (
@@ -109,10 +115,14 @@ fn verify_full(
     // input_manifest_digest comparison.
     match capture_inventory_for_freshness(&reader, deadline, &extra_room_schema_dirs) {
         Ok(inventory) => finalize_freshness_against_inventory(meta, &inventory, deadline),
-        Err(AppError::Io(msg)) if msg == "freshness_check_timed_out" => (
-            FreshnessState::Unknown,
-            Some("freshness_check_timed_out".to_string()),
-        ),
+        Err(AppError::Io(msg)) | Err(AppError::SourceIo(SourceIoError::Io(msg)))
+            if msg == "freshness_check_timed_out" =>
+        {
+            (
+                FreshnessState::Unknown,
+                Some("freshness_check_timed_out".to_string()),
+            )
+        }
         Err(AppError::SourceIo(SourceIoError::FileTooLarge(_))) => (
             FreshnessState::Stale,
             Some("oversized_input_discovered_during_verification".to_string()),
@@ -159,6 +169,7 @@ fn finalize_freshness_against_inventory(
 
 fn check_stored_files_bounded(
     repo_root: &Path,
+    meta: &SnapshotMeta,
     stored_files: &[DiscoveredFile],
     deadline: Instant,
 ) -> (FreshnessState, Option<String>) {
@@ -169,8 +180,8 @@ fn check_stored_files_bounded(
         );
     }
 
-    let repo_cfg = match crate::config::load_repo_config(repo_root) {
-        Ok(cfg) => cfg,
+    let (repo_cfg, live_cfg_hash) = match crate::config::load_repo_config_with_hash(repo_root) {
+        Ok(pair) => pair,
         Err(_) => {
             return (
                 FreshnessState::Unknown,
@@ -178,6 +189,12 @@ fn check_stored_files_bounded(
             );
         }
     };
+    if meta.repo_config_hash.is_some_and(|stored| stored != live_cfg_hash) {
+        return (
+            FreshnessState::Stale,
+            Some("repo_config_changed".to_string()),
+        );
+    }
     let reader = match SafeFsReader::open_index(
         repo_root,
         IndexDiscoveryOptions::with_repo_config(&repo_cfg),
@@ -197,7 +214,7 @@ fn check_stored_files_bounded(
         }
     };
 
-    match check_stored_files_with_reader(&reader, stored_files, deadline) {
+    match check_stored_files_stat_with_reader(&reader, stored_files, deadline) {
         QuickOutcome::Diverged(reason) => (FreshnessState::Stale, Some(reason)),
         QuickOutcome::TimedOut => (
             FreshnessState::Unknown,
@@ -211,6 +228,38 @@ fn check_stored_files_bounded(
     }
 }
 
+/// Fast O(1) config-hash-only freshness check for ordinary CLI read queries.
+/// Never scans stored files or reads source bytes.
+pub fn assess_config_only(repo_root: &Path, meta: &SnapshotMeta) -> Freshness {
+    let started_at = format_utc_rfc3339(SystemTime::now());
+    let (state, reason) = match crate::config::load_repo_config_with_hash(repo_root) {
+        Ok((_cfg, live_hash)) => {
+            if meta.repo_config_hash.is_some_and(|stored| stored != live_hash) {
+                (
+                    FreshnessState::Stale,
+                    Some("repo_config_changed".to_string()),
+                )
+            } else {
+                (
+                    FreshnessState::Unknown,
+                    Some("verification_not_requested".to_string()),
+                )
+            }
+        }
+        Err(_) => (
+            FreshnessState::Unknown,
+            Some("invalid_repo_config".to_string()),
+        ),
+    };
+    Freshness {
+        state,
+        check: "config_only".to_string(),
+        checked_started_at: started_at,
+        checked_finished_at: format_utc_rfc3339(SystemTime::now()),
+        reason,
+    }
+}
+
 enum QuickOutcome {
     AllMatched,
     Diverged(String),
@@ -218,7 +267,49 @@ enum QuickOutcome {
     IoError(String),
 }
 
-fn check_stored_files_with_reader(
+/// Metadata-only quick check (zero file opens, reads, or SHA-256 hashes).
+fn check_stored_files_stat_with_reader(
+    reader: &SafeFsReader,
+    stored_files: &[DiscoveredFile],
+    deadline: Instant,
+) -> QuickOutcome {
+    for sf in stored_files {
+        if Instant::now() >= deadline {
+            return QuickOutcome::TimedOut;
+        }
+        if reader.is_file_excluded(&sf.path) {
+            return QuickOutcome::Diverged("stored_file_excluded".to_string());
+        }
+        match reader.stat_checked(&sf.path) {
+            Ok(byte_len) => {
+                if byte_len != sf.byte_len {
+                    return QuickOutcome::Diverged("stored_file_modified".to_string());
+                }
+            }
+            Err(
+                SourceIoError::Missing(_)
+                | SourceIoError::NonRegularFile(_)
+                | SourceIoError::SymlinkRejected(_)
+                | SourceIoError::SymlinkCycle(_)
+                | SourceIoError::PathOutsideRepo(_),
+            ) => {
+                return QuickOutcome::Diverged("stored_file_missing_or_retargeted".to_string());
+            }
+            Err(SourceIoError::FileTooLarge(_)) => {
+                return QuickOutcome::Diverged("stored_file_exceeded_size_limit".to_string());
+            }
+            Err(_) => {
+                return QuickOutcome::IoError("stored_file_stat_error".to_string());
+            }
+        }
+    }
+    if Instant::now() >= deadline {
+        return QuickOutcome::TimedOut;
+    }
+    QuickOutcome::AllMatched
+}
+
+fn check_stored_files_full_with_reader(
     reader: &SafeFsReader,
     stored_files: &[DiscoveredFile],
     deadline: Instant,
@@ -439,7 +530,8 @@ mod tests {
         );
         std::fs::remove_file(repo.join("app/src/main/kotlin/com/example/Added.kt")).unwrap();
 
-        // Same-length in-place edit: BOTH verify=true and verify=false => Stale!
+        // Same-length in-place edit: verify=true detects via SHA-256 (Stale);
+        // verify=false is metadata-only so returns Unknown without reading file bytes!
         write_file(
             &repo,
             "app/src/main/kotlin/com/example/App.kt",
@@ -469,8 +561,58 @@ mod tests {
                 },
             )
             .state,
-            FreshnessState::Stale
+            FreshnessState::Unknown
         );
+
+        // Creating .android-graph.toml without touching source files: BOTH verify=true and
+        // verify=false detect repo_config_changed immediately!
+        write_file(
+            &repo,
+            ".android-graph.toml",
+            "[manifest]\nplaceholders = { applicationId = \"com.example.app\" }\n",
+        );
+        let f_cfg_full = assess_freshness(
+            &canon,
+            &meta,
+            &stored,
+            &FreshnessOptions {
+                verify: true,
+                timeout_ms: 5_000,
+            },
+        );
+        assert_eq!(f_cfg_full.state, FreshnessState::Stale);
+        assert_eq!(f_cfg_full.reason.as_deref(), Some("repo_config_changed"));
+
+        let f_cfg_quick = assess_freshness(
+            &canon,
+            &meta,
+            &stored,
+            &FreshnessOptions {
+                verify: false,
+                timeout_ms: 5_000,
+            },
+        );
+        assert_eq!(f_cfg_quick.state, FreshnessState::Stale);
+        assert_eq!(f_cfg_quick.reason.as_deref(), Some("repo_config_changed"));
+        std::fs::remove_file(repo.join(".android-graph.toml")).unwrap();
+
+        // Length-changing edit: verify=false detects via st_size without reading bytes!
+        write_file(
+            &repo,
+            "app/src/main/kotlin/com/example/App.kt",
+            "package com.example\nclass AppRenamed\n",
+        );
+        let f_size = assess_freshness(
+            &canon,
+            &meta,
+            &stored,
+            &FreshnessOptions {
+                verify: false,
+                timeout_ms: 5_000,
+            },
+        );
+        assert_eq!(f_size.state, FreshnessState::Stale);
+        assert_eq!(f_size.reason.as_deref(), Some("stored_file_modified"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

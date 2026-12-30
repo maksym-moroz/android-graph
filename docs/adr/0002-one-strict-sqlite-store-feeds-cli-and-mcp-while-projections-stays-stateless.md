@@ -9,7 +9,7 @@ Status: accepted, 29 December 2026.
 ## Decision
 
 - `crates/analysis` contains pure extraction and resolution with zero filesystem I/O, SQLite, networking, or process spawning.
-- CLI (`query`, `diff`, `doctor`) and the read-only stdio MCP server read one canonical `STRICT` SQLite WAL store (`crates/store`, `PRAGMA user_version = 1`) populated by incremental, content-hashed `canonical_digest` publication (`crates/android-graph/src/indexer.rs` owns discovery, caching, and invalidation; `crates/store` owns transactional publication).
+- CLI (`query`, `diff`, `doctor`) and the read-only stdio MCP server read one canonical `STRICT` SQLite WAL store (`crates/store`, `SCHEMA_USER_VERSION` / `PRAGMA user_version = 3`) populated by incremental, content-hashed `canonical_digest` publication (`crates/android-graph/src/indexer.rs` owns discovery, caching, and invalidation; `crates/store` owns transactional publication).
 - `projections-emit` runs statelessly directly over `crates/analysis`, using no SQLite database and no `$HOME` access.
 
 ## Considered options

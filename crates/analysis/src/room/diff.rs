@@ -261,6 +261,9 @@ fn diff_same_history(
         .collect();
 
     let edge_spec_unique = has_unique_spec_class(&matching_overlay);
+    if !matching_overlay.is_empty() && !edge_spec_unique {
+        coverage_incomplete = true;
+    }
 
     let (deleted_table_specs, deleted_col_specs) = collect_delete_specs(&matching_overlay, edge_spec_unique);
     let (validated_table_renames, rename_delete_conflicts) = if edge_spec_unique {
@@ -461,6 +464,9 @@ fn diff_same_history(
             &mut pair_findings,
             &mut pair_ddl,
         );
+        for d in pair_ddl {
+            raw_ddl_changed_objects.insert(d);
+        }
         for mut pf in pair_findings {
             if pf.change_code == "column_dropped"
                 && let Some(col) = pf.detail.get("column")
@@ -1676,12 +1682,6 @@ fn strip_outer_parens(mut s: &str) -> &str {
 fn is_safe_non_null_sql_literal(s: &str) -> bool {
     if s.is_empty() {
         return false;
-    }
-    if s.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
-        || s.eq_ignore_ascii_case("CURRENT_DATE")
-        || s.eq_ignore_ascii_case("CURRENT_TIME")
-    {
-        return true;
     }
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];

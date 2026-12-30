@@ -136,7 +136,7 @@ pub struct QueryArgs {
 pub enum QuerySubcommand {
     /// Compute static reverse-dependency blast radius for a module or file.
     BlastRadius(BlastRadiusArgs),
-    /// Look up declared Hilt/Dagger/JSR-330 or Koin DI bindings for a nominal type.
+    /// Look up declared Hilt/Dagger/JSR-330, Metro, or Koin DI bindings for a nominal type.
     Di(DiArgs),
     /// Diff two exported Room schema versions within a snapshot.
     RoomDiff(RoomDiffArgs),
@@ -275,6 +275,7 @@ impl DiMatchModeArg {
 pub enum DiFamilyArg {
     Dagger,
     Koin,
+    Metro,
 }
 
 impl From<DiFamilyArg> for BindingFamily {
@@ -282,6 +283,7 @@ impl From<DiFamilyArg> for BindingFamily {
         match value {
             DiFamilyArg::Dagger => Self::Dagger,
             DiFamilyArg::Koin => Self::Koin,
+            DiFamilyArg::Metro => Self::Metro,
         }
     }
 }
@@ -335,7 +337,7 @@ pub struct DiArgs {
     /// Optional source set filter.
     #[arg(long)]
     pub source_set: Option<String>,
-    /// Restrict to Dagger/Hilt/JSR-330 or Koin bindings.
+    /// Restrict to Hilt/Dagger/JSR-330, Metro, or Koin bindings.
     #[arg(long, value_enum)]
     pub family: Option<DiFamilyArg>,
     /// Include test and `@TestInstallIn` bindings (excluded by default).
@@ -702,8 +704,6 @@ pub struct DoctorArgs {
     /// Output format (deterministic text default; never sniffs TTY).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
-    #[command(flatten)]
-    pub gradle_settings: GradleSettingsArgs,
 }
 
 impl DoctorArgs {
@@ -712,7 +712,6 @@ impl DoctorArgs {
             repo_root: self.repo.clone(),
             db_path: self.db.clone(),
             verify: self.verify,
-            gradle_settings: self.gradle_settings.to_config(),
         }
     }
 }

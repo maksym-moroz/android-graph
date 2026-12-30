@@ -11,8 +11,8 @@ readme = "../../README.md"
 repository.workspace = true
 
 [dependencies]
-analysis = { path = "../analysis" }
-store = { path = "../store" }
+analysis.workspace = true
+store.workspace = true
 clap.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

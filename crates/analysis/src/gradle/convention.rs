@@ -194,8 +194,8 @@ pub fn extract_java_plugin_source(
                         && named[1].kind() == "string_literal"
                         && let StringExpr::Literal(val) =
                             parse_raw_quoted_string(node_text(named[1], source), false)
-                        && let name = node_text(named[0], source).trim()
                     {
+                        let name = node_text(named[0], source).trim();
                         let mut full = Vec::with_capacity(scope.len() + 1);
                         full.extend(scope.iter().cloned());
                         full.push(name.to_string());
@@ -729,12 +729,19 @@ impl<'a> KotlinPluginExtractor<'a> {
             return;
         }
 
-        // Plugin application: `apply(plugin = "...")` or `pluginManager.apply("...")`
+        // Plugin application: `[target.]apply(plugin = "...")` or `[target.](pluginManager|plugins).apply("...")`
         let is_plugin_mgr_apply = nav_segs.as_deref().is_some_and(|s| {
-            matches!(s, ["pluginManager", "apply"])
-                || (s.len() == 3 && s[0] == project_param && s[1] == "pluginManager" && s[2] == "apply")
+            matches!(s, ["pluginManager" | "plugins", "apply"])
+                || (s.len() == 3
+                    && s[0] == project_param
+                    && matches!(s[1], "pluginManager" | "plugins")
+                    && s[2] == "apply")
         });
-        if !in_deps && (is_kotlin_bare(callee) && cname == "apply" || is_plugin_mgr_apply) && lambda_opt.is_none() {
+        let is_target_apply = (is_kotlin_bare(callee) && cname == "apply")
+            || nav_segs
+                .as_deref()
+                .is_some_and(|s| s.len() == 2 && s[0] == project_param && s[1] == "apply");
+        if !in_deps && (is_target_apply || is_plugin_mgr_apply) && lambda_opt.is_none() {
             if let Some(args) = args_opt {
                 for (k_opt, val) in kotlin_named_value_args(args) {
                     let key = k_opt.map(|k| node_text(k, self.source).trim());
@@ -763,6 +770,67 @@ impl<'a> KotlinPluginExtractor<'a> {
             return;
         }
 
+        // `with([target.]pluginManager) { apply("...") }`
+        if !in_deps
+            && is_kotlin_bare(callee)
+            && cname == "with"
+            && let Some(body) = lambda_opt
+            && args_opt
+                .and_then(|a| kotlin_value_args(a).into_iter().next())
+                .is_some_and(|arg| {
+                    let u = unwrap_kotlin_expr(arg);
+                    (u.kind() == "identifier"
+                        && node_text(u, self.source).trim() == "pluginManager")
+                        || matches!(
+                            kotlin_nav_segments(u, self.source).as_deref(),
+                            Some([p, "pluginManager"]) if *p == project_param
+                        )
+                })
+        {
+            self.walk_apply_body(body, "pluginManager", false, guards, header_err, depth + 1);
+            return;
+        }
+
+        // Direct `[target.]dependencies.add(...)` outside a `dependencies { ... }` block.
+        let is_direct_deps_add = nav_segs.as_deref().is_some_and(|s| {
+            matches!(s, ["dependencies", "add"])
+                || (s.len() == 3
+                    && s[0] == project_param
+                    && s[1] == "dependencies"
+                    && s[2] == "add")
+        });
+        if is_direct_deps_add && let Some(args) = args_opt {
+            let arg_exprs = kotlin_value_args(args);
+            if arg_exprs.len() >= 2 {
+                match kotlin_string_literal(unwrap_kotlin_expr(arg_exprs[0]), self.source) {
+                    StringExpr::Literal(cfg) if cfg == "baselineProfile" => {
+                        self.facts.has_unresolved_effect = true;
+                    }
+                    StringExpr::Literal(cfg)
+                        if !has_err && is_valid_gradle_configuration_name(&cfg) =>
+                    {
+                        let (tk, tr) = parse_kotlin_target_expr(arg_exprs[1], self.source);
+                        self.facts.dependencies.push(GradleDependencySite {
+                            configuration: cfg,
+                            source_set: None,
+                            target_expr: safe_target_expr_label(&tk).to_string(),
+                            target_kind: tk,
+                            target_request: tr,
+                            modifiers: Vec::new(),
+                            guards: guards.to_vec(),
+                            span,
+                            is_unverified_config_callee: false,
+                            has_project_ref_arg: false,
+                        });
+                    }
+                    _ => self.facts.has_unresolved_effect = true,
+                }
+            } else {
+                self.facts.has_unresolved_effect = true;
+            }
+            return;
+        }
+
         if in_deps && is_kotlin_bare(callee) {
             if cname == "add"
                 && let Some(args) = args_opt
@@ -785,6 +853,8 @@ impl<'a> KotlinPluginExtractor<'a> {
                                 modifiers: Vec::new(),
                                 guards: guards.to_vec(),
                                 span,
+                                is_unverified_config_callee: false,
+                                has_project_ref_arg: false,
                             });
                         }
                         _ => self.facts.has_unresolved_effect = true,
@@ -823,13 +893,35 @@ impl<'a> KotlinPluginExtractor<'a> {
                         modifiers: Vec::new(),
                         guards: guards.to_vec(),
                         span,
+                        is_unverified_config_callee: false,
+                        has_project_ref_arg: false,
                     });
                 }
                 return;
             }
         }
 
-        // Flag arbitrary helper calls passing the `Project` parameter as an AST identifier argument.
+        // Also handle bare `dependencies.apply { ... }` inside `with(target) { ... }`.
+        if nav_segs
+            .as_deref()
+            .is_some_and(|s| s == ["dependencies", "apply"])
+            && let Some(body) = lambda_opt
+        {
+            self.walk_apply_body(body, project_param, true, guards, header_err, depth + 1);
+            return;
+        }
+
+        // Flag arbitrary helper calls passing the `Project` parameter as an AST identifier argument
+        // or calling unrecognized methods rooted on `project_param`/`pluginManager`/`plugins`/`dependencies`.
+        if nav_segs.as_deref().is_some_and(|s| {
+            matches!(
+                s.first().copied(),
+                Some(p) if p == project_param || matches!(p, "pluginManager" | "plugins" | "dependencies")
+            )
+        }) {
+            self.facts.has_unresolved_effect = true;
+            return;
+        }
         if let Some(args) = args_opt
             && !(is_kotlin_bare(callee) && matches!(cname.as_str(), "with" | "configure"))
             && args_pass_identifier(args, self.source, project_param)

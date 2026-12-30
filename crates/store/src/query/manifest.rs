@@ -182,11 +182,13 @@ impl QueryEngine {
                         "SELECT f.node_id, f.component_id, f.ordinal, f.auto_verify,
                                 f.priority_raw, f.order_raw, f.actions_json, f.categories_json,
                                 f.data_json, f.relative_filter_groups_json, f.merger_json,
+                                n.semantic_json,
                                 (SELECT ne.line FROM node_evidence ne WHERE ne.node_id = f.node_id ORDER BY ne.line ASC, ne.col ASC LIMIT 1),
                                 (SELECT ne.col FROM node_evidence ne WHERE ne.node_id = f.node_id ORDER BY ne.line ASC, ne.col ASC LIMIT 1),
                                 (SELECT ne.end_line FROM node_evidence ne WHERE ne.node_id = f.node_id ORDER BY ne.line ASC, ne.col ASC LIMIT 1),
                                 (SELECT ne.end_col FROM node_evidence ne WHERE ne.node_id = f.node_id ORDER BY ne.line ASC, ne.col ASC LIMIT 1)
                          FROM manifest_intent_filters f
+                         JOIN nodes n ON n.id = f.node_id
                          ORDER BY f.component_id COLLATE BINARY ASC, f.ordinal ASC",
                     )
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
@@ -208,10 +210,11 @@ impl QueryEngine {
                     let data_json: String = r.get(8).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                     let rfg_json: String = r.get(9).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                     let merger_json: String = r.get(10).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let line: Option<i64> = r.get(11).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let col: Option<i64> = r.get(12).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let end_line: Option<i64> = r.get(13).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let end_col: Option<i64> = r.get(14).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let sem_json: String = r.get(11).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let line: Option<i64> = r.get(12).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let col: Option<i64> = r.get(13).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let end_line: Option<i64> = r.get(14).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let end_col: Option<i64> = r.get(15).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
 
                     let actions: Vec<String> = serde_json::from_str(&actions_json)
                         .map_err(|e| QueryError::CorruptIndex(format!("invalid actions_json: {e}")))?;
@@ -255,7 +258,11 @@ impl QueryEngine {
                     )
                     .map_err(|e| QueryError::CorruptIndex(format!("invalid filter span: {e}")))?;
 
-                    let filter = IntentFilter {
+                    let lossless_filter = serde_json::from_str::<serde_json::Value>(&sem_json)
+                        .ok()
+                        .and_then(|v| v.get("filter").cloned())
+                        .and_then(|fv| serde_json::from_value::<IntentFilter>(fv).ok());
+                    let filter = lossless_filter.unwrap_or(IntentFilter {
                         actions,
                         categories,
                         auto_verify: parse_bool_decl(&auto_verify_str)?,
@@ -264,7 +271,7 @@ impl QueryEngine {
                         data,
                         relative_filter_groups,
                         merger,
-                    };
+                    });
                     let filter_id = ManifestIntentFilterId::from_raw(fid_str)
                         .map_err(|e| QueryError::CorruptIndex(e.to_string()))?;
                     let ordinal = u32::try_from(ordinal_i64)
@@ -362,9 +369,11 @@ impl QueryEngine {
                 } else {
                     comp_filters.iter().collect()
                 };
-                // Apply action/data filter matching BEFORE counting unresolved exposure exclusions
-                // so unrelated components never pollute completeness!
-                if has_filter_criteria && matching_filters.is_empty() {
+                // Apply action/data/view filter matching BEFORE counting unresolved exposure
+                // exclusions so unrelated or 0-filter components never pollute completeness!
+                if (has_filter_criteria || req.view == "intent_filters")
+                    && matching_filters.is_empty()
+                {
                     continue;
                 }
 
@@ -614,14 +623,21 @@ fn filter_matches(filter: &IntentFilter, req: &ManifestEntrypointsRequest) -> bo
         if !has_authority {
             return false;
         }
-        let path_ok = filter.data.iter().any(|d| {
+        let data_matches = |d: &DataElement| {
             d.path_prefix
                 .as_deref()
                 .is_some_and(|p| p.starts_with(pp.as_str()) || pp.starts_with(p))
                 || d.path
                     .as_deref()
                     .is_some_and(|p| p.starts_with(pp.as_str()))
-        });
+        };
+        let path_ok = filter.data.iter().any(data_matches)
+            || filter.relative_filter_groups.iter().any(|g| {
+                !matches!(
+                    g.allow,
+                    analysis::model::manifest::BooleanDeclaration::Literal { value: false }
+                ) && g.data.iter().any(data_matches)
+            });
         if !path_ok {
             return false;
         }

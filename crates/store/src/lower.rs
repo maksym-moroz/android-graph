@@ -8,7 +8,7 @@ use analysis::contracts::{
     canonical_json_object_string, compute_diagnostic_semantic_hash,
 };
 use analysis::id::{ManifestIntentFilterId, RoomColumnId, RoomIndexId, RoomTableId};
-use analysis::model::di::{DiProjections, KoinScope};
+use analysis::model::di::DiProjections;
 use analysis::model::gradle::GradleProjections;
 use analysis::model::manifest::{ManifestProjections, StringAttribute};
 use analysis::model::room::{OrdersState, RoomForeignKey, RoomProjections};
@@ -505,10 +505,12 @@ fn lower_room_projections(
                     .map_err(map_sqlite_error)?;
             }
 
-            for fk in &table.foreign_keys {
+            for (fk_idx, fk) in table.foreign_keys.iter().enumerate() {
                 let matched_edge = find_matching_fk_edge(
                     fk_edges_by_from.get(table_id.as_str()).map(Vec::as_slice),
+                    table_id.as_str(),
                     ver_id.as_str(),
+                    fk_idx,
                     fk,
                     &used_fk_edges,
                 )?;
@@ -691,7 +693,9 @@ fn is_room_fk_edge_kind(kind: &str) -> bool {
 
 fn find_matching_fk_edge<'a>(
     candidates: Option<&[&'a EdgeRecord]>,
+    table_id: &str,
     schema_version_id: &str,
+    fk_idx: usize,
     fk: &RoomForeignKey,
     used: &BTreeSet<&str>,
 ) -> Result<&'a EdgeRecord, StoreError> {
@@ -705,6 +709,13 @@ fn find_matching_fk_edge<'a>(
         &analysis::id::RoomSchemaVersionId::from_raw(schema_version_id)
             .map_err(|e| StoreError::CorruptIndex(e.to_string()))?,
         &fk.to_table_name,
+    );
+    let expected_edge_id = analysis::id::EdgeId::new(
+        "room_fk",
+        &analysis::id::NodeId::from_raw(table_id.to_string())
+            .map_err(|e| StoreError::CorruptIndex(e.to_string()))?,
+        &expected_to_id.as_node_id(),
+        &format!("fk_{fk_idx}"),
     );
     let mut matches: Vec<&'a EdgeRecord> = Vec::new();
     for edge in candidates {
@@ -757,11 +768,17 @@ fn find_matching_fk_edge<'a>(
             "missing canonical room_fk edge for target '{}'",
             fk.to_table_name
         ))),
-        _ => Err(StoreError::CorruptIndex(format!(
-            "ambiguous canonical room_fk edges ({} matches) for target '{}'",
-            matches.len(),
-            fk.to_table_name
-        ))),
+        _ => {
+            if let Some(exact) = matches
+                .iter()
+                .copied()
+                .find(|e| e.id().as_str() == expected_edge_id.as_str())
+            {
+                return Ok(exact);
+            }
+            matches.sort_by(|a, b| a.id().as_str().cmp(b.id().as_str()));
+            Ok(matches[0])
+        }
     }
 }
 
@@ -908,13 +925,16 @@ fn lower_di_projections(
         .prepare(
             "INSERT INTO di_modules (
                 node_id, binding_family, kind, build_id, gradle_project_id,
-                source_set, purpose, installed_in_json, replaces_json, implements_expect_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_set, purpose, installed_in_json, replaces_json,
+                scopes_json, excludes_json, implements_expect_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(map_sqlite_error)?;
     for m in &dp.modules {
         let installed_in_json = to_canonical_json_string(&m.installed_in)?;
         let replaces_json = to_canonical_json_string(&m.replaces)?;
+        let scopes_json = to_canonical_json_string(&m.scopes)?;
+        let excludes_json = to_canonical_json_string(&m.excludes)?;
         mod_stmt
             .execute(params![
                 m.node_id.as_str(),
@@ -926,6 +946,8 @@ fn lower_di_projections(
                 m.purpose.as_str(),
                 installed_in_json,
                 replaces_json,
+                scopes_json,
+                excludes_json,
                 m.implements_expect_id.as_ref().map(|id| id.as_str()),
             ])
             .map_err(map_sqlite_error)?;
@@ -943,21 +965,7 @@ fn lower_di_projections(
         .map_err(map_sqlite_error)?;
     for b in &dp.bindings {
         let owner_node_id = b.owner.node_id();
-        let koin_scope_kind = match &b.variant {
-            analysis::model::di::DiBindingVariant::Dagger { .. } => None,
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Root,
-                ..
-            } => Some("root"),
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Qualified { .. },
-                ..
-            } => Some("qualified"),
-            analysis::model::di::DiBindingVariant::Koin {
-                koin_scope: KoinScope::Unknown,
-                ..
-            } => Some("unknown"),
-        };
+        let koin_scope_kind = b.variant.koin_scope_kind_str();
         bind_stmt
             .execute(params![
                 b.node_id.as_str(),
@@ -969,7 +977,7 @@ fn lower_di_projections(
                 b.build_id.as_str(),
                 b.source_set,
                 b.purpose.as_str(),
-                b.binding_kind,
+                b.binding_kind.as_str(),
                 b.lifetime.map(|l| l.as_str()),
                 b.scope_label,
                 koin_scope_kind,

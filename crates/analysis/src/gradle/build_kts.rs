@@ -12,7 +12,7 @@ use crate::gradle::ast_util::{
     first_child_by_kind, is_valid_gradle_configuration_name, is_valid_gradle_plugin_id,
     is_valid_gradle_project_path, is_valid_gradle_source_set_name, is_valid_jvm_class_name,
     is_valid_kotlin_plain_identifier, kotlin_assignment_is_plain_eq, kotlin_bool_literal,
-    kotlin_string_literal, make_guard,
+    kotlin_string_literal, make_guard, match_kotlin_agp_configure,
     node_has_error, node_span, node_text, parse_validated_external_coord, redact_when_guard_ast,
     semantic_named_children, strict_ident_chain, unwrap_kotlin_expr,
 };
@@ -269,6 +269,15 @@ impl<'a> KtsBuildExtractor<'a> {
                 "call_expression" => {
                     self.handle_top_level_call(node, guards, owner_err);
                 }
+                "binary_expression" => {
+                    if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+                        let header_err = owner_err || call_header_has_error(node, self.parsed);
+                        let prev = self.in_top_level_walk;
+                        self.in_top_level_walk = false;
+                        self.walk_android_block(body, guards, header_err);
+                        self.in_top_level_walk = prev;
+                    }
+                }
                 "function_declaration" | "class_declaration" | "object_declaration" => {}
                 _ => {}
             }
@@ -360,6 +369,15 @@ impl<'a> KtsBuildExtractor<'a> {
         let node = unwrap_kotlin_expr(node);
         match node.kind() {
             "call_expression" => self.handle_top_level_call(node, guards, owner_err),
+            "binary_expression" => {
+                if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+                    let header_err = owner_err || call_header_has_error(node, self.parsed);
+                    let prev = self.in_top_level_walk;
+                    self.in_top_level_walk = false;
+                    self.walk_android_block(body, guards, header_err);
+                    self.in_top_level_walk = prev;
+                }
+            }
             "assignment" => self.handle_top_level_assignment(node, guards, owner_err),
             "if_expression" => self.handle_if(node, guards, owner_err, |this, n, g, e| {
                 this.walk_top_level_branch(n, g, e)
@@ -485,13 +503,20 @@ impl<'a> KtsBuildExtractor<'a> {
     }
 
     fn handle_top_level_call(&mut self, node: Node<'_>, guards: &[Guard], owner_err: bool) {
+        let header_err = owner_err || call_header_has_error(node, self.parsed);
+        if let Some((_, body)) = match_kotlin_agp_configure(node, self.source) {
+            let prev = self.in_top_level_walk;
+            self.in_top_level_walk = false;
+            self.walk_android_block(body, guards, header_err);
+            self.in_top_level_walk = prev;
+            return;
+        }
         let (callee_opt, args_opt, lambda_opt) = decompose_kotlin_call(node);
         let Some(callee) = callee_opt else {
             return;
         };
         let cname = callee_node_simple_name(callee, self.source);
         let span = node_span(node, self.line_index);
-        let header_err = owner_err || call_header_has_error(node, self.parsed);
 
         // Strict receiver matching: NEVER fall through on failed navigation decomposition
         // (e.g. `anotherProject().dependencies { ... }`!).
@@ -1293,10 +1318,12 @@ impl<'a> KtsBuildExtractor<'a> {
             );
             return;
         }
-        if !is_quoted_callee && !is_known_config_callee(&raw_cname, &self.local_configs) {
-            if ast_block_has_project_ref(args, self.source)
-                || lambda_opt.is_some_and(|body| ast_block_has_project_ref(body, self.source))
-            {
+        let is_unverified_config_callee =
+            !is_quoted_callee && !is_known_config_callee(&raw_cname, &self.local_configs);
+        let has_project_ref_arg = ast_block_has_project_ref(args, self.source)
+            || lambda_opt.is_some_and(|body| ast_block_has_project_ref(body, self.source));
+        if is_unverified_config_callee && arg_exprs.is_empty() {
+            if has_project_ref_arg {
                 self.emit_diag(
                     ReasonCode::UnsupportedDsl,
                     DiagnosticSeverity::Warning,
@@ -1312,7 +1339,7 @@ impl<'a> KtsBuildExtractor<'a> {
             .unwrap_or_default();
 
         for arg in arg_exprs {
-            self.record_dependency_target(
+            self.record_dependency_target_ext(
                 &resolved_config,
                 source_set,
                 arg,
@@ -1320,6 +1347,8 @@ impl<'a> KtsBuildExtractor<'a> {
                 guards,
                 span,
                 has_err,
+                is_unverified_config_callee,
+                has_project_ref_arg,
             );
         }
     }
@@ -1374,6 +1403,32 @@ impl<'a> KtsBuildExtractor<'a> {
         span: Span,
         has_err: bool,
     ) {
+        self.record_dependency_target_ext(
+            config,
+            source_set,
+            arg,
+            modifiers,
+            guards,
+            span,
+            has_err,
+            false,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_dependency_target_ext(
+        &mut self,
+        config: &str,
+        source_set: Option<&str>,
+        arg: Node<'_>,
+        modifiers: &[ModifierKind],
+        guards: &[Guard],
+        span: Span,
+        has_err: bool,
+        is_unverified_config_callee: bool,
+        has_project_ref_arg: bool,
+    ) {
         let (target_kind, target_request) = if has_err {
             (
                 GradleRawTargetKind::Unresolved {
@@ -1396,6 +1451,8 @@ impl<'a> KtsBuildExtractor<'a> {
             modifiers: modifiers.to_vec(),
             guards: guards.to_vec(),
             span,
+            is_unverified_config_callee,
+            has_project_ref_arg,
         });
     }
 
@@ -2026,11 +2083,21 @@ impl<'a> KtsBuildExtractor<'a> {
             }
         }
         if let Some(delegate) = first_child_by_kind(prop_node, "property_delegate") {
-            let txt = node_text(delegate, self.source).trim();
-            if matches!(
-                txt,
-                "by configurations.creating" | "by configurations.getting"
-            ) {
+            let expr = delegate.named_child(0);
+            let is_cfg_delegate = expr.is_some_and(|e| match e.kind() {
+                "navigation_expression" => matches!(
+                    kotlin_nav_segments(e, self.source).as_deref(),
+                    Some(["configurations", "creating" | "getting"])
+                ),
+                "call_expression" => decompose_kotlin_call(e).0.is_some_and(|c| {
+                    matches!(
+                        kotlin_nav_segments(c, self.source).as_deref(),
+                        Some(["configurations", "creating" | "getting"])
+                    )
+                }),
+                _ => false,
+            });
+            if is_cfg_delegate {
                 let val = is_valid_gradle_configuration_name(&var_name).then(|| var_name.clone());
                 self.set_local_config(var_name, val);
             }
@@ -2073,11 +2140,38 @@ impl<'a> KtsBuildExtractor<'a> {
             }
         }
         if let Some(delegate) = first_child_by_kind(prop_node, "property_delegate") {
-            let txt = node_text(delegate, self.source).trim();
-            if matches!(txt, "by getting" | "by creating") {
+            let expr = delegate.named_child(0);
+            let (matched, lambda_opt) = match expr {
+                Some(e) if e.kind() == "identifier" => {
+                    let id = node_text(e, self.source).trim();
+                    (matches!(id, "getting" | "creating"), None)
+                }
+                Some(e) if e.kind() == "call_expression" => {
+                    let (callee, _, lam) = decompose_kotlin_call(e);
+                    let ok = callee.is_some_and(|c| {
+                        is_kotlin_bare(c)
+                            && matches!(
+                                callee_node_simple_name(c, self.source).as_str(),
+                                "getting" | "creating"
+                            )
+                    });
+                    (ok, lam)
+                }
+                _ => (false, None),
+            };
+            if matched {
                 // Validate delegated source-set value independently of the ephemeral lookup key!
                 let ss_val = is_valid_gradle_source_set_name(&var_name).then(|| var_name.clone());
-                self.local_source_sets.insert(var_name, ss_val);
+                self.local_source_sets.insert(var_name, ss_val.clone());
+                if let Some(body) = lambda_opt {
+                    let owner = ss_val.as_deref().unwrap_or("?unresolved");
+                    self.walk_source_set_body(
+                        body,
+                        owner,
+                        &[],
+                        enclosing_has_error(prop_node, self.parsed),
+                    );
+                }
             }
         }
     }

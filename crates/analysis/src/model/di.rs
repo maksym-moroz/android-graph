@@ -1,4 +1,6 @@
-//! Hilt/Dagger/JSR-330 and Koin DI declaration, resolution, and projection models.
+//! Hilt/Dagger/JSR-330, Metro, and Koin DI declaration, resolution, and projection models.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -6,13 +8,14 @@ use crate::id::{
     BuildId, DeclarationId, DiModuleId, DiRegistrationId, DiRequestId, DiServiceId, EdgeId,
     ModuleId, NodeId, pct_enc,
 };
-use crate::provenance::Span;
+use crate::provenance::{DiagnosticSeverity, ReasonCode, Span};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BindingFamily {
     Dagger,
     Koin,
+    Metro,
 }
 
 impl BindingFamily {
@@ -20,7 +23,16 @@ impl BindingFamily {
         match self {
             Self::Dagger => "dagger",
             Self::Koin => "koin",
+            Self::Metro => "metro",
         }
+    }
+
+    pub const fn is_annotation_driven(self) -> bool {
+        matches!(self, Self::Dagger | Self::Metro)
+    }
+
+    pub const fn is_runtime_ordered(self) -> bool {
+        matches!(self, Self::Koin)
     }
 }
 
@@ -31,6 +43,7 @@ pub enum OriginTag {
     Dagger,
     Jsr330,
     Koin,
+    Metro,
 }
 
 impl OriginTag {
@@ -40,6 +53,7 @@ impl OriginTag {
             Self::Dagger => "dagger",
             Self::Jsr330 => "jsr330",
             Self::Koin => "koin",
+            Self::Metro => "metro",
         }
     }
 }
@@ -94,6 +108,7 @@ pub enum DiBindingVariant {
         source_order: Option<u32>,
         declared_override: KoinDeclaredOverride,
     },
+    Metro,
 }
 
 impl DiBindingVariant {
@@ -101,6 +116,7 @@ impl DiBindingVariant {
         match self {
             Self::Dagger { .. } => BindingFamily::Dagger,
             Self::Koin { .. } => BindingFamily::Koin,
+            Self::Metro => BindingFamily::Metro,
         }
     }
 
@@ -116,19 +132,27 @@ impl DiBindingVariant {
                 origin_tag: DaggerOriginTag::Jsr330,
             } => OriginTag::Jsr330,
             Self::Koin { .. } => OriginTag::Koin,
+            Self::Metro => OriginTag::Metro,
         }
     }
 
     pub const fn source_order(&self) -> Option<u32> {
         match self {
-            Self::Dagger { .. } => None,
+            Self::Dagger { .. } | Self::Metro => None,
             Self::Koin { source_order, .. } => *source_order,
+        }
+    }
+
+    pub const fn koin_scope_kind_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Dagger { .. } | Self::Metro => None,
+            Self::Koin { koin_scope, .. } => Some(koin_scope.kind_str()),
         }
     }
 
     pub const fn declared_override_str(&self) -> &'static str {
         match self {
-            Self::Dagger { .. } => "not_applicable",
+            Self::Dagger { .. } | Self::Metro => "not_applicable",
             Self::Koin {
                 declared_override, ..
             } => declared_override.as_str(),
@@ -273,6 +297,9 @@ pub enum DiModuleKind {
     KoinModule,
     KoinModuleExtension,
     ExpectModuleRef,
+    MetroGraph,
+    MetroGraphExtension,
+    MetroBindingContainer,
 }
 
 impl DiModuleKind {
@@ -282,7 +309,132 @@ impl DiModuleKind {
             Self::KoinModule => "koin_module",
             Self::KoinModuleExtension => "koin_module_extension",
             Self::ExpectModuleRef => "expect_module_ref",
+            Self::MetroGraph => "metro_graph",
+            Self::MetroGraphExtension => "metro_graph_extension",
+            Self::MetroBindingContainer => "metro_binding_container",
         }
+    }
+
+    pub const fn matches_family(self, family: BindingFamily) -> bool {
+        matches!(
+            (family, self),
+            (BindingFamily::Dagger, Self::DaggerModule)
+                | (
+                    BindingFamily::Koin,
+                    Self::KoinModule | Self::KoinModuleExtension | Self::ExpectModuleRef,
+                )
+                | (
+                    BindingFamily::Metro,
+                    Self::MetroGraph | Self::MetroGraphExtension | Self::MetroBindingContainer,
+                )
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiBindingKind {
+    Constructor,
+    Provider,
+    Alias,
+    InstanceBinding,
+    MultibindDeclaration,
+    OptionalBinding,
+    ContributesBinding,
+    KoinSingle,
+    KoinFactory,
+    KoinScoped,
+    #[serde(rename = "koin_viewModel")]
+    KoinViewModel,
+    KoinWorker,
+    #[serde(rename = "koin_singleOf")]
+    KoinSingleOf,
+    #[serde(rename = "koin_factoryOf")]
+    KoinFactoryOf,
+    #[serde(rename = "koin_scopedOf")]
+    KoinScopedOf,
+    #[serde(rename = "koin_viewModelOf")]
+    KoinViewModelOf,
+    #[serde(rename = "koin_workerOf")]
+    KoinWorkerOf,
+}
+
+impl DiBindingKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Constructor => "constructor",
+            Self::Provider => "provider",
+            Self::Alias => "alias",
+            Self::InstanceBinding => "instance_binding",
+            Self::MultibindDeclaration => "multibind_declaration",
+            Self::OptionalBinding => "optional_binding",
+            Self::ContributesBinding => "contributes_binding",
+            Self::KoinSingle => "koin_single",
+            Self::KoinFactory => "koin_factory",
+            Self::KoinScoped => "koin_scoped",
+            Self::KoinViewModel => "koin_viewModel",
+            Self::KoinWorker => "koin_worker",
+            Self::KoinSingleOf => "koin_singleOf",
+            Self::KoinFactoryOf => "koin_factoryOf",
+            Self::KoinScopedOf => "koin_scopedOf",
+            Self::KoinViewModelOf => "koin_viewModelOf",
+            Self::KoinWorkerOf => "koin_workerOf",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "constructor" => Some(Self::Constructor),
+            "provider" => Some(Self::Provider),
+            "alias" => Some(Self::Alias),
+            "instance_binding" => Some(Self::InstanceBinding),
+            "multibind_declaration" => Some(Self::MultibindDeclaration),
+            "optional_binding" => Some(Self::OptionalBinding),
+            "contributes_binding" => Some(Self::ContributesBinding),
+            "koin_single" => Some(Self::KoinSingle),
+            "koin_factory" => Some(Self::KoinFactory),
+            "koin_scoped" => Some(Self::KoinScoped),
+            "koin_viewModel" => Some(Self::KoinViewModel),
+            "koin_worker" => Some(Self::KoinWorker),
+            "koin_singleOf" => Some(Self::KoinSingleOf),
+            "koin_factoryOf" => Some(Self::KoinFactoryOf),
+            "koin_scopedOf" => Some(Self::KoinScopedOf),
+            "koin_viewModelOf" => Some(Self::KoinViewModelOf),
+            "koin_workerOf" => Some(Self::KoinWorkerOf),
+            _ => None,
+        }
+    }
+
+    pub fn from_koin_callee(callee: &str) -> Option<Self> {
+        match callee {
+            "single" => Some(Self::KoinSingle),
+            "factory" => Some(Self::KoinFactory),
+            "scoped" => Some(Self::KoinScoped),
+            "viewModel" => Some(Self::KoinViewModel),
+            "worker" => Some(Self::KoinWorker),
+            "singleOf" => Some(Self::KoinSingleOf),
+            "factoryOf" => Some(Self::KoinFactoryOf),
+            "scopedOf" => Some(Self::KoinScopedOf),
+            "viewModelOf" => Some(Self::KoinViewModelOf),
+            "workerOf" => Some(Self::KoinWorkerOf),
+            _ => None,
+        }
+    }
+
+    pub const fn is_koin(self) -> bool {
+        matches!(
+            self,
+            Self::KoinSingle
+                | Self::KoinFactory
+                | Self::KoinScoped
+                | Self::KoinViewModel
+                | Self::KoinWorker
+                | Self::KoinSingleOf
+                | Self::KoinFactoryOf
+                | Self::KoinScopedOf
+                | Self::KoinViewModelOf
+                | Self::KoinWorkerOf
+        )
     }
 }
 
@@ -354,12 +506,167 @@ pub struct DiRawImport {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct DiRawAnnotation {
     pub name: String,
     pub use_site_target: Option<String>,
     pub args: Vec<String>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DiNamedValue {
+    Literal(String),
+    Const(String),
+    EnumOrNested(String),
+    Dynamic(String),
+}
+
+impl DiNamedValue {
+    pub fn fingerprint_part(&self) -> String {
+        match self {
+            Self::Literal(s) => format!("named_str:{s}"),
+            Self::Const(s) => format!("named_const:{s}"),
+            Self::EnumOrNested(s) => format!("named_enum:{s}"),
+            Self::Dynamic(s) => format!("named_dyn:{s}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DiRawQualifier {
+    Named(DiNamedValue),
+    Type(String),
+    Dynamic(String),
+    CandidateAnnotations {
+        annotations: Vec<DiRawAnnotation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_named: Option<DiNamedValue>,
+    },
+}
+
+impl DiRawQualifier {
+    pub fn fingerprint_part(&self) -> String {
+        match self {
+            Self::Named(v) => v.fingerprint_part(),
+            Self::Type(s) => format!("named_type:{s}"),
+            Self::Dynamic(s) => format!("named_dyn:{s}"),
+            Self::CandidateAnnotations {
+                annotations,
+                known_named,
+            } => {
+                let mut pairs: Vec<(String, &[String])> = annotations
+                    .iter()
+                    .map(|a| (a.name.clone(), a.args.as_slice()))
+                    .collect();
+                if let Some(nv) = known_named {
+                    pairs.push((nv.fingerprint_part(), &[]));
+                }
+                let json = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string());
+                format!("cand_ann:{json}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DiRawKoinScope {
+    Inherited,
+    Unknown,
+    Qualifier(DiRawQualifier),
+}
+
+impl DiRawKoinScope {
+    pub fn fingerprint_part(&self) -> String {
+        match self {
+            Self::Inherited => "__scope_dsl_inherited__".to_string(),
+            Self::Unknown => "unknown".to_string(),
+            Self::Qualifier(q) => q.fingerprint_part(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiTypeDeclKind {
+    Class,
+    Interface,
+    Object,
+    Enum,
+    Annotation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiTypeDecl {
+    pub fqcn: String,
+    pub rel_name: String,
+    pub kind: DiTypeDeclKind,
+    pub jvm_binary_name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiTypeAliasFact {
+    pub name: String,
+    pub target: String,
+    pub is_generic: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DiMetaAnnotationKind {
+    Qualifier,
+    Scope,
+    MapKey { unwrap_value: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiMetaAnnotationDecl {
+    pub kind: DiMetaAnnotationKind,
+    pub fqcn: String,
+    pub rel_name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiEnumDeclFact {
+    pub fqcn: String,
+    pub rel_name: String,
+    pub overrides_to_string: bool,
+    pub entries: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiRawMapKey {
+    pub name_or_fqcn: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiRawNonRegTarget {
+    pub symbol: String,
+    pub target_kind: RequestOwnerKind,
+    pub family: BindingFamily,
+    #[serde(default)]
+    pub type_params: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiJavaSignals {
+    pub has_binding_signal: bool,
+    pub has_consumer_signal: bool,
+}
+
+impl DiJavaSignals {
+    pub const fn is_any(self) -> bool {
+        self.has_binding_signal || self.has_consumer_signal
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -368,10 +675,17 @@ pub struct DiRawModuleFact {
     pub kind: DiModuleKind,
     pub symbol: String,
     pub is_actual: bool,
+    pub is_test_install_in: bool,
+    pub has_syntax_error: bool,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub installed_in: Vec<String>,
     pub replaces: Vec<String>,
     pub includes: Vec<String>,
-    pub invoked_extensions: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
     pub span: Span,
 }
 
@@ -379,7 +693,8 @@ pub struct DiRawModuleFact {
 pub struct DiRawExposureFact {
     pub declared_type: String,
     pub is_primary: bool,
-    pub raw_qualifier: Option<String>,
+    #[serde(default)]
+    pub qualifier: Option<DiRawQualifier>,
     pub span: Span,
 }
 
@@ -389,20 +704,45 @@ pub struct DiRawBindingFact {
     pub origin_tag: OriginTag,
     pub owner_symbol: Option<String>,
     pub decl_signature: String,
-    pub binding_kind: String,
+    pub binding_kind: DiBindingKind,
     pub lifetime: Option<Lifetime>,
     pub scope_label: Option<String>,
-    pub koin_scope_raw: Option<String>,
+    #[serde(default)]
+    pub koin_scope: Option<DiRawKoinScope>,
     pub multibinding_kind: Option<String>,
     pub source_order: Option<u32>,
     pub declared_override_raw: Option<bool>,
     pub exposures: Vec<DiRawExposureFact>,
     pub alias_target: Option<String>,
+    #[serde(default)]
+    pub alias_qualifier: Option<DiRawQualifier>,
+    #[serde(default)]
+    pub contributes_to: Vec<String>,
+    #[serde(default)]
+    pub replaces: Vec<String>,
+    #[serde(default)]
+    pub type_params: Vec<String>,
+    pub has_syntax_error: bool,
+    pub is_primary_heuristic: bool,
+    pub is_deferred_callable: bool,
+    pub is_forwarding_factory: bool,
+    pub is_property_projection: bool,
+    pub is_conditional: bool,
+    #[serde(default)]
+    pub conditional_candidates: Vec<String>,
+    #[serde(default)]
+    pub impl_expr_kind: Option<String>,
+    #[serde(default)]
+    pub map_key: Option<DiRawMapKey>,
+    #[serde(default)]
+    pub unresolved_annotations: Vec<DiRawAnnotation>,
+    pub has_non_null_vararg: bool,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiRawRequestFact {
+    pub family: BindingFamily,
     pub owner_symbol: String,
     pub owner_kind: RequestOwnerKind,
     pub request_kind: RequestKind,
@@ -410,8 +750,10 @@ pub struct DiRawRequestFact {
     pub is_conditional: bool,
     pub is_collection: bool,
     pub is_optional_lookup: bool,
+    pub is_non_null_vararg: bool,
     pub requested_type: String,
-    pub raw_qualifier: Option<String>,
+    #[serde(default)]
+    pub qualifier: Option<DiRawQualifier>,
     pub parameter_hint: Option<String>,
     pub span: Span,
 }
@@ -436,8 +778,31 @@ pub struct DiRawCustomCall {
     pub owner_module_symbol: String,
     pub callee: String,
     pub type_arg: Option<String>,
-    pub koin_scope_raw: Option<String>,
+    #[serde(default)]
+    pub type_args: Vec<String>,
+    #[serde(default)]
+    pub secondary_types: Vec<String>,
+    #[serde(default)]
+    pub qualifier: Option<DiRawQualifier>,
+    #[serde(default)]
+    pub declared_override_raw: Option<bool>,
+    #[serde(default)]
+    pub requests: Vec<DiRawRequestFact>,
+    #[serde(default)]
+    pub koin_scope: Option<DiRawKoinScope>,
     pub source_order: u32,
+    pub span: Span,
+}
+
+/// Typed Phase A diagnostic signal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiRawDiag {
+    pub reason_code: ReasonCode,
+    pub severity: DiagnosticSeverity,
+    pub message_key: String,
+    pub owner_symbol: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
     pub span: Span,
 }
 
@@ -446,15 +811,25 @@ pub struct DiRawCustomCall {
 pub struct DiFileFacts {
     pub package_name: Option<String>,
     pub imports: Vec<DiRawImport>,
-    pub type_aliases: Vec<(String, String, Span)>,
+    #[serde(default)]
+    pub type_decls: Vec<DiTypeDecl>,
+    #[serde(default)]
+    pub type_aliases: Vec<DiTypeAliasFact>,
     pub const_strings: Vec<DiConstFact>,
-    pub annotations: Vec<DiRawAnnotation>,
+    #[serde(default)]
+    pub meta_annotations: Vec<DiMetaAnnotationDecl>,
+    #[serde(default)]
+    pub enums: Vec<DiEnumDeclFact>,
     pub modules: Vec<DiRawModuleFact>,
     pub bindings: Vec<DiRawBindingFact>,
     pub requests: Vec<DiRawRequestFact>,
     #[serde(default)]
+    pub non_reg_targets: Vec<DiRawNonRegTarget>,
+    #[serde(default)]
     pub custom_calls: Vec<DiRawCustomCall>,
-    pub has_java_di_signal: bool,
+    #[serde(default)]
+    pub diags: Vec<DiRawDiag>,
+    pub java_signals: DiJavaSignals,
     pub has_koin_delegated_injection: bool,
     pub has_koin_compose_injection: bool,
 }
@@ -471,6 +846,10 @@ pub struct DiModuleProjection {
     pub purpose: Purpose,
     pub installed_in: Vec<String>,
     pub replaces: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
     pub implements_expect_id: Option<DiModuleId>,
 }
 
@@ -484,7 +863,7 @@ pub struct DiBindingProjection {
     pub build_id: BuildId,
     pub source_set: String,
     pub purpose: Purpose,
-    pub binding_kind: String,
+    pub binding_kind: DiBindingKind,
     pub lifetime: Option<Lifetime>,
     pub scope_label: Option<String>,
     pub multibinding_kind: Option<String>,

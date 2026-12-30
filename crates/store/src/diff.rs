@@ -72,6 +72,7 @@ struct SnapshotData {
     room_histories: BTreeSet<String>,
     room_versions: BTreeSet<(String, i64)>,
     room_ver_to_history: BTreeMap<String, String>,
+    room_db_to_histories: BTreeMap<String, Vec<String>>,
     room_owned_to_version: BTreeMap<String, (String, i64)>,
     coverage_diags: BTreeMap<String, CoverageDiag>,
     nodes: BTreeMap<String, CanonicalItem>,
@@ -170,6 +171,10 @@ pub fn diff_snapshots(
                 regressed_room_histories.insert(rel.clone());
             } else if let Some(hid) = base_data.room_ver_to_history.get(rel) {
                 regressed_room_histories.insert(hid.clone());
+            } else if let Some(hids) = base_data.room_db_to_histories.get(rel) {
+                for hid in hids {
+                    regressed_room_histories.insert(hid.clone());
+                }
             }
         }
         // Truly global (no file_path, no related_node_id) domain coverage diagnostic marks its domain.
@@ -404,15 +409,20 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
     }
 
     let mut room_histories = BTreeSet::new();
+    let mut room_db_to_histories: BTreeMap<String, Vec<String>> = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT history_id FROM room_schema_histories")
+            .prepare("SELECT history_id, db_id FROM room_schema_histories")
             .map_err(map_sqlite_error)?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
             .map_err(map_sqlite_error)?;
         for row in rows {
-            room_histories.insert(row.map_err(map_sqlite_error)?);
+            let (hid, db_id) = row.map_err(map_sqlite_error)?;
+            if let Some(db) = db_id {
+                room_db_to_histories.entry(db).or_default().push(hid.clone());
+            }
+            room_histories.insert(hid);
         }
     }
 
@@ -455,6 +465,10 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
          FROM room_fks fk
          JOIN room_tables t ON t.node_id = fk.from_table_id
          JOIN room_schema_versions v ON v.node_id = t.schema_version_id",
+        "SELECT e.id, v.history_id, v.schema_version
+         FROM edges e
+         JOIN room_schema_versions v ON v.node_id = e.from_id
+         WHERE e.domain = 'room' AND e.kind = 'contains'",
     ] {
         let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
         let rows = stmt
@@ -469,6 +483,43 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
         for row in rows {
             let (id, hid, ver) = row.map_err(map_sqlite_error)?;
             room_owned_to_version.insert(id, (hid, ver));
+        }
+    }
+    // Map `room_view` nodes to their owning `(history_id, schema_version)` via their typed ID prefix.
+    {
+        let mut stmt = conn
+            .prepare("SELECT id FROM nodes WHERE domain = 'room' AND kind = 'room_view'")
+            .map_err(map_sqlite_error)?;
+        let view_ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(map_sqlite_error)?
+            .collect::<Result<_, _>>()
+            .map_err(map_sqlite_error)?;
+        let mut ver_by_enc: Vec<(String, String, i64)> = Vec::new();
+        let mut vstmt = conn
+            .prepare("SELECT node_id, history_id, schema_version FROM room_schema_versions")
+            .map_err(map_sqlite_error)?;
+        let vrows = vstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(map_sqlite_error)?;
+        for r in vrows {
+            let (vid, hid, ver) = r.map_err(map_sqlite_error)?;
+            ver_by_enc.push((
+                format!("room.view:{}/", analysis::id::pct_enc(&vid)),
+                hid,
+                ver,
+            ));
+        }
+        for view_id in view_ids {
+            if let Some((_, hid, ver)) = ver_by_enc.iter().find(|(pfx, _, _)| view_id.starts_with(pfx)) {
+                room_owned_to_version.insert(view_id, (hid.clone(), *ver));
+            }
         }
     }
 
@@ -633,6 +684,7 @@ fn load_snapshot_in_tx(conn: &rusqlite::Connection) -> Result<SnapshotData, Stor
         room_histories,
         room_versions,
         room_ver_to_history,
+        room_db_to_histories,
         room_owned_to_version,
         coverage_diags,
         nodes,

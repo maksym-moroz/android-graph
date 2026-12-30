@@ -810,3 +810,120 @@ pub fn unwrap_kotlin_expr(mut node: Node<'_>) -> Node<'_> {
     }
     node
 }
+
+/// Returns `true` when `raw_type` names a standard AGP DSL extension type (unqualified or under
+/// `com.android.build.api.dsl.*` / `com.android.build.gradle.*`), ignoring any inner generic args
+/// such as `CommonExtension<*, *, *, *, *, *>`.
+pub(crate) fn is_agp_dsl_extension_type(raw_type: &str) -> bool {
+    let trimmed = raw_type.trim();
+    let base = trimmed
+        .split_once('<')
+        .map(|(head, _)| head.trim())
+        .unwrap_or(trimmed);
+    let simple = base
+        .strip_prefix("com.android.build.api.dsl.")
+        .or_else(|| base.strip_prefix("com.android.build.gradle."))
+        .unwrap_or(base);
+    matches!(
+        simple,
+        "TestExtension"
+            | "ApplicationExtension"
+            | "LibraryExtension"
+            | "CommonExtension"
+            | "DynamicFeatureExtension"
+    )
+}
+
+/// Matches Kotlin `configure<AgpExt> { ... }`, `extensions.configure<AgpExt> { ... }`,
+/// `project.extensions.configure<AgpExt> { ... }`, and `project.configure<AgpExt> { ... }`
+/// in BOTH `tree-sitter-kotlin-ng-1.1.0` AST shapes:
+/// - `binary_expression` (paren-less generic trailing lambda)
+/// - `call_expression` (parenthesized generic or `T::class` / `T::class.java` arg)
+///
+/// Returns `(root_ident, lambda_literal)` when matched against the AGP allowlist.
+pub(crate) fn match_kotlin_agp_configure<'tree>(
+    node: Node<'tree>,
+    source: &str,
+) -> Option<(&'static str, Node<'tree>)> {
+    let is_allowed_callee = |s: &str| -> Option<&'static str> {
+        match s.trim() {
+            "configure" => Some("configure"),
+            "extensions.configure" => Some("extensions"),
+            "project.extensions.configure" => Some("project"),
+            "project.configure" => Some("project"),
+            _ => None,
+        }
+    };
+    let extract_lambda = |n: Node<'tree>| -> Option<Node<'tree>> {
+        if n.kind() == "lambda_literal" {
+            Some(n)
+        } else if n.kind() == "annotated_lambda" {
+            first_child_by_kind(n, "lambda_literal").or(Some(n))
+        } else {
+            None
+        }
+    };
+
+    if node.kind() == "binary_expression" {
+        let left = node.child_by_field_name("left")?;
+        let right = node.child_by_field_name("right")?;
+        let lambda = extract_lambda(right)?;
+        let left_txt = node_text(left, source).trim();
+        let (callee_raw, rest) = left_txt.split_once('<')?;
+        let root_ident = is_allowed_callee(callee_raw)?;
+        if rest.contains("&&") || rest.contains("||") {
+            return None;
+        }
+        let between = source.get(left.end_byte()..right.start_byte()).unwrap_or("");
+        let combined = format!("{rest}{between}");
+        let type_arg = combined.rfind('>').map(|gt| combined[..gt].trim())?;
+        return is_agp_dsl_extension_type(type_arg).then_some((root_ident, lambda));
+    }
+
+    if node.kind() == "call_expression" {
+        let mut cursor = node.walk();
+        let children: Vec<Node<'tree>> = node
+            .named_children(&mut cursor)
+            .filter(|c| !is_extra_comment_node(*c))
+            .collect();
+        let lambda = children.iter().copied().find_map(extract_lambda)?;
+        let target = if children.first().is_some_and(|c| c.kind() == "call_expression") {
+            children[0]
+        } else {
+            node
+        };
+        let mut tcursor = target.walk();
+        let tchildren: Vec<Node<'tree>> = target
+            .named_children(&mut tcursor)
+            .filter(|c| !is_extra_comment_node(*c))
+            .collect();
+        let callee_node = tchildren.first().copied()?;
+        let callee_txt = node_text(callee_node, source).trim();
+        let root_ident = is_allowed_callee(callee_txt)?;
+
+        if let Some(targs) = tchildren.iter().copied().find(|c| c.kind() == "type_arguments") {
+            let raw_targs = node_text(targs, source)
+                .trim()
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))?;
+            return is_agp_dsl_extension_type(raw_targs).then_some((root_ident, lambda));
+        }
+
+        if let Some(vargs) = tchildren.iter().copied().find(|c| c.kind() == "value_arguments") {
+            let mut vc = vargs.walk();
+            let args: Vec<Node<'_>> = vargs
+                .named_children(&mut vc)
+                .filter(|c| !is_extra_comment_node(*c))
+                .collect();
+            if args.len() == 1 {
+                let raw_arg = node_text(args[0], source).trim();
+                let cls = raw_arg
+                    .strip_suffix("::class.java")
+                    .or_else(|| raw_arg.strip_suffix("::class"))
+                    .map(str::trim)?;
+                return is_agp_dsl_extension_type(cls).then_some((root_ident, lambda));
+            }
+        }
+    }
+    None
+}

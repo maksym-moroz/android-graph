@@ -1026,8 +1026,7 @@ val m = module {{ single(qualifier = named(KEY)) {{ T() }} }}
     assert_ne!(q1, q2, "changing Koin named(const) value must change hashed qualifier identity");
     assert!(q1.contains("sha256%3A") || q1.contains("sha256:"), "expected sha256 hashed qualifier key, got {q1}");
 
-    // Dagger @Named(KEY) must also resolve via QUAL_NAMED_CONST_PREFIX (currently known bug at
-    // crates/analysis/src/di/dagger.rs:1436-1441).
+    // Dagger @Named(KEY) must also resolve via typed DiNamedValue::Const (annotation_di/metadata.rs).
     let make_dagger = |secret: &str| {
         let settings = extract_one("settings.gradle.kts", b"rootProject.name = \"SecDigest\"\ninclude(\":app\")", ParserKind::GradleKts);
         let build = extract_one("app/build.gradle.kts", b"dependencies {}", ParserKind::GradleKts);
@@ -1054,8 +1053,8 @@ class T
     assert!(!serde_json::to_string(&dout2).unwrap().contains(s2));
     let dq1 = di_exposes_of(&dout1)[0].qualifier_key.clone();
     let dq2 = di_exposes_of(&dout2)[0].qualifier_key.clone();
-    assert_eq!(dq1, q1, "PRODUCTION BUG (crates/analysis/src/di/dagger.rs:1436-1441): Dagger @Named(const) must match Koin canonical sha256 qualifier identity");
-    assert_eq!(dq2, q2, "PRODUCTION BUG (crates/analysis/src/di/dagger.rs:1436-1441): Dagger @Named(const) must match Koin canonical sha256 qualifier identity");
+    assert_eq!(dq1, q1, "Dagger @Named(const) must match Koin canonical sha256 qualifier identity");
+    assert_eq!(dq2, q2, "Dagger @Named(const) must match Koin canonical sha256 qualifier identity");
     assert_ne!(dq1, dq2);
 }
 
@@ -2424,13 +2423,31 @@ fn deep_dagger_conditional_provides_does_not_overflow_stack() {
     mod_src.push_str("        Foo()\n}\n");
     let mod_ext = extract_one("app/src/main/kotlin/ModDagger.kt", mod_src.as_bytes(), ParserKind::Kotlin);
     let mod_di = mod_ext.facts.di.as_ref().unwrap();
+    let prov = mod_di
+        .bindings
+        .iter()
+        .find(|b| b.decl_signature.contains("provide"))
+        .expect("expected @Provides binding");
     assert!(
-        mod_di
-            .annotations
-            .iter()
-            .any(|a| a.name == "__di_meta:conditional_return"),
-        "expected __di_meta:conditional_return metadata extracted: {:?}",
-        mod_di.annotations
+        prov.is_conditional,
+        "expected typed DiRawBindingFact.is_conditional = true on conditional @Provides: {prov:?}"
+    );
+    let (_g_out, di_out) = resolve_gradle_and_di(&[
+        extract_one(
+            "settings.gradle.kts",
+            b"rootProject.name = \"Cond\"\ninclude(\":app\")",
+            ParserKind::GradleKts,
+        ),
+        extract_one("app/build.gradle.kts", b"dependencies {}", ParserKind::GradleKts),
+        mod_ext,
+    ]);
+    assert!(
+        di_out.nodes.iter().any(|n| {
+            n.kind() == "di_impl"
+                && n.knowledge() == Knowledge::Heuristic
+                && n.reason_code() == Some(ReasonCode::ConditionalBranch)
+        }),
+        "expected Phase B di_impl node with Heuristic / ConditionalBranch"
     );
 }
 
