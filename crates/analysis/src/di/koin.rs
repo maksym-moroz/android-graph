@@ -11,9 +11,9 @@ use crate::di::kotlin_ast::{
     property_name, split_value_arg,
 };
 use crate::di::types::{
-    META_CONDITIONAL_RETURN, META_DEFERRED_CALLABLE, META_EXPECT_MODULE_PKG,
-    META_FORWARDING_FACTORY, META_KOIN_ANDROID_EXT_IMPORT, META_KOIN_BINDING_PRIMARY_HEURISTIC,
-    META_KOIN_CUSTOM_DSL, META_KOIN_IMPL_EXPR_KIND, META_KOIN_SECONDARY_EXPOSURE_COUNT,
+    META_CONDITIONAL_RETURN, META_DEFERRED_CALLABLE,
+    META_FORWARDING_FACTORY, META_KOIN_BINDING_PRIMARY_HEURISTIC,
+    META_KOIN_CUSTOM_DSL, META_KOIN_IMPL_EXPR_KIND,
     META_KOIN_SERVICE_LOCATOR, META_PROPERTY_PROJECTION, META_SYNTAX_ERROR,
     QUAL_NAMED_CONST_PREFIX, QUAL_NAMED_DYNAMIC_PREFIX, QUAL_NAMED_ENUM_PREFIX,
     QUAL_NAMED_STR_PREFIX, QUAL_NAMED_TYPE_PREFIX, make_meta, node_span, node_text,
@@ -44,7 +44,6 @@ struct KoinFileCtx<'a> {
     has_koin_module_import: bool,
     explicit_android_context_import: bool,
     explicit_android_app_import: bool,
-    imported_extension_names: BTreeSet<String>,
     const_strings: BTreeSet<String>,
 }
 
@@ -67,17 +66,6 @@ impl<'a> KoinFileCtx<'a> {
         let explicit_android_app_import = imports
             .iter()
             .any(|i| !i.is_wildcard && i.path == "org.koin.android.ext.koin.androidApplication");
-        let mut imported_extension_names = BTreeSet::new();
-        for i in imports {
-            if !i.is_wildcard && !i.path.starts_with("org.koin.") {
-                let eff = i.alias.as_deref().unwrap_or_else(|| {
-                    i.path.rsplit('.').next().unwrap_or(i.path.as_str())
-                });
-                if eff.ends_with("Additions") || eff.ends_with("ModuleAdditions") || eff.contains("Module") {
-                    imported_extension_names.insert(eff.to_string());
-                }
-            }
-        }
         let const_set = const_strings.iter().map(|c| c.name.clone()).collect();
         Self {
             syntax,
@@ -87,7 +75,6 @@ impl<'a> KoinFileCtx<'a> {
             has_koin_module_import,
             explicit_android_context_import,
             explicit_android_app_import,
-            imported_extension_names,
             const_strings: const_set,
         }
     }
@@ -124,21 +111,6 @@ pub fn extract_koin(
         has_delegated_injection: false,
         has_compose_injection: false,
     };
-
-    if ctx.explicit_android_context_import || ctx.explicit_android_app_import {
-        let mut args = Vec::new();
-        if ctx.explicit_android_context_import {
-            args.push("androidContext".to_string());
-        }
-        if ctx.explicit_android_app_import {
-            args.push("androidApplication".to_string());
-        }
-        out.meta_annotations.push(make_meta(
-            META_KOIN_ANDROID_EXT_IMPORT,
-            args,
-            crate::di::types::point_span(1, 1),
-        ));
-    }
 
     let root = syntax.tree().root_node();
     // Lightweight scan for non-builder Kotlin consumer signals (`by inject<`, `koinInject<`, `getKoin().get`).
@@ -231,6 +203,27 @@ fn walk_koin_top(
             "function_declaration" => {
                 extract_koin_function(ctx, node, package_name, &owner_chain, out);
             }
+            "companion_object" => {
+                if let Some(body) = first_child_of_kind(node, "class_body") {
+                    let comp_name = node
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, ctx.source).trim().to_string())
+                        .unwrap_or_else(|| "Companion".to_string());
+                    owner_chain.push(comp_name);
+                    stack.push(KoinWork::PopOwner);
+                    let mut c = body.walk();
+                    let children: Vec<Node<'_>> = body.children(&mut c).collect();
+                    for ch in children.into_iter().rev() {
+                        let member = if ch.kind() == "class_member_declaration" {
+                            let mut mc = ch.walk();
+                            ch.children(&mut mc).find(|x| x.is_named()).unwrap_or(ch)
+                        } else {
+                            ch
+                        };
+                        stack.push(KoinWork::Node(member));
+                    }
+                }
+            }
             "object_declaration" | "class_declaration" => {
                 if let Some(name_node) = node.child_by_field_name("name")
                     && let Some(body) = first_child_of_kind(node, "class_body")
@@ -281,7 +274,6 @@ fn make_module_fact(
         installed_in: Vec::new(),
         replaces: Vec::new(),
         includes: Vec::new(),
-        invoked_extensions: Vec::new(),
         span,
     }
 }
@@ -304,11 +296,6 @@ fn extract_koin_property(
 
     // KMP `expect val x: Module` -> ExpectModuleRef (never an empty module!).
     if is_expect && declared_ty.as_deref().is_some_and(|t| ctx.is_module_type(t)) {
-        out.meta_annotations.push(make_meta(
-            META_EXPECT_MODULE_PKG,
-            vec![symbol.clone()],
-            span,
-        ));
         out.modules.push(make_module_fact(
             DiModuleKind::ExpectModuleRef,
             symbol,
@@ -363,11 +350,6 @@ fn extract_koin_function(
 
     // `expect fun x(): Module`
     if is_expect && ret.as_deref().is_some_and(|t| ctx.is_module_type(t)) {
-        out.meta_annotations.push(make_meta(
-            META_EXPECT_MODULE_PKG,
-            vec![symbol.clone()],
-            span,
-        ));
         out.modules.push(make_module_fact(
             DiModuleKind::ExpectModuleRef,
             symbol,
@@ -378,12 +360,18 @@ fn extract_koin_function(
     }
 
     // `fun Module.foo() { ... }`, `fun Module.foo() = ...`, `fun ScopeDSL.foo() = scopedOf(::Bar)` -> KoinModuleExtension.
-    let is_ext_recv = recv
+    let is_scope_dsl_ext = recv
         .as_deref()
-        .is_some_and(|t| ctx.is_module_type(t) || ctx.is_scope_dsl_type(t));
+        .is_some_and(|t| ctx.is_scope_dsl_type(t));
+    let is_ext_recv = recv.as_deref().is_some_and(|t| ctx.is_module_type(t)) || is_scope_dsl_ext;
     if is_ext_recv && ctx.is_likely_koin_file() {
         let Some(body) = first_child_of_kind(fn_node, "function_body") else {
             return;
+        };
+        let initial_scope = if is_scope_dsl_ext {
+            Some("__scope_dsl_inherited__")
+        } else {
+            None
         };
         let mut km = KoinModule::new(
             ctx,
@@ -396,7 +384,7 @@ fn extract_koin_function(
             out,
         );
         if let Some(block) = first_child_of_kind(body, "block") {
-            km.walk(block);
+            km.walk_with_scope(block, initial_scope.map(str::to_string));
         } else {
             let mut has_eq = false;
             let mut expr = None;
@@ -406,15 +394,16 @@ fn extract_koin_function(
                     has_eq = true;
                     continue;
                 }
-                if has_eq && ch.is_named() {
+                if has_eq && ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(ch) {
                     expr = Some(ch);
                     break;
                 }
             }
             if let Some(rhs) = expr {
                 let mut work = Vec::new();
-                km.parse_chain(rhs, None, &mut work);
-                let mut scope_stack: Vec<Option<String>> = vec![None];
+                km.parse_chain(rhs, initial_scope, &mut work);
+                let mut scope_stack: Vec<Option<String>> =
+                    vec![initial_scope.map(str::to_string)];
                 while let Some(item) = work.pop() {
                     match item {
                         KoinBodyWork::ExitScope => {
@@ -426,7 +415,10 @@ fn extract_koin_function(
                             let mut cc = container.walk();
                             let children: Vec<Node<'_>> = container.children(&mut cc).collect();
                             for ch in children.into_iter().rev() {
-                                if !ch.is_named() || ch.kind() == "lambda_parameters" {
+                                if !ch.is_named()
+                                    || ch.kind() == "lambda_parameters"
+                                    || crate::di::kotlin_ast::is_kotlin_comment(ch)
+                                {
                                     continue;
                                 }
                                 let stmt = if ch.kind() == "statement" {
@@ -438,7 +430,10 @@ fn extract_koin_function(
                             }
                         }
                         KoinBodyWork::Stmt(stmt) => {
-                            let cur_scope = scope_stack.last().and_then(|s| s.as_deref()).map(str::to_string);
+                            let cur_scope = scope_stack
+                                .last()
+                                .and_then(|s| s.as_deref())
+                                .map(str::to_string);
                             km.parse_chain(stmt, cur_scope.as_deref(), &mut work);
                         }
                     }
@@ -447,32 +442,59 @@ fn extract_koin_function(
         }
         let module_fact = km.module;
         if !module_fact.includes.is_empty()
-            || !module_fact.invoked_extensions.is_empty()
             || out
                 .bindings
                 .iter()
                 .any(|b| b.owner_symbol.as_deref() == Some(&symbol))
+            || out
+                .custom_calls
+                .iter()
+                .any(|c| c.owner_module_symbol == symbol)
         {
             out.modules.push(module_fact);
         }
         return;
     }
 
-    // `fun foo(): Module = module { ... }` or `fun foo() = module { ... }`.
+    // `fun foo(): Module = module { ... }`, `fun foo() = module { ... }`, or `fun foo(): Module { return module { ... } }`.
     if let Some(body) = first_child_of_kind(fn_node, "function_body") {
-        let mut has_eq = false;
-        let mut expr = None;
-        let mut c = body.walk();
-        for ch in body.children(&mut c) {
-            if ch.kind() == "=" {
-                has_eq = true;
-                continue;
+        let expr = if let Some(block) = first_child_of_kind(body, "block") {
+            let stmts_container = first_child_of_kind(block, "statements").unwrap_or(block);
+            let mut c = stmts_container.walk();
+            stmts_container.children(&mut c).find_map(|ch| {
+                if !ch.is_named() || crate::di::kotlin_ast::is_kotlin_comment(ch) {
+                    return None;
+                }
+                let stmt = if ch.kind() == "statement" {
+                    let mut sc = ch.walk();
+                    ch.children(&mut sc)
+                        .find(|x| x.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(*x))
+                        .unwrap_or(ch)
+                } else {
+                    ch
+                };
+                if matches!(stmt.kind(), "jump_expression" | "return_expression") {
+                    first_child_of_kind(stmt, "call_expression")
+                } else {
+                    None
+                }
+            })
+        } else {
+            let mut has_eq = false;
+            let mut found = None;
+            let mut c = body.walk();
+            for ch in body.children(&mut c) {
+                if ch.kind() == "=" {
+                    has_eq = true;
+                    continue;
+                }
+                if has_eq && ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(ch) {
+                    found = Some(ch);
+                    break;
+                }
             }
-            if has_eq && ch.is_named() {
-                expr = Some(ch);
-                break;
-            }
-        }
+            found
+        };
         if let Some(init) = expr
             && let Some(lambda_node) = match_koin_module_call(init, ctx)
         {
@@ -577,11 +599,19 @@ impl<'a, 'src> KoinModule<'a, 'src> {
     }
 
     fn walk<'tree>(&mut self, root_container: Node<'tree>) {
+        self.walk_with_scope(root_container, None);
+    }
+
+    fn walk_with_scope<'tree>(
+        &mut self,
+        root_container: Node<'tree>,
+        initial_scope: Option<String>,
+    ) {
         // Single LIFO work stack + scope stack preserves exact DFS `source_order` across nested
         // `scope<S> { ... }` bodies without cloning scope strings per sibling statement.
         let mut scope_stack: Vec<Option<String>> = Vec::new();
         let mut work: Vec<KoinBodyWork<'tree>> =
-            vec![KoinBodyWork::EnterContainer(root_container, None)];
+            vec![KoinBodyWork::EnterContainer(root_container, initial_scope)];
         while let Some(item) = work.pop() {
             match item {
                 KoinBodyWork::ExitScope => {
@@ -681,14 +711,21 @@ impl<'a, 'src> KoinModule<'a, 'src> {
                         continue;
                     }
                     "withOptions" => {
-                        if let Some(lambda) = first_child_of_kind(cur, "annotated_lambda")
+                        let lambda_opt = first_child_of_kind(cur, "annotated_lambda")
                             .and_then(|al| first_child_of_kind(al, "lambda_literal"))
-                        {
+                            .or_else(|| {
+                                first_child_of_kind(cur, "value_arguments").and_then(|va| {
+                                    find_first_lambda_literal(va)
+                                })
+                            });
+                        if let Some(lambda) = lambda_opt {
                             let unsupported_opts =
                                 parse_with_options_lambda(self.file, lambda, &mut options);
                             for (label, opt_span) in unsupported_opts {
                                 self.emit_custom_dsl_at_span(opt_span, &label, current_scope);
                             }
+                        } else {
+                            self.emit_custom_dsl(cur, "withOptions", None, current_scope);
                         }
                         cur = receiver;
                         continue;
@@ -855,14 +892,37 @@ impl<'a, 'src> KoinModule<'a, 'src> {
             "viewModelOf" => (Lifetime::Transient, true),
             "workerOf" => (Lifetime::Transient, true),
             _ => {
-                if is_possible_extension_call(callee_name, self.file) {
-                    self.module.invoked_extensions.push(callee_name.to_string());
-                } else if !is_ignored_koin_stmt_helper(callee_name) {
+                if !is_ignored_koin_stmt_helper(callee_name) {
                     let span = node_span(self.file.syntax, cur);
+                    let mut raw_qualifier = options.qualifier.clone();
+                    let mut declared_override_raw = options.declared_override;
+                    if let Some(vargs) = d.value_args_node {
+                        if raw_qualifier.is_none() {
+                            raw_qualifier = extract_koin_qualifier_from_vargs(self.file, vargs);
+                        }
+                        if declared_override_raw.is_none() {
+                            declared_override_raw =
+                                extract_override_from_vargs(self.file.syntax, vargs, source).0;
+                        }
+                    }
+                    let req_start = self.out.requests.len();
+                    let req_owner_key = format!(
+                        "{}#custom_call#{}",
+                        self.module.symbol, self.order
+                    );
+                    if let Some(lam) = d.lambda_literal {
+                        self.extract_requests(lam, &req_owner_key, callee_name);
+                    }
+                    let requests = self.out.requests.split_off(req_start);
                     self.out.custom_calls.push(DiRawCustomCall {
                         owner_module_symbol: self.module.symbol.clone(),
                         callee: callee_name.to_string(),
                         type_arg: d.type_arg.clone(),
+                        type_args: d.type_args.clone(),
+                        secondary_types: options.secondary_types,
+                        raw_qualifier,
+                        declared_override_raw,
+                        requests,
                         koin_scope_raw: current_scope.map(str::to_string),
                         source_order: self.order,
                         span,
@@ -1015,7 +1075,6 @@ impl<'a, 'src> KoinModule<'a, 'src> {
             raw_qualifier: options.qualifier.clone(),
             span,
         }];
-        let secondary_count = options.secondary_types.len();
         for sec in options.secondary_types {
             exposures.push(DiRawExposureFact {
                 declared_type: sec,
@@ -1023,13 +1082,6 @@ impl<'a, 'src> KoinModule<'a, 'src> {
                 raw_qualifier: options.qualifier.clone(),
                 span,
             });
-        }
-        if secondary_count > 0 {
-            self.out.meta_annotations.push(make_meta(
-                META_KOIN_SECONDARY_EXPOSURE_COUNT,
-                vec![reg_key, secondary_count.to_string()],
-                span,
-            ));
         }
 
         self.out.bindings.push(DiRawBindingFact {
@@ -1332,6 +1384,7 @@ impl<'a, 'src> KoinModule<'a, 'src> {
 struct DecomposedCall<'a> {
     callee_name: String,
     type_arg: Option<String>,
+    type_args: Vec<String>,
     value_args_node: Option<Node<'a>>,
     lambda_literal: Option<Node<'a>>,
 }
@@ -1347,8 +1400,11 @@ fn decompose_koin_call<'a>(call_node: Node<'a>, source: &str) -> Option<Decompos
     if first.kind() == "call_expression" {
         let inner_callee = first.named_child(0)?;
         let callee_name = node_text(inner_callee, source).trim().to_string();
-        let type_arg = extract_type_arg_first(first, source)
-            .or_else(|| extract_type_arg_first(call_node, source));
+        let mut type_args = extract_type_args_all(first, source);
+        if type_args.is_empty() {
+            type_args = extract_type_args_all(call_node, source);
+        }
+        let type_arg = type_args.first().cloned();
         let value_args_node = first_child_of_kind(first, "value_arguments")
             .or_else(|| first_child_of_kind(call_node, "value_arguments"));
         let lambda_literal = outer_lambda.or_else(|| {
@@ -1358,17 +1414,20 @@ fn decompose_koin_call<'a>(call_node: Node<'a>, source: &str) -> Option<Decompos
         return Some(DecomposedCall {
             callee_name,
             type_arg,
+            type_args,
             value_args_node,
             lambda_literal,
         });
     }
 
     let callee_name = node_text(first, source).trim().to_string();
-    let type_arg = extract_type_arg_first(call_node, source);
+    let type_args = extract_type_args_all(call_node, source);
+    let type_arg = type_args.first().cloned();
     let value_args_node = first_child_of_kind(call_node, "value_arguments");
     Some(DecomposedCall {
         callee_name,
         type_arg,
+        type_args,
         value_args_node,
         lambda_literal: outer_lambda,
     })
@@ -1402,14 +1461,37 @@ fn decompose_generic_lambda_binary<'a>(
     }
     let between = source.get(left.end_byte()..right.start_byte()).unwrap_or("");
     let combined = format!("{rest}{between}");
-    let type_arg = combined
+    let raw_targs = combined
         .rfind('>')
-        .map(|gt| clean_type_text(&combined[..gt]))
-        .filter(|t| !t.is_empty())?;
+        .map(|gt| &combined[..gt])
+        .filter(|t| !t.trim().is_empty())?;
+    let mut type_args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in raw_targs.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let seg = clean_type_text(&raw_targs[start..i]);
+                if !seg.is_empty() {
+                    type_args.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last_seg = clean_type_text(&raw_targs[start..]);
+    if !last_seg.is_empty() {
+        type_args.push(last_seg);
+    }
+    let type_arg = type_args.first().cloned()?;
 
     Some(DecomposedCall {
         callee_name: callee_name.to_string(),
         type_arg: Some(type_arg),
+        type_args,
         value_args_node,
         lambda_literal,
     })
@@ -1447,22 +1529,11 @@ fn is_ignored_koin_stmt_helper(callee_name: &str) -> bool {
     )
 }
 
-fn is_possible_extension_call(callee_name: &str, ctx: &KoinFileCtx<'_>) -> bool {
-    if ctx.imported_extension_names.contains(callee_name) {
-        return true;
-    }
-    // Reject standard Kotlin/Koin helper statements that are NOT Module extensions.
-    if is_ignored_koin_stmt_helper(callee_name) {
-        return false;
-    }
-    callee_name.ends_with("ModuleAdditions") || callee_name.ends_with("DiModuleAdditions")
-}
-
 fn split_infix<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, String, Node<'a>)> {
     let mut named = Vec::new();
     let mut c = node.walk();
     for ch in node.children(&mut c) {
-        if ch.is_named() {
+        if ch.is_named() && !crate::di::kotlin_ast::is_kotlin_comment(ch) {
             named.push(ch);
         }
     }
@@ -1541,7 +1612,7 @@ fn parse_with_options_lambda(
                         }
                     }
                 }
-                "named" | "qualifier" => {
+                "named" | "qualifier" | "TypeQualifier" | "StringQualifier" => {
                     options.qualifier = Some(parse_qualifier_call_expr(ctx, stmt));
                 }
                 "override" => {
@@ -1561,7 +1632,20 @@ fn parse_with_options_lambda(
                 let lhs = lhs.trim();
                 let rhs = rhs.trim();
                 if lhs == "qualifier" {
-                    options.qualifier = Some(parse_raw_qualifier_text(ctx, rhs));
+                    if rhs == "null" {
+                        options.qualifier = None;
+                    } else {
+                        options.qualifier = Some(parse_raw_qualifier_text(ctx, rhs));
+                    }
+                } else if lhs == "secondaryTypes" {
+                    let (parsed, has_unsupported) = parse_kclass_list_arg_checked(rhs);
+                    options.secondary_types.extend(parsed);
+                    if has_unsupported {
+                        unsupported.push((
+                            "secondary_types_unsupported_operand".to_string(),
+                            node_span(ctx.syntax, stmt),
+                        ));
+                    }
                 } else if lhs == "override" {
                     if rhs == "true" {
                         options.declared_override = Some(true);
@@ -1581,19 +1665,35 @@ fn parse_with_options_lambda(
 }
 
 fn extract_type_arg_first(call_node: Node<'_>, source: &str) -> Option<String> {
-    let targs = first_child_of_kind(call_node, "type_arguments")?;
-    let tp = first_child_of_kind(targs, "type_projection")?;
-    Some(clean_type_text(node_text(tp, source)))
+    extract_type_args_all(call_node, source).into_iter().next()
+}
+
+fn extract_type_args_all(call_node: Node<'_>, source: &str) -> Vec<String> {
+    let Some(targs) = first_child_of_kind(call_node, "type_arguments") else {
+        return Vec::new();
+    };
+    children_of_kind(targs, "type_projection")
+        .into_iter()
+        .map(|tp| clean_type_text(node_text(tp, source)))
+        .collect()
 }
 
 fn extract_callable_ref_from_vargs(vargs: Node<'_>, source: &str) -> Option<String> {
     let first = children_of_kind(vargs, "value_argument").into_iter().next()?;
-    let txt = node_text(first, source).trim();
-    if let Some((_, rhs)) = txt.split_once("::") {
-        let name = rhs.trim().trim_end_matches(',').trim();
-        if !name.is_empty() {
-            return Some(name.to_string());
+    let txt = node_text(first, source).trim().trim_end_matches(',').trim();
+    if let Some((lhs, rhs)) = txt.split_once("::") {
+        let lhs = lhs.trim();
+        let name = rhs.trim();
+        if name.is_empty() {
+            return None;
         }
+        if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+            return Some("<unresolved>".to_string());
+        }
+        if !lhs.is_empty() && lhs.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            return Some(format!("{lhs}.{name}"));
+        }
+        return Some(name.to_string());
     }
     None
 }
@@ -1626,7 +1726,11 @@ fn extract_koin_qualifier_from_vargs(ctx: &KoinFileCtx<'_>, vargs: Node<'_>) -> 
             if name == "qualifier"
                 && let Some(expr) = expr_opt
             {
-                return Some(parse_raw_qualifier_text(ctx, node_text(expr, source).trim()));
+                let raw = node_text(expr, source).trim();
+                if raw == "null" {
+                    return None;
+                }
+                return Some(parse_raw_qualifier_text(ctx, raw));
             }
             continue;
         }
@@ -1645,7 +1749,7 @@ fn extract_koin_qualifier_from_vargs(ctx: &KoinFileCtx<'_>, vargs: Node<'_>) -> 
                 }
             }
             let raw = node_text(expr, source).trim();
-            if matches!(raw, "true" | "false")
+            if matches!(raw, "true" | "false" | "null")
                 || expr.kind() == "lambda_literal"
                 || expr.kind() == "annotated_lambda"
                 || expr.kind() == "callable_reference"
@@ -1691,6 +1795,7 @@ fn parse_raw_qualifier_text(ctx: &KoinFileCtx<'_>, raw: &str) -> String {
         .strip_prefix("named(")
         .or_else(|| trimmed.strip_prefix("qualifier("))
         .or_else(|| trimmed.strip_prefix("StringQualifier("))
+        .or_else(|| trimmed.strip_prefix("TypeQualifier("))
         .and_then(|s| s.strip_suffix(')'))
     {
         let val = inner.trim();
@@ -1701,6 +1806,7 @@ fn parse_raw_qualifier_text(ctx: &KoinFileCtx<'_>, raw: &str) -> String {
     }
     if let Some(inner) = trimmed
         .strip_prefix("named<")
+        .or_else(|| trimmed.strip_prefix("qualifier<"))
         .and_then(|s| s.strip_suffix(">()"))
     {
         return format!("{QUAL_NAMED_TYPE_PREFIX}{}", inner.trim());
@@ -1728,8 +1834,12 @@ fn parse_qualifier_value_token(ctx: &KoinFileCtx<'_>, val: &str) -> String {
     // Simple uppercase identifier is likely a cross-file `const val` (resolved in Phase B).
     if val
         .chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && !val.is_empty()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && val
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && val.chars().any(|c| c.is_ascii_uppercase())
     {
         return format!("{QUAL_NAMED_CONST_PREFIX}{val}");
     }
@@ -1772,7 +1882,12 @@ fn decompose_binary_lookup(
         .and_then(|s| s.strip_suffix(')'))
         .map(str::trim)
         .unwrap_or("");
-    let raw_qual = if inner_arg.is_empty() || matches!(inner_arg, "true" | "false") {
+    let inner_arg = inner_arg
+        .strip_prefix("qualifier")
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
+        .map(str::trim)
+        .unwrap_or(inner_arg);
+    let raw_qual = if inner_arg.is_empty() || matches!(inner_arg, "true" | "false" | "null") {
         None
     } else {
         Some(parse_raw_qualifier_text(ctx, inner_arg))

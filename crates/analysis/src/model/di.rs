@@ -371,7 +371,6 @@ pub struct DiRawModuleFact {
     pub installed_in: Vec<String>,
     pub replaces: Vec<String>,
     pub includes: Vec<String>,
-    pub invoked_extensions: Vec<String>,
     pub span: Span,
 }
 
@@ -436,6 +435,16 @@ pub struct DiRawCustomCall {
     pub owner_module_symbol: String,
     pub callee: String,
     pub type_arg: Option<String>,
+    #[serde(default)]
+    pub type_args: Vec<String>,
+    #[serde(default)]
+    pub secondary_types: Vec<String>,
+    #[serde(default)]
+    pub raw_qualifier: Option<String>,
+    #[serde(default)]
+    pub declared_override_raw: Option<bool>,
+    #[serde(default)]
+    pub requests: Vec<DiRawRequestFact>,
     pub koin_scope_raw: Option<String>,
     pub source_order: u32,
     pub span: Span,

@@ -130,7 +130,9 @@ impl QueryEngine {
                         continue;
                     }
                     if !req.include_tests
-                        && comp_kind.as_deref().is_some_and(is_test_component_kind)
+                        && comp_kind
+                            .as_deref()
+                            .is_some_and(|k| is_test_component_kind(k) || k == "non_runtime")
                     {
                         continue;
                     }

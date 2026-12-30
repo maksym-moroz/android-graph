@@ -34,17 +34,12 @@ pub const META_BINDING_HEURISTIC_TYPE: &str = "__di_meta:binding_heuristic_type"
 pub const META_BINDING_UNRESOLVED_ANN: &str = "__di_meta:binding_unresolved_ann";
 pub const META_BINDING_TYPE_PARAMS: &str = "__di_meta:binding_type_params";
 pub const META_OWNER_TYPE_PARAMS: &str = "__di_meta:owner_type_params";
-pub const META_EXPECT_MODULE_PKG: &str = "__di_meta:expect_module_pkg";
 pub const META_MODULE_TEST_INSTALL_IN: &str = "__di_meta:module_test_install_in";
 pub const META_JAVA_BINDING_SIGNAL: &str = "__di_meta:java_binding_signal";
 pub const META_JAVA_CONSUMER_SIGNAL: &str = "__di_meta:java_consumer_signal";
-pub const META_KOIN_ANDROID_EXT_IMPORT: &str = "__di_meta:koin_android_ext_import";
 pub const META_KOIN_BINDING_PRIMARY_HEURISTIC: &str = "__di_meta:koin_primary_heuristic";
-pub const META_KOIN_SECONDARY_EXPOSURE_COUNT: &str = "__di_meta:koin_secondary_exposures";
-pub const META_DAGGER_BINDING_QUALIFIER_RAW: &str = "__di_meta:dagger_binding_qualifier";
 pub const META_DAGGER_BINDING_ALIAS_QUALIFIER_RAW: &str = "__di_meta:dagger_alias_qualifier";
 pub const META_DAGGER_PROVIDES_BODY_RETURN: &str = "__di_meta:dagger_provides_body_return";
-pub const META_DAGGER_REQUEST_WRAPPER: &str = "__di_meta:dagger_request_wrapper";
 pub const META_KOIN_IMPL_EXPR_KIND: &str = "__di_meta:koin_impl_expr_kind";
 
 /// Tagged qualifier encodings stored in `DiRawExposureFact.raw_qualifier` / `DiRawRequestFact.raw_qualifier`.

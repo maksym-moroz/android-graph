@@ -211,8 +211,14 @@ pub fn parse_annotation_node(
         .map(|u| node_text(u, source).trim().trim_end_matches(':').to_string());
     let span = node_span(syntax, ann);
 
-    // Handle multi-annotation syntax `@[Foo Bar(x)]`.
-    let inner_trimmed = raw.trim_start_matches('@').trim();
+    // Handle multi-annotation syntax `@[Foo Bar(x)]` and `@get:[Foo Bar(x)]`.
+    let mut inner_trimmed = raw.trim_start_matches('@').trim();
+    if let Some(ref target) = use_site_target
+        && let Some(after_target) = inner_trimmed.strip_prefix(target.as_str())
+    {
+        let after_colon = after_target.trim_start().strip_prefix(':').unwrap_or(after_target);
+        inner_trimmed = after_colon.trim_start();
+    }
     if inner_trimmed.starts_with('[') && inner_trimmed.ends_with(']') {
         let mut out = Vec::new();
         let mut cursor = ann.walk();
@@ -517,7 +523,7 @@ pub fn parse_simple_string_arg(raw: &str) -> Option<String> {
                 escaped = true;
                 continue;
             }
-            if ch == '$' {
+            if ch == '$' || ch == '"' {
                 return None;
             }
         }
@@ -539,7 +545,7 @@ pub fn split_value_arg<'a>(va: Node<'a>, source: &'a str) -> (Option<&'a str>, O
             saw_eq = true;
             continue;
         }
-        if !ch.is_named() {
+        if !ch.is_named() || is_kotlin_comment(ch) {
             continue;
         }
         if !saw_eq && name.is_none() && ch.kind() == "identifier" {
@@ -555,7 +561,9 @@ pub fn split_value_arg<'a>(va: Node<'a>, source: &'a str) -> (Option<&'a str>, O
     if saw_eq {
         (name, expr)
     } else {
-        (None, va.named_child(0))
+        let mut c = va.walk();
+        let first = va.children(&mut c).find(|ch| ch.is_named() && !is_kotlin_comment(*ch));
+        (None, first)
     }
 }
 
@@ -713,7 +721,7 @@ pub fn property_initializer(prop_node: Node<'_>) -> Option<Node<'_>> {
             seen_eq = true;
             continue;
         }
-        if seen_eq && child.is_named() {
+        if seen_eq && child.is_named() && !is_kotlin_comment(child) {
             return Some(child);
         }
     }
@@ -899,7 +907,7 @@ pub fn extract_file_declarations(
                                 saw_eq = true;
                                 continue;
                             }
-                            if saw_eq && ch.is_named() {
+                            if saw_eq && ch.is_named() && !is_kotlin_comment(ch) {
                                 target_node = Some(ch);
                                 break;
                             }

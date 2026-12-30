@@ -48,6 +48,7 @@ pub enum ComponentKind {
     ScreenshotTest,
     Lint,
     BaselineProfile,
+    NonRuntime,
     Unknown,
 }
 
@@ -61,6 +62,7 @@ impl ComponentKind {
             Self::ScreenshotTest => "screenshot_test",
             Self::Lint => "lint",
             Self::BaselineProfile => "baseline_profile",
+            Self::NonRuntime => "non_runtime",
             Self::Unknown => "unknown",
         }
     }
@@ -82,6 +84,7 @@ pub enum DepRole {
     AndroidTestUtil,
     KtlintRuleset,
     DetektPlugins,
+    NonRuntime,
     Unknown,
 }
 
@@ -101,6 +104,7 @@ impl DepRole {
             Self::AndroidTestUtil => "android_test_util",
             Self::KtlintRuleset => "ktlint_ruleset",
             Self::DetektPlugins => "detekt_plugins",
+            Self::NonRuntime => "non_runtime",
             Self::Unknown => "unknown",
         }
     }
@@ -321,7 +325,6 @@ pub struct GradleCatalogDeclSite {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GradleCustomSettingsCall {
-    pub block_name: Option<String>,
     pub call_name: String,
     pub string_args: Vec<String>,
     pub has_dynamic_arg: bool,
@@ -368,6 +371,10 @@ pub struct GradleDependencySite {
     pub modifiers: Vec<ModifierKind>,
     pub guards: Vec<Guard>,
     pub span: Span,
+    #[serde(default)]
+    pub is_unverified_config_callee: bool,
+    #[serde(default)]
+    pub has_project_ref_arg: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

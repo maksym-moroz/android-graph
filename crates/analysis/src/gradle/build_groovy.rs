@@ -12,6 +12,7 @@ use crate::gradle::ast_util::{
     MAX_CONDITIONAL_DEPTH, StringExpr, call_header_has_error,
     enclosing_has_error, extract_room_schema_dir_from_raw, is_extra_comment_node,
     is_valid_gradle_configuration_name, is_valid_gradle_plugin_id, is_valid_gradle_project_path,
+    is_valid_gradle_source_set_name,
     kotlin_assignment_is_plain_eq, make_guard, node_has_error, node_span, node_text, parse_validated_external_coord,
     semantic_named_children, strict_ident_chain,
 };
@@ -48,7 +49,6 @@ pub fn extract_build_groovy(
             has_constraints_project_ref: false,
             has_cross_project_block: false,
         },
-        local_configs: BTreeMap::new(),
         diagnostics: Vec::new(),
         diag_ord: 0,
     };
@@ -72,7 +72,6 @@ struct GroovyBuildExtractor<'a> {
     parsed: &'a ParsedSyntax,
     line_index: &'a LineIndex,
     facts: GradleBuildFileFacts,
-    local_configs: BTreeMap<String, Option<String>>,
     diagnostics: Vec<Diagnostic>,
     diag_ord: usize,
 }
@@ -346,12 +345,15 @@ impl<'a> GroovyBuildExtractor<'a> {
             }
             "android" => {
                 if let Some(cl) = closure_opt {
-                    self.walk_android_block(cl, guards, has_err);
+                    self.walk_android_block(cl, guards, header_err);
                 }
             }
             "baselineProfile" => {
                 if let Some(first) = args.first() {
-                    self.record_baseline_profile_relation(*first, guards, span, has_err);
+                    self.record_baseline_profile_relation(*first, None, guards, span, has_err);
+                }
+                if let Some(cl) = closure_opt {
+                    self.walk_baseline_profile_block(cl, guards, header_err);
                 }
             }
             _ => {}
@@ -622,7 +624,7 @@ impl<'a> GroovyBuildExtractor<'a> {
         }
         if raw_name == "baselineProfile" {
             for arg in args {
-                self.record_baseline_profile_relation(arg, guards, span, has_err);
+                self.record_baseline_profile_relation(arg, None, guards, span, has_err);
             }
             return;
         }
@@ -662,7 +664,7 @@ impl<'a> GroovyBuildExtractor<'a> {
                 return;
             }
             if cfg == "baselineProfile" {
-                self.record_baseline_profile_relation(args[1], guards, span, has_err);
+                self.record_baseline_profile_relation(args[1], None, guards, span, has_err);
                 return;
             }
             let modifiers = closure_opt
@@ -688,6 +690,8 @@ impl<'a> GroovyBuildExtractor<'a> {
                 modifiers,
                 guards: guards.to_vec(),
                 span,
+                is_unverified_config_callee: false,
+                has_project_ref_arg: false,
             });
             return;
         }
@@ -703,10 +707,13 @@ impl<'a> GroovyBuildExtractor<'a> {
             }
             return;
         }
-        if !is_known_config_callee(&raw_name, &self.local_configs) {
-            if args.iter().any(|a| groovy_block_has_project_ref(*a, self.source))
-                || closure_opt.is_some_and(|cl| groovy_block_has_project_ref(cl, self.source))
-            {
+        let is_unverified_config_callee = !is_known_config_callee(&raw_name, &BTreeMap::new());
+        let has_project_ref_arg = args
+            .iter()
+            .any(|a| groovy_block_has_project_ref(*a, self.source))
+            || closure_opt.is_some_and(|cl| groovy_block_has_project_ref(cl, self.source));
+        if is_unverified_config_callee && args.is_empty() {
+            if has_project_ref_arg {
                 self.emit_diag(
                     ReasonCode::UnsupportedDsl,
                     DiagnosticSeverity::Warning,
@@ -742,13 +749,198 @@ impl<'a> GroovyBuildExtractor<'a> {
                 modifiers: modifiers.clone(),
                 guards: guards.to_vec(),
                 span,
+                is_unverified_config_callee,
+                has_project_ref_arg,
             });
+        }
+    }
+
+    fn walk_baseline_profile_block(
+        &mut self,
+        root_container: Node<'_>,
+        initial_guards: &[Guard],
+        initial_err: bool,
+    ) {
+        enum BpWork<'tree> {
+            PopGuard,
+            PushGuard(Guard),
+            Block { node: Node<'tree>, owner_err: bool },
+            Variants { node: Node<'tree>, owner_err: bool },
+            Variant { node: Node<'tree>, qualifier: Option<String>, owner_err: bool },
+        }
+
+        let mut guards = initial_guards.to_vec();
+        let mut stack = vec![BpWork::Block {
+            node: root_container,
+            owner_err: initial_err,
+        }];
+
+        while let Some(item) = stack.pop() {
+            match item {
+                BpWork::PopGuard => {
+                    guards.pop();
+                }
+                BpWork::PushGuard(g) => {
+                    guards.push(g);
+                }
+                BpWork::Block { node, owner_err } => {
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'_>> = node
+                        .children(&mut cursor)
+                        .filter(|c| c.is_named())
+                        .collect();
+                    for child in children.into_iter().rev() {
+                        match child.kind() {
+                            "if_statement" => {
+                                let branches = self.if_branches(child, &guards, owner_err);
+                                for (branch_node, guard, branch_err) in branches.into_iter().rev() {
+                                    stack.push(BpWork::PopGuard);
+                                    stack.push(BpWork::Block {
+                                        node: branch_node,
+                                        owner_err: branch_err,
+                                    });
+                                    stack.push(BpWork::PushGuard(guard));
+                                }
+                            }
+                            "command_chain" | "method_invocation" => {
+                                let (recv_opt, name, args, cl) =
+                                    decompose_groovy_call_with_receiver(child, self.source);
+                                let has_err = owner_err || enclosing_has_error(child, self.parsed);
+                                let span = node_span(child, self.line_index);
+                                if recv_opt.is_none() && name == "variants" {
+                                    if let Some(body) = cl {
+                                        stack.push(BpWork::Variants { node: body, owner_err: has_err });
+                                    }
+                                } else if recv_opt.as_deref() == Some("variants")
+                                    && matches!(name.as_str(), "create" | "named" | "register")
+                                {
+                                    let qualifier = args.first().and_then(|arg| {
+                                        match groovy_string_literal(*arg, self.source) {
+                                            StringExpr::Literal(s) if is_valid_gradle_source_set_name(&s) => Some(s),
+                                            _ => None,
+                                        }
+                                    });
+                                    if let Some(body) = cl {
+                                        let q_err = has_err || qualifier.is_none();
+                                        stack.push(BpWork::Variant {
+                                            node: body,
+                                            qualifier,
+                                            owner_err: q_err,
+                                        });
+                                    }
+                                } else if recv_opt.is_none()
+                                    && name == "from"
+                                    && let Some(first) = args.first()
+                                {
+                                    self.record_baseline_profile_relation(
+                                        *first,
+                                        None,
+                                        &guards,
+                                        span,
+                                        has_err,
+                                    );
+                                }
+                            }
+                            "expression_statement" | "block" | "closure" => {
+                                stack.push(BpWork::Block { node: child, owner_err });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                BpWork::Variants { node, owner_err } => {
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'_>> = node
+                        .children(&mut cursor)
+                        .filter(|c| c.is_named())
+                        .collect();
+                    for child in children.into_iter().rev() {
+                        match child.kind() {
+                            "if_statement" => {
+                                let branches = self.if_branches(child, &guards, owner_err);
+                                for (branch_node, guard, branch_err) in branches.into_iter().rev() {
+                                    stack.push(BpWork::PopGuard);
+                                    stack.push(BpWork::Variants {
+                                        node: branch_node,
+                                        owner_err: branch_err,
+                                    });
+                                    stack.push(BpWork::PushGuard(guard));
+                                }
+                            }
+                            "command_chain" | "method_invocation" => {
+                                let (recv_opt, name, args, cl) =
+                                    decompose_groovy_call_with_receiver(child, self.source);
+                                let has_err = owner_err || enclosing_has_error(child, self.parsed);
+                                if recv_opt.is_none()
+                                    && matches!(name.as_str(), "create" | "named" | "register")
+                                    && let Some(body) = cl
+                                {
+                                    let qualifier = args.first().and_then(|arg| {
+                                        match groovy_string_literal(*arg, self.source) {
+                                            StringExpr::Literal(s) if is_valid_gradle_source_set_name(&s) => Some(s),
+                                            _ => None,
+                                        }
+                                    });
+                                    let q_err = has_err || qualifier.is_none();
+                                    stack.push(BpWork::Variant {
+                                        node: body,
+                                        qualifier,
+                                        owner_err: q_err,
+                                    });
+                                }
+                            }
+                            "expression_statement" | "block" | "closure" => {
+                                stack.push(BpWork::Variants { node: child, owner_err });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                BpWork::Variant { node, qualifier, owner_err } => {
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'_>> = node
+                        .children(&mut cursor)
+                        .filter(|c| c.is_named())
+                        .collect();
+                    for child in children.into_iter().rev() {
+                        match child.kind() {
+                            "command_chain" | "method_invocation" => {
+                                let (recv_opt, name, args, _) =
+                                    decompose_groovy_call_with_receiver(child, self.source);
+                                if recv_opt.is_none()
+                                    && name == "from"
+                                    && let Some(first) = args.first()
+                                {
+                                    let span = node_span(child, self.line_index);
+                                    let has_err = owner_err || enclosing_has_error(child, self.parsed);
+                                    self.record_baseline_profile_relation(
+                                        *first,
+                                        qualifier.as_deref(),
+                                        &guards,
+                                        span,
+                                        has_err,
+                                    );
+                                }
+                            }
+                            "expression_statement" | "block" | "closure" => {
+                                stack.push(BpWork::Variant {
+                                    node: child,
+                                    qualifier: qualifier.clone(),
+                                    owner_err,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn record_baseline_profile_relation(
         &mut self,
         expr: Node<'_>,
+        qualifier: Option<&str>,
         guards: &[Guard],
         span: Span,
         has_err: bool,
@@ -770,7 +962,7 @@ impl<'a> GroovyBuildExtractor<'a> {
             kind: ProjectRelationKind::ProfileProducer,
             target_expr,
             target_path,
-            qualifier: None,
+            qualifier: qualifier.map(str::to_string),
             guards: guards.to_vec(),
             span,
         });
@@ -973,6 +1165,35 @@ impl<'a> GroovyBuildExtractor<'a> {
     }
 }
 
+fn parse_groovy_catalog_provider_recv(recv: &str) -> Option<GradleRawTargetKind> {
+    let trimmed = recv.trim();
+    let base = trimmed
+        .strip_suffix(".asProvider()")
+        .unwrap_or(trimmed);
+    let segs: Vec<&str> = base.split('.').collect();
+    if segs.len() < 2
+        || !segs.iter().all(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    {
+        return None;
+    }
+    let cat = segs[0];
+    if matches!(
+        cat,
+        "projects" | "project" | "rootProject" | "tasks" | "layout" | "providers"
+    ) || matches!(segs[1], "versions" | "plugins" | "bundles")
+    {
+        return None;
+    }
+    Some(GradleRawTargetKind::CatalogLibrary {
+        catalog: cat.to_string(),
+        alias: segs[1..].join("."),
+    })
+}
+
 /// Parses a Groovy dependency target expression iteratively.
 fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKind, TargetRequest) {
     let mut current = expr;
@@ -991,9 +1212,50 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
             );
         }
         match current.kind() {
+            "parenthesized_expression" => {
+                if let Some(inner) = current.named_child(0) {
+                    current = inner;
+                    depth += 1;
+                    continue;
+                }
+                return (
+                    GradleRawTargetKind::Unresolved {
+                        reason: "empty_parenthesized".to_string(),
+                        callee: None,
+                    },
+                    outer_request.unwrap_or(TargetRequest::Default),
+                );
+            }
             "method_invocation" | "command_chain" => {
                 let (recv_opt, name, args, _) =
                     decompose_groovy_call_with_receiver(current, source);
+                // Handle zero-arg catalog provider calls (`libs.core.get()`, `libs.core.asProvider()`).
+                if args.is_empty()
+                    && matches!(name.as_str(), "get" | "asProvider")
+                    && let Some(recv) = recv_opt
+                    && let Some(kind) = parse_groovy_catalog_provider_recv(recv)
+                {
+                    return (kind, outer_request.unwrap_or(TargetRequest::Default));
+                }
+                // Handle built-in Gradle distribution helpers (`gradleApi()`, `localGroovy()`, `gradleTestKit()`).
+                if recv_opt.is_none() && args.is_empty() {
+                    let builtin = match name.as_str() {
+                        "gradleApi" => Some(("dev.gradleplugins", "gradle-api")),
+                        "localGroovy" => Some(("dev.gradleplugins", "local-groovy")),
+                        "gradleTestKit" => Some(("dev.gradleplugins", "gradle-test-kit")),
+                        _ => None,
+                    };
+                    if let Some((g, a)) = builtin {
+                        return (
+                            GradleRawTargetKind::ExternalCoord {
+                                group: g.to_string(),
+                                artifact: a.to_string(),
+                                version: None,
+                            },
+                            outer_request.unwrap_or(TargetRequest::Default),
+                        );
+                    }
+                }
                 let is_allowed_wrapper_recv = recv_opt.is_none_or(|r| {
                     matches!(r, "dependencies" | "project.dependencies")
                 });
@@ -1028,10 +1290,14 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                     return (kind, outer_request.unwrap_or(TargetRequest::Default));
                 }
 
+                // Preserve helper callee name for `[gradle.dependencies].external_helpers` matching.
+                let helper_callee = (recv_opt.is_none() || recv_opt == Some("project"))
+                    .then(|| name.clone())
+                    .filter(|n| !n.is_empty());
                 return (
                     GradleRawTargetKind::Unresolved {
                         reason: "unsupported_call".to_string(),
-                        callee: None,
+                        callee: helper_callee,
                     },
                     outer_request.unwrap_or(TargetRequest::Default),
                 );

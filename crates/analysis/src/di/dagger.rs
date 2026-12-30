@@ -12,8 +12,8 @@ use crate::di::kotlin_ast::{
 use crate::di::types::{
     META_BINDING_HEURISTIC_TYPE, META_BINDING_TYPE_PARAMS, META_BINDING_UNRESOLVED_ANN,
     META_CONDITIONAL_RETURN, META_DAGGER_BINDING_ALIAS_QUALIFIER_RAW,
-    META_DAGGER_BINDING_QUALIFIER_RAW, META_DAGGER_PROVIDES_BODY_RETURN,
-    META_DAGGER_REQUEST_WRAPPER, META_MAP_KEY, META_MODULE_TEST_INSTALL_IN, META_NON_REG_TARGET,
+    META_DAGGER_PROVIDES_BODY_RETURN,
+    META_MAP_KEY, META_MODULE_TEST_INSTALL_IN, META_NON_REG_TARGET,
     META_OWNER_TYPE_PARAMS, META_SYNTAX_ERROR, META_VARARG_ELEM, QUAL_NAMED_CONST_PREFIX,
     QUAL_NAMED_DYNAMIC_PREFIX, QUAL_NAMED_STR_PREFIX, encode_candidate_anns,
     is_known_dagger_structural_annotation, is_known_non_di_annotation, make_meta, node_span,
@@ -229,30 +229,6 @@ impl<'a> FileDaggerContext<'a> {
             OriginTag::Jsr330
         }
     }
-
-    fn is_dagger_wrapper_imported(&self, short: &str) -> bool {
-        if matches!(
-            short,
-            "dagger.Lazy"
-                | "javax.inject.Provider"
-                | "jakarta.inject.Provider"
-                | "java.util.Optional"
-                | "com.google.common.base.Optional"
-        ) {
-            return true;
-        }
-        self.imports.iter().any(|i| {
-            let eff = i.alias.as_deref().unwrap_or_else(|| {
-                i.path.rsplit('.').next().unwrap_or(i.path.as_str())
-            });
-            eff == short
-                && (i.path == "dagger.Lazy"
-                    || i.path == "javax.inject.Provider"
-                    || i.path == "jakarta.inject.Provider"
-                    || i.path == "java.util.Optional"
-                    || i.path == "com.google.common.base.Optional")
-        })
-    }
 }
 
 pub fn extract_dagger(
@@ -462,13 +438,39 @@ pub fn extract_dagger(
                         let mut c = node.walk();
                         let children: Vec<Node<'_>> = node.children(&mut c).collect();
                         if node.kind() == "companion_object" {
-                            pending.clear();
-                            if let Some(body) = first_child_of_kind(node, "class_body") {
-                                let Some(comp_name) =
-                                    crate::di::kotlin_ast::companion_owner_name(node, source)
-                                else {
-                                    continue;
-                                };
+                            let mut anns = std::mem::take(pending);
+                            anns.extend(extract_annotations(syntax, node, source));
+                            let body = first_child_of_kind(node, "class_body");
+                            let Some(comp_name) =
+                                crate::di::kotlin_ast::companion_owner_name(node, source)
+                            else {
+                                continue;
+                            };
+                            if anns.iter().any(|a| ctx.is_framework_ann(a, "Module")) {
+                                let prev_owner_len = owner_chain.len();
+                                let prev_tp_len = type_params_stack.len();
+                                if let Some(nested_body) = process_object_decl(
+                                    &ctx,
+                                    syntax,
+                                    node,
+                                    source,
+                                    package_name,
+                                    &owner_chain,
+                                    &type_params_stack,
+                                    comp_name.clone(),
+                                    anns,
+                                    has_modifier(node, source, "actual"),
+                                    body,
+                                    &mut out,
+                                ) {
+                                    owner_chain.push(comp_name);
+                                    stack.push(DaggerWork::ExitScope {
+                                        prev_owner_len,
+                                        prev_tp_len,
+                                    });
+                                    stack.push(DaggerWork::EnterBody(nested_body));
+                                }
+                            } else if let Some(body) = body {
                                 let prev_owner_len = owner_chain.len();
                                 owner_chain.push(comp_name);
                                 stack.push(DaggerWork::ExitScope {
@@ -561,11 +563,15 @@ fn process_class_decl<'tree>(
     if is_module {
         let (installed_in, replaces, is_test_install_in, install_in_unsupported) =
             parse_install_in(ctx, &anns);
+        let (includes, includes_unsupported) = parse_module_includes(ctx, &anns);
         if is_test_install_in {
             out.meta_annotations
                 .push(make_meta(META_MODULE_TEST_INSTALL_IN, vec![symbol.clone()], decl_span));
         }
-        if install_in_unsupported || syntax.intersects_error(node.start_byte(), node.end_byte()) {
+        if install_in_unsupported
+            || includes_unsupported
+            || syntax.intersects_error(node.start_byte(), node.end_byte())
+        {
             out.meta_annotations
                 .push(make_meta(META_SYNTAX_ERROR, vec![symbol.clone()], decl_span));
         }
@@ -576,8 +582,7 @@ fn process_class_decl<'tree>(
             is_actual,
             installed_in,
             replaces,
-            includes: Vec::new(),
-            invoked_extensions: Vec::new(),
+            includes,
             span: decl_span,
         });
         if let Some(body) = body {
@@ -592,7 +597,7 @@ fn process_class_decl<'tree>(
                 out,
             );
         }
-        return None;
+        return body;
     }
 
     if is_entry_point {
@@ -604,7 +609,7 @@ fn process_class_decl<'tree>(
         if let Some(body) = body {
             extract_entry_point_methods(ctx, syntax, body, source, &symbol, out);
         }
-        return None;
+        return body;
     }
 
     // Record non-registration framework target metadata.
@@ -688,16 +693,31 @@ fn process_class_decl<'tree>(
                         out,
                     );
                 }
-                "function_declaration" if is_component_builder => {
-                    extract_binds_instance_method(
-                        ctx,
-                        syntax,
-                        member,
-                        source,
-                        &symbol,
-                        &type_params,
-                        out,
-                    );
+                "function_declaration" => {
+                    if is_component_builder {
+                        extract_binds_instance_method(
+                            ctx,
+                            syntax,
+                            member,
+                            source,
+                            &symbol,
+                            &type_params,
+                            out,
+                        );
+                    }
+                    let fn_anns = extract_annotations(syntax, member, source);
+                    if fn_anns.iter().any(|a| ctx.is_framework_ann(a, "Inject")) {
+                        let params = extract_fn_params(syntax, member, source);
+                        for p in params {
+                            emit_dagger_param_request(
+                                ctx,
+                                &symbol,
+                                RequestOwnerKind::MembersInjection,
+                                &p,
+                                out,
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -735,12 +755,16 @@ fn process_object_decl<'tree>(
     if anns.iter().any(|a| ctx.is_framework_ann(a, "Module")) {
         let (installed_in, replaces, is_test_install_in, install_in_unsupported) =
             parse_install_in(ctx, &anns);
+        let (includes, includes_unsupported) = parse_module_includes(ctx, &anns);
         let decl_span = crate::di::kotlin_ast::union_leading_span(&anns, node_span(syntax, node));
         if is_test_install_in {
             out.meta_annotations
                 .push(make_meta(META_MODULE_TEST_INSTALL_IN, vec![symbol.clone()], decl_span));
         }
-        if install_in_unsupported || syntax.intersects_error(node.start_byte(), node.end_byte()) {
+        if install_in_unsupported
+            || includes_unsupported
+            || syntax.intersects_error(node.start_byte(), node.end_byte())
+        {
             out.meta_annotations
                 .push(make_meta(META_SYNTAX_ERROR, vec![symbol.clone()], decl_span));
         }
@@ -751,8 +775,7 @@ fn process_object_decl<'tree>(
             is_actual,
             installed_in,
             replaces,
-            includes: Vec::new(),
-            invoked_extensions: Vec::new(),
+            includes,
             span: decl_span,
         });
         if let Some(body) = body {
@@ -767,9 +790,33 @@ fn process_object_decl<'tree>(
                 out,
             );
         }
-        return None;
+        return body;
     }
     body
+}
+
+fn parse_module_includes(
+    ctx: &FileDaggerContext<'_>,
+    anns: &[DiRawAnnotation],
+) -> (Vec<String>, bool) {
+    let mut includes = Vec::new();
+    let mut has_unsupported = false;
+    for ann in anns {
+        if !ctx.is_framework_ann(ann, "Module") {
+            continue;
+        }
+        for arg in &ann.args {
+            let trimmed = arg.trim();
+            if let Some((k, _)) = trimmed.split_once('=')
+                && k.trim() == "includes"
+            {
+                let (parsed, bad) = parse_kclass_list_arg_checked(trimmed);
+                includes.extend(parsed);
+                has_unsupported |= bad;
+            }
+        }
+    }
+    (includes, has_unsupported)
 }
 
 fn parse_install_in(
@@ -838,6 +885,11 @@ fn extract_module_members(
         };
         match member.kind() {
             "companion_object" => {
+                let comp_anns = extract_annotations(syntax, member, source);
+                if comp_anns.iter().any(|a| ctx.is_framework_ann(a, "Module")) {
+                    // `@Module companion object` is extracted as its own module by `walk_dagger_top`.
+                    continue;
+                }
                 if let Some(comp_body) = first_child_of_kind(member, "class_body") {
                     extract_module_members(
                         ctx,
@@ -863,9 +915,81 @@ fn extract_module_members(
                     out,
                 );
             }
+            "property_declaration" => {
+                extract_module_property(
+                    ctx,
+                    syntax,
+                    member,
+                    source,
+                    module_symbol,
+                    enclosing_type_params,
+                    origin_tag,
+                    out,
+                );
+            }
             _ => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_module_property(
+    ctx: &FileDaggerContext<'_>,
+    syntax: &ParsedSyntax,
+    prop_node: Node<'_>,
+    source: &str,
+    module_symbol: &str,
+    enclosing_type_params: &[String],
+    origin_tag: OriginTag,
+    out: &mut DaggerExtractResult,
+) {
+    let anns = extract_annotations(syntax, prop_node, source);
+    let is_provides = anns.iter().any(|a| ctx.is_framework_ann(a, "Provides"));
+    let is_binds = anns.iter().any(|a| ctx.is_framework_ann(a, "Binds"));
+    if !(is_provides || is_binds) {
+        return;
+    }
+    if !anns.is_empty() {
+        out.raw_annotations.extend(anns.clone());
+    }
+    let Some(prop_name) = property_name(prop_node, source) else {
+        return;
+    };
+    let declared_ty = property_declared_type(prop_node, source)
+        .unwrap_or_else(|| "<unresolved>".to_string());
+    let span = node_span(syntax, prop_node);
+    let decl_signature = format!("val:{prop_name}");
+    let owner_key = format!("{module_symbol}#{decl_signature}");
+    if !enclosing_type_params.is_empty() {
+        let mut args = vec![owner_key.clone()];
+        args.extend(enclosing_type_params.iter().cloned());
+        out.meta_annotations
+            .push(make_meta(META_BINDING_TYPE_PARAMS, args, span));
+    }
+    let (lifetime, scope_label) = extract_scope_and_lifetime(ctx, &anns);
+    let multibinding_kind = extract_multibinding_kind(ctx, &anns);
+    let qualifier_raw = extract_qualifier_tag(ctx, &anns);
+    out.bindings.push(DiRawBindingFact {
+        family: BindingFamily::Dagger,
+        origin_tag,
+        owner_symbol: Some(module_symbol.to_string()),
+        decl_signature,
+        binding_kind: if is_binds { "alias" } else { "provider" }.to_string(),
+        lifetime,
+        scope_label,
+        koin_scope_raw: None,
+        multibinding_kind,
+        source_order: None,
+        declared_override_raw: None,
+        exposures: vec![DiRawExposureFact {
+            declared_type: declared_ty,
+            is_primary: true,
+            raw_qualifier: qualifier_raw,
+            span,
+        }],
+        alias_target: None,
+        span,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -962,14 +1086,6 @@ fn extract_module_function(
                 ann.span,
             ));
         }
-    }
-
-    if let Some(ref q) = qualifier_raw {
-        out.meta_annotations.push(make_meta(
-            META_DAGGER_BINDING_QUALIFIER_RAW,
-            vec![owner_key.clone(), q.clone()],
-            span,
-        ));
     }
 
     let declared_ret = function_return_type(fn_node, source);
@@ -1108,10 +1224,21 @@ fn extract_binds_instance_method(
             .map(|p| p.type_name.clone())
             .or_else(|| function_return_type(fn_node, source))
             .unwrap_or_else(|| "<unresolved>".to_string());
-        let qualifier_raw = extract_qualifier_tag(ctx, &anns)
-            .or_else(|| first_p.and_then(|p| extract_qualifier_tag(ctx, &p.annotations)));
+        let method_q = extract_qualifier_tag(ctx, &anns);
+        let param_q = first_p.and_then(|p| extract_qualifier_tag(ctx, &p.annotations));
+        let qualifier_raw = match (method_q, param_q) {
+            (Some(mq), Some(pq)) if mq != pq => {
+                Some(format!("{QUAL_NAMED_DYNAMIC_PREFIX}conflicting_qualifiers"))
+            }
+            (Some(mq), _) => Some(mq),
+            (None, pq) => pq,
+        };
         let decl_sig = format!("{fn_name}({param_t})");
         let owner_key = format!("{owner_symbol}#{decl_sig}");
+        if syntax.intersects_error(fn_node.start_byte(), fn_node.end_byte()) {
+            out.meta_annotations
+                .push(make_meta(META_SYNTAX_ERROR, vec![owner_key.clone()], span));
+        }
         if !enclosing_type_params.is_empty() {
             let mut args = vec![owner_key.clone()];
             args.extend(enclosing_type_params.iter().cloned());
@@ -1420,6 +1547,26 @@ fn extract_entry_point_methods(
                 &param,
                 out,
             );
+        } else if member.kind() == "property_declaration" {
+            let anns = extract_annotations(syntax, member, source);
+            let ty = property_declared_type(member, source)
+                .unwrap_or_else(|| "<unresolved>".to_string());
+            let name = property_name(member, source);
+            let span = node_span(syntax, member);
+            let param = RawParam {
+                name,
+                type_name: ty,
+                annotations: anns,
+                is_vararg: false,
+                span,
+            };
+            emit_dagger_param_request(
+                ctx,
+                entry_point_symbol,
+                RequestOwnerKind::EntryPoint,
+                &param,
+                out,
+            );
         }
     }
 }
@@ -1432,53 +1579,6 @@ fn emit_dagger_param_request(
     out: &mut DaggerExtractResult,
 ) {
     let raw_qual = extract_qualifier_tag(ctx, &param.annotations);
-    let (request_kind, unwrapped_type, is_optional_lookup) =
-        crate::di::types::unwrap_dagger_wrapper(&param.type_name, |short| {
-            if ctx.is_dagger_wrapper_imported(short) {
-                if matches!(short, "dagger.Lazy" | "Lazy") {
-                    Some("dagger.Lazy".to_string())
-                } else if matches!(short, "javax.inject.Provider" | "Provider") {
-                    // Check exact import path for Provider.
-                    ctx.imports
-                        .iter()
-                        .find(|i| {
-                            let eff = i.alias.as_deref().unwrap_or_else(|| {
-                                i.path.rsplit('.').next().unwrap_or(i.path.as_str())
-                            });
-                            eff == short
-                                && matches!(
-                                    i.path.as_str(),
-                                    "javax.inject.Provider" | "jakarta.inject.Provider"
-                                )
-                        })
-                        .map(|i| i.path.clone())
-                        .or_else(|| Some("javax.inject.Provider".to_string()))
-                } else if matches!(short, "jakarta.inject.Provider") {
-                    Some("jakarta.inject.Provider".to_string())
-                } else if matches!(
-                    short,
-                    "java.util.Optional" | "com.google.common.base.Optional" | "Optional"
-                ) {
-                    Some("java.util.Optional".to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        });
-
-    if request_kind != RequestKind::Direct {
-        out.meta_annotations.push(make_meta(
-            META_DAGGER_REQUEST_WRAPPER,
-            vec![
-                owner_symbol.to_string(),
-                param.type_name.clone(),
-                request_kind.as_str().to_string(),
-            ],
-            param.span,
-        ));
-    }
 
     // Parameter annotations stay strictly on `DiRawRequestFact.raw_qualifier` (via `extract_qualifier_tag`);
     // NEVER leak them into `META_BINDING_UNRESOLVED_ANN` on the enclosing registration!
@@ -1505,12 +1605,12 @@ fn emit_dagger_param_request(
     out.requests.push(DiRawRequestFact {
         owner_symbol: owner_symbol.to_string(),
         owner_kind,
-        request_kind,
+        request_kind: RequestKind::Direct,
         request_context: RequestContext::FactoryBody,
         is_conditional: false,
         is_collection: false,
-        is_optional_lookup,
-        requested_type: unwrapped_type,
+        is_optional_lookup: false,
+        requested_type: param.type_name.clone(),
         raw_qualifier: raw_qual,
         parameter_hint: param.name.clone(),
         span: param.span,
@@ -1702,7 +1802,10 @@ fn infer_expr_type(root_expr: Node<'_>, source: &str) -> (Option<String>, Vec<St
                     .next()
                     .is_some_and(|c| c.is_ascii_uppercase())
                 {
-                    let t = clean_type_text(callee_txt);
+                    let mut t = clean_type_text(callee_txt);
+                    if let Some(targs) = first_child_of_kind(expr, "type_arguments") {
+                        t.push_str(&clean_type_text(node_text(targs, source)));
+                    }
                     if !is_conditional && first_single.is_none() {
                         first_single = Some(t.clone());
                     }

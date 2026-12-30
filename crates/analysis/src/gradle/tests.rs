@@ -8148,9 +8148,23 @@ fn b3_computed_includes_unknown_config_helpers_and_catalog_diagnostics() {
     assert!(cc.dep_edges.iter().any(|e| e.target_project.as_str() == ModuleId::new(&BuildId::root(), ":core").as_node_id().as_str()));
 
     // 3. Kotlin helper lambdas, afterEvaluate, and Groovy dynamic add/apply plugin.
+    // `customWrapper { ... }` is rejected at Phase A; `bareHelper(project(":core"))` is deferred
+    // to Phase B so configured `custom_configurations` can match it, and emits
+    // `unknown_dependency_call` during `resolve` when unconfigured.
     let kt = parse_file("app/build.gradle.kts", ParserKind::GradleKts, "afterEvaluate { dependencies { implementation(project(\":core\")) } }\ndependencies { customWrapper { implementation(project(\":core\")) }; bareHelper(project(\":core\")) }\ntasks.register(\"hi\") { println(\"ok\") }\n");
     assert!(kt.file_diagnostics.iter().any(|d| d.message_key == "dynamic_after_evaluate_dependencies"));
-    assert_eq!(kt.file_diagnostics.iter().filter(|d| d.message_key == "unknown_dependency_call").count(), 2);
+    assert_eq!(kt.file_diagnostics.iter().filter(|d| d.message_key == "unknown_dependency_call").count(), 1);
+    let kt_files = vec![
+        parse_file("settings.gradle.kts", ParserKind::GradleKts, "include(\":app\", \":core\")\n"),
+        kt,
+        parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let (kt_out, _) = run_resolve(&kt_files, &inv_from_files(&kt_files));
+    assert!(
+        kt_out.diagnostics.iter().any(|d| d.message_key == "unknown_dependency_call"),
+        "unconfigured bareHelper(project(\":core\")) must emit unknown_dependency_call in Phase B: {:?}",
+        kt_out.diagnostics
+    );
 
     let gr = parse_file("app/build.gradle", ParserKind::GradleGroovy, "apply plugin: pluginName\ndependencies { add(cfgName, project(':core')) }\n");
     assert!(gr.file_diagnostics.iter().any(|d| d.message_key == "dynamic_plugin_application"));
@@ -8542,7 +8556,7 @@ fn repo_config_adapters_handle_include_globs_custom_configs_and_external_helpers
     opts.gradle_dependencies
         .external_helpers
         .insert("extLib".to_string());
-    let (out, _) = crate::gradle::resolve([0u8; 32], &pairs, &inv, &opts);
+    let (out, ctx) = crate::gradle::resolve([0u8; 32], &pairs, &inv, &opts);
 
     let mod_labels: BTreeSet<&str> = out
         .nodes
@@ -8557,6 +8571,19 @@ fn repo_config_adapters_handle_include_globs_custom_configs_and_external_helpers
         "configured custom_configuration must not warn: {:?}",
         out.diagnostics
     );
+    let expected_to = ModuleId::new(&BuildId::root(), ":feature:home:api")
+        .as_node_id()
+        .as_str()
+        .to_string();
+    assert!(
+        ctx.dep_edges.iter().any(|e| {
+            e.target_project.as_str() == expected_to
+                && e.config_name == "customTestClasses"
+                && e.interpretation.dep_role == DepRole::Implementation
+        }),
+        "configured customTestClasses edge to :feature:home:api must be emitted: {:?}",
+        ctx.dep_edges
+    );
     let unresolved_target_count = out
         .diagnostics
         .iter()
@@ -8567,4 +8594,199 @@ fn repo_config_adapters_handle_include_globs_custom_configs_and_external_helpers
         "only unconfigured otherHelper() must emit unresolved_target_expr: {:?}",
         out.diagnostics
     );
+}
+
+#[test]
+fn slice3_gradle_non_runtime_groovy_globs_kmp_conventions_and_settings() {
+    use crate::contracts::{CustomConfigRole, ResolutionOptions};
+    use crate::model::gradle::{ComponentKind, DepRole};
+
+    // 1. CustomConfigRole::NonRuntime + include_globs ignoring buildSrc + literal_separator(true)
+    //    + standalone nested settings.gradle(.kts) not poisoning root build.
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { id(\"custom.settings\") version \"1.0\" apply false }\ninclude(\":app\")\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  docOnly(project(\":feature:home:api\"))\n}\n",
+        ),
+        parse_file("feature/home/api/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("buildSrc/sub/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("sample/settings.gradle.kts", ParserKind::GradleKts, "include(\":demo\")\n"),
+        parse_file("sample/demo/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let inv = inv_from_files(&files);
+    let pairs: Vec<_> = files
+        .iter()
+        .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+        .collect();
+    let mut opts = ResolutionOptions::v1_default();
+    opts.gradle_settings.include_globs.insert("feature/*/*".to_string());
+    opts.gradle_settings.include_globs.insert("buildSrc/*".to_string());
+    opts.gradle_dependencies
+        .custom_configurations
+        .insert("docOnly".to_string(), CustomConfigRole::NonRuntime);
+    let (out, ctx) = crate::gradle::resolve([0u8; 32], &pairs, &inv, &opts);
+    let mods: BTreeSet<&str> = out
+        .nodes
+        .iter()
+        .filter(|n| n.kind() == "module")
+        .map(|n| n.label())
+        .collect();
+    assert!(mods.contains(":feature:home:api"), "got {mods:?}");
+    assert!(!mods.iter().any(|m| m.contains("buildSrc")), "buildSrc leaked: {mods:?}");
+    assert!(!mods.iter().any(|m| m.contains("sample")), "standalone nested build leaked: {mods:?}");
+    assert!(
+        ctx.dep_edges.iter().any(|d| {
+            d.interpretation.dep_role == DepRole::NonRuntime
+                && d.interpretation.component_kind == ComponentKind::NonRuntime
+        }),
+        "expected NonRuntime ModuleDep edge: {:?}",
+        ctx.dep_edges
+    );
+    assert!(
+        !out.diagnostics.iter().any(|d| d.message_key == "unindexed_build_scripts"),
+        "apply false settings plugin + standalone sample must not trigger unindexed_build_scripts: {:?}",
+        out.diagnostics
+    );
+
+    // 2. include_tree_calls with "." discovers top-level siblings without claiming nested settings build.
+    let tree_files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "includeTree(\".\")\n",
+        ),
+        parse_file("core/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("nested/settings.gradle.kts", ParserKind::GradleKts, "include(\":inner\")\n"),
+        parse_file("nested/inner/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let inv = inv_from_files(&tree_files);
+    let pairs: Vec<_> = tree_files
+        .iter()
+        .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+        .collect();
+    let mut tree_opts = ResolutionOptions::v1_default();
+    tree_opts.gradle_settings.include_tree_calls.insert("includeTree".to_string());
+    let (tree_out, _) = crate::gradle::resolve([0u8; 32], &pairs, &inv, &tree_opts);
+    let tree_mods: BTreeSet<&str> = tree_out
+        .nodes
+        .iter()
+        .filter(|n| n.kind() == "module")
+        .map(|n| n.label())
+        .collect();
+    assert!(tree_mods.contains(":core"), "got {tree_mods:?}");
+    assert!(!tree_mods.iter().any(|m| m.contains("inner")), "nested build leaked: {tree_mods:?}");
+
+    // 3. Groovy external_helpers, gradleApi(), .get(), and baselineProfile { variants { create(...) { from(...) } } }.
+    let gr_files = vec![
+        parse_file("settings.gradle", ParserKind::GradleGroovy, "include ':app', ':bench'\n"),
+        parse_file(
+            "app/build.gradle",
+            ParserKind::GradleGroovy,
+            "dependencies {\n  implementation extLib('junit')\n  implementation gradleApi()\n  implementation libs.foo.get()\n}\nbaselineProfile {\n  variants {\n    create('release') {\n      from project(':bench')\n    }\n  }\n}\n",
+        ),
+        parse_file("bench/build.gradle", ParserKind::GradleGroovy, ""),
+    ];
+    let gr_inv = inv_from_files(&gr_files);
+    let gr_pairs: Vec<_> = gr_files
+        .iter()
+        .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+        .collect();
+    let mut gr_opts = ResolutionOptions::v1_default();
+    gr_opts.gradle_dependencies.external_helpers.insert("extLib".to_string());
+    let (gr_out, _) = crate::gradle::resolve([0u8; 32], &gr_pairs, &gr_inv, &gr_opts);
+    assert!(
+        !gr_out.diagnostics.iter().any(|d| d.message_key == "unresolved_target_expr"),
+        "Groovy external_helpers/gradleApi should not emit unresolved_target_expr: {:?}",
+        gr_out.diagnostics
+    );
+    assert!(
+        gr_out.edges.iter().any(|e| {
+            e.kind() == "profile_producer"
+                && e.semantic_json().contains("\"release\"")
+        }),
+        "expected Groovy baselineProfile variants relation: {:?}",
+        gr_out.edges
+    );
+
+    // 4. KMP property delegate `by getting { dependencies { ... } }`.
+    let kmp = parse_file(
+        "shared/build.gradle.kts",
+        ParserKind::GradleKts,
+        "kotlin {\n  sourceSets {\n    val commonMain by getting {\n      dependencies {\n        implementation(project(\":core\"))\n      }\n    }\n  }\n}\n",
+    );
+    let kmp_deps = &kmp.facts.gradle.as_ref().unwrap().build_file.as_ref().unwrap().dependencies;
+    assert!(
+        kmp_deps.iter().any(|d| d.source_set.as_deref() == Some("commonMain")),
+        "expected commonMain dep from `by getting`: {kmp_deps:?}"
+    );
+
+    // 5. Convention plugin transitive applied_plugins + cycle diagnostic.
+    let conv_files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":app\")\n",
+        ),
+        parse_file("build-logic/settings.gradle.kts", ParserKind::GradleKts, "include(\":conv\")\n"),
+        parse_file(
+            "build-logic/conv/build.gradle.kts",
+            ParserKind::GradleKts,
+            "plugins { `kotlin-dsl` }\ngradlePlugin {\n  plugins {\n    register(\"a\") { id = \"demo.a\"; implementationClass = \"c.A\" }\n    register(\"b\") { id = \"demo.b\"; implementationClass = \"c.B\" }\n  }\n}\n",
+        ),
+        parse_file(
+            "build-logic/conv/src/main/kotlin/A.kt",
+            ParserKind::Kotlin,
+            "package c\nimport org.gradle.api.*\nclass A : Plugin<Project> { override fun apply(t: Project) { t.pluginManager.apply(\"demo.b\") } }\n",
+        ),
+        parse_file(
+            "build-logic/conv/src/main/kotlin/B.kt",
+            ParserKind::Kotlin,
+            "package c\nimport org.gradle.api.*\nclass B : Plugin<Project> { override fun apply(t: Project) { t.pluginManager.apply(\"demo.a\") } }\n",
+        ),
+        parse_file("app/build.gradle.kts", ParserKind::GradleKts, "plugins { id(\"demo.a\") }\n"),
+    ];
+    let (conv_out, conv_ctx) = run_resolve(&conv_files, &inv_from_files(&conv_files));
+    assert!(
+        conv_out.diagnostics.iter().any(|d| d.message_key == "convention_plugin_cycle"),
+        "expected convention_plugin_cycle diagnostic: {:?}",
+        conv_out.diagnostics
+    );
+    let app_mod = conv_ctx
+        .modules
+        .values()
+        .find(|m| m.gradle_path == ":app")
+        .expect(":app module");
+    assert!(
+        app_mod
+            .applied_plugins
+            .iter()
+            .any(|p| p.as_str() == "gradle.plugin:demo.b"),
+        "transitive unconditional plugin demo.b should be persisted on :app: {:?}",
+        app_mod.applied_plugins
+    );
+
+    // 6. settings.rs multi-level infix `apply false` and safe custom_include_calls arg filtering.
+    let s = parse_file(
+        "settings.gradle.kts",
+        ParserKind::GradleKts,
+        "plugins { id(\"demo.root\") version \"1.0\" apply false }\nincludeModules(\"/etc/passwd\", \"../secret\", \"https://example.com/tok\", \":safe\")\n",
+    );
+    let sf = s.facts.gradle.as_ref().unwrap().settings.as_ref().unwrap();
+    assert!(
+        sf.settings_plugins.iter().any(|p| p.plugin_id.as_deref() == Some("demo.root") && p.apply_false),
+        "expected apply_false on multi-level infix plugin apply: {:?}",
+        sf.settings_plugins
+    );
+    let custom_args: Vec<&str> = sf
+        .custom_include_calls
+        .iter()
+        .flat_map(|c| c.string_args.iter().map(String::as_str))
+        .collect();
+    assert_eq!(custom_args, vec![":safe"], "unsafe args leaked into custom_include_calls.string_args: {custom_args:?}");
 }

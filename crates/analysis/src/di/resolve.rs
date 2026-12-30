@@ -635,12 +635,22 @@ struct BindingExposureMeta<'a> {
     koin_scope_has_colon: bool,
 }
 
+#[derive(Clone, Debug)]
+struct ResolvedScopeOption {
+    key: String,
+    scope: KoinScope,
+    reg_val: Option<String>,
+    has_colon: bool,
+}
+
 #[derive(Default)]
 struct FileOwners {
     modules: BTreeMap<String, (DiModuleId, Purpose)>,
     implementations: BTreeMap<String, (NodeId, BindingFamily)>,
+    binding_aliases: BTreeMap<String, Vec<String>>,
     framework_targets: BTreeMap<String, NodeId>,
     custom_dsls: BTreeSet<String>,
+    custom_call_requests: Vec<crate::model::di::DiRawRequestFact>,
 }
 
 struct FileResolver<'a, 'facts> {
@@ -651,6 +661,7 @@ struct FileResolver<'a, 'facts> {
     opts: &'a ResolutionOptions,
     meta: FileMetaIndex,
     base_purpose: Purpose,
+    scope_dsl_caller_scopes: &'a BTreeMap<DiModuleId, Vec<ResolvedScopeOption>>,
     graph: &'a mut GraphAccumulator,
 }
 
@@ -712,6 +723,9 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         for req in &self.facts.requests {
             self.emit_request(req, &owners, &mut req_ordinals);
         }
+        for req in &owners.custom_call_requests.clone() {
+            self.emit_request(req, &owners, &mut req_ordinals);
+        }
     }
 
     fn emit_custom_calls(
@@ -726,7 +740,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
 
         for (call_idx, call) in self.facts.custom_calls.iter().enumerate() {
             // 1. If no type arg, check indexed `Module`/`ScopeDSL` extensions first (zero config!).
-            if call.type_arg.is_none() {
+            if call.type_args.is_empty() && call.type_arg.is_none() {
                 let targets = resolve_koin_extension_targets(
                     &call.callee,
                     pkg,
@@ -792,32 +806,66 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             } else {
                 None
             };
+            let single_type_arg = if call.type_args.len() == 1 {
+                Some(call.type_args[0].as_str())
+            } else if call.type_args.is_empty() {
+                call.type_arg.as_deref()
+            } else {
+                None
+            };
             if let Some((binding_kind, lifetime)) = helper_match
-                && let Some(raw_ty) = call.type_arg.as_deref()
+                && let Some(raw_ty) = single_type_arg
                 && !raw_ty.trim().is_empty()
             {
+                let mut sig_parts = vec![format!("{}<{}>", call.callee, raw_ty.trim())];
+                if let Some(ref sc) = call.koin_scope_raw {
+                    sig_parts.push(format!("sc={sc}"));
+                }
+                if let Some(ref q) = call.raw_qualifier {
+                    sig_parts.push(format!("q={q}"));
+                }
+                if !call.secondary_types.is_empty() {
+                    sig_parts.push(format!("sec={}", call.secondary_types.join(",")));
+                }
+                let decl_sig = sig_parts.join("|");
+                let mut exposures = vec![crate::model::di::DiRawExposureFact {
+                    declared_type: raw_ty.trim().to_string(),
+                    raw_qualifier: call.raw_qualifier.clone(),
+                    is_primary: true,
+                    span: call.span,
+                }];
+                for sec in &call.secondary_types {
+                    exposures.push(crate::model::di::DiRawExposureFact {
+                        declared_type: sec.clone(),
+                        raw_qualifier: call.raw_qualifier.clone(),
+                        is_primary: false,
+                        span: call.span,
+                    });
+                }
                 let binding = crate::model::di::DiRawBindingFact {
                     family: BindingFamily::Koin,
                     origin_tag: crate::model::di::OriginTag::Koin,
                     owner_symbol: Some(call.owner_module_symbol.clone()),
-                    decl_signature: format!("{}<{}>", call.callee, raw_ty.trim()),
+                    decl_signature: decl_sig,
                     binding_kind: binding_kind.to_string(),
                     lifetime: Some(lifetime),
                     scope_label: Some(call.callee.clone()),
                     koin_scope_raw: call.koin_scope_raw.clone(),
                     multibinding_kind: None,
                     source_order: Some(call.source_order),
-                    declared_override_raw: None,
-                    exposures: vec![crate::model::di::DiRawExposureFact {
-                        declared_type: raw_ty.trim().to_string(),
-                        raw_qualifier: None,
-                        is_primary: true,
-                        span: call.span,
-                    }],
+                    declared_override_raw: call.declared_override_raw,
+                    exposures,
                     alias_target: None,
                     span: call.span,
                 };
-                self.emit_binding(&binding, owners, binding_ordinals);
+                let emitted_keys = self.emit_binding(&binding, owners, binding_ordinals);
+                for ek in emitted_keys {
+                    for req in &call.requests {
+                        let mut remapped = req.clone();
+                        remapped.owner_symbol = ek.clone();
+                        owners.custom_call_requests.push(remapped);
+                    }
+                }
                 continue;
             }
 
@@ -974,54 +1022,6 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 }
             }
 
-            for (ext_idx, ext_ref) in m.invoked_extensions.iter().enumerate() {
-                let targets = resolve_koin_extension_targets(
-                    ext_ref,
-                    pkg,
-                    &self.facts.imports,
-                    sym,
-                    &self.owner.module_id,
-                    &self.owner.source_set,
-                );
-                if targets.is_empty() {
-                    self.graph.insert_diag(make_di_diagnostic(
-                        ReasonCode::UnresolvedSymbol,
-                        DiagnosticSeverity::Info,
-                        "koin_unresolved_extension",
-                        &format!("{}:{}:extension", self.path.as_str(), m.symbol),
-                        ext_idx,
-                        DiagnosticLocation::Source {
-                            path: self.path.clone(),
-                            span: m.span,
-                        },
-                        BTreeMap::from([(
-                            "extension".to_string(),
-                            DiagnosticValue::String(ext_ref.clone()),
-                        )]),
-                    ));
-                } else {
-                    let is_ambig = targets.len() > 1;
-                    for (t_idx, target_id) in targets.into_iter().enumerate() {
-                        let assessment = if is_ambig {
-                            (
-                                Knowledge::Heuristic,
-                                Some(ReasonCode::AmbiguousBinding),
-                                sanitize_reason_detail("multiple_variant_extensions"),
-                            )
-                        } else {
-                            (Knowledge::Derived, None, None)
-                        };
-                        self.graph.record_edge(
-                            "invokes_ext",
-                            (mod_id.as_node_id(), target_id.as_node_id()),
-                            &format!("{ext_idx}_{t_idx}"),
-                            assessment,
-                            json!({"extension": ext_ref}),
-                            ev.clone(),
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -1030,11 +1030,73 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         b: &crate::model::di::DiRawBindingFact,
         owners: &mut FileOwners,
         binding_ordinals: &mut BTreeMap<String, usize>,
+    ) -> Vec<String> {
+        let owner_sym = b.owner_symbol.as_deref().unwrap_or("");
+        let orig_req_owner_key = format!("{owner_sym}#{}", b.decl_signature);
+        if b.family == BindingFamily::Koin
+            && b.koin_scope_raw.as_deref() == Some("__scope_dsl_inherited__")
+        {
+            let resolved_scopes = owners
+                .modules
+                .get(owner_sym)
+                .and_then(|(mod_id, _)| self.scope_dsl_caller_scopes.get(mod_id));
+            if let Some(scopes) = resolved_scopes
+                && !scopes.is_empty()
+            {
+                let mut emitted = Vec::with_capacity(scopes.len());
+                for opt in scopes.clone() {
+                    let eff_sig = format!("{}@scope={}", b.decl_signature, opt.key);
+                    let eff_key = format!("{owner_sym}#{eff_sig}");
+                    self.emit_binding_inner(
+                        b,
+                        &orig_req_owner_key,
+                        &eff_sig,
+                        Some((opt.scope, opt.reg_val, opt.has_colon)),
+                        owners,
+                        binding_ordinals,
+                    );
+                    emitted.push(eff_key);
+                }
+                owners
+                    .binding_aliases
+                    .insert(orig_req_owner_key, emitted.clone());
+                return emitted;
+            }
+            // Uncalled `ScopeDSL` extension or unknown caller scope -> KoinScope::Unknown (never Root).
+            self.emit_binding_inner(
+                b,
+                &orig_req_owner_key,
+                &b.decl_signature,
+                Some((KoinScope::Unknown, None, false)),
+                owners,
+                binding_ordinals,
+            );
+            return vec![orig_req_owner_key];
+        }
+        self.emit_binding_inner(
+            b,
+            &orig_req_owner_key,
+            &b.decl_signature,
+            None,
+            owners,
+            binding_ordinals,
+        );
+        vec![orig_req_owner_key]
+    }
+
+    fn emit_binding_inner(
+        &mut self,
+        b: &crate::model::di::DiRawBindingFact,
+        meta_owner_key: &str,
+        eff_decl_signature: &str,
+        scope_override: Option<(KoinScope, Option<String>, bool)>,
+        owners: &mut FileOwners,
+        binding_ordinals: &mut BTreeMap<String, usize>,
     ) {
         let pkg = self.pkg();
         let sym = &self.index.symbols;
         let owner_sym = b.owner_symbol.as_deref().unwrap_or("");
-        let req_owner_key = format!("{owner_sym}#{}", b.decl_signature);
+        let req_owner_key = format!("{owner_sym}#{eff_decl_signature}");
 
         let (binding_owner, purpose) = if let Some((mod_id, mod_purpose)) = owners.modules.get(owner_sym) {
             (BindingOwner::Module { id: mod_id.clone() }, *mod_purpose)
@@ -1064,15 +1126,15 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
 
         let owner_node_id = binding_owner.node_id();
         let ord = *binding_ordinals
-            .entry(format!("{}|{}", owner_node_id.as_str(), b.decl_signature))
+            .entry(format!("{}|{}", owner_node_id.as_str(), eff_decl_signature))
             .and_modify(|v| *v += 1)
             .or_insert(0);
-        let reg_id = DiRegistrationId::new(owner_node_id.as_str(), &b.decl_signature, ord);
+        let reg_id = DiRegistrationId::new(owner_node_id.as_str(), eff_decl_signature, ord);
 
         let binding_type_params = self
             .meta
             .binding_type_params
-            .get(&req_owner_key)
+            .get(meta_owner_key)
             .cloned()
             .unwrap_or_default();
         let lookup = Lookup {
@@ -1095,7 +1157,9 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             owner_mod: self.owner.module_id.as_ref(),
         };
         let (koin_scope, koin_scope_reg_val, koin_scope_has_colon) =
-            if b.family == BindingFamily::Koin {
+            if let Some((ks, sv, shc)) = scope_override {
+                (Some(ks), sv, shc)
+            } else if b.family == BindingFamily::Koin {
                 let (ks, sv, shc) =
                     lookup.koin_scope(b.koin_scope_raw.as_deref(), &reg_id, &binding_const_ctx);
                 (Some(ks), sv, shc)
@@ -1122,23 +1186,23 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             },
         };
 
-        let is_deferred_callable = self.meta.deferred_callables.contains(&req_owner_key);
-        let is_forwarding_factory = self.meta.forwarding_factories.contains(&req_owner_key);
-        let is_property_projection = self.meta.property_projections.contains(&req_owner_key);
-        let is_conditional_impl = self.meta.conditional_returns.contains_key(&req_owner_key);
+        let is_deferred_callable = self.meta.deferred_callables.contains(meta_owner_key);
+        let is_forwarding_factory = self.meta.forwarding_factories.contains(meta_owner_key);
+        let is_property_projection = self.meta.property_projections.contains(meta_owner_key);
+        let is_conditional_impl = self.meta.conditional_returns.contains_key(meta_owner_key);
         let cond_candidates = self
             .meta
             .conditional_returns
-            .get(&req_owner_key)
+            .get(meta_owner_key)
             .cloned()
             .unwrap_or_default();
 
         let mut resolved_lifetime = b.lifetime;
         let mut resolved_scope_label = b.scope_label.clone();
-        let mut map_key_info = self.meta.map_keys.get(&req_owner_key).cloned();
+        let mut map_key_info = self.meta.map_keys.get(meta_owner_key).cloned();
         let mut map_key_fqcn_opt: Option<String> = None;
         let mut has_unresolved_ann = false;
-        if let Some(raw_anns) = self.meta.unresolved_anns.get(&req_owner_key) {
+        if let Some(raw_anns) = self.meta.unresolved_anns.get(meta_owner_key) {
             for (ann_name, ann_args) in raw_anns {
                 let (fq_opt, _, _, _) =
                     resolve_classifier(ann_name, pkg, &self.facts.imports, sym, &self.owner.source_set);
@@ -1169,7 +1233,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 }
             }
         }
-        let has_syntax_err = self.meta.syntax_errors.contains(&req_owner_key);
+        let has_syntax_err = self.meta.syntax_errors.contains(meta_owner_key);
 
         let (reg_knowledge, reg_reason, reg_detail) = if has_syntax_err {
             (
@@ -1205,7 +1269,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         self.graph.record_node(
             reg_id.as_node_id(),
             "di_registration",
-            &b.decl_signature,
+            eff_decl_signature,
             reg_knowledge,
             reg_reason,
             reg_detail,
@@ -1579,6 +1643,23 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         owners: &FileOwners,
         req_ordinals: &mut BTreeMap<String, usize>,
     ) {
+        if let Some(aliases) = owners.binding_aliases.get(&req.owner_symbol) {
+            for alias_key in aliases {
+                let mut cloned = req.clone();
+                cloned.owner_symbol = alias_key.clone();
+                self.emit_request_inner(&cloned, owners, req_ordinals);
+            }
+            return;
+        }
+        self.emit_request_inner(req, owners, req_ordinals);
+    }
+
+    fn emit_request_inner(
+        &mut self,
+        req: &crate::model::di::DiRawRequestFact,
+        owners: &FileOwners,
+        req_ordinals: &mut BTreeMap<String, usize>,
+    ) {
         let pkg = self.pkg();
         let sym = &self.index.symbols;
         let (owner_node_id, req_family) =
@@ -1651,6 +1732,9 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     req.is_optional_lookup,
                 )
             };
+        // Preserve the top-level unwrapped request type (so `Lazy<Call.Factory>` reports
+        // `Call.Factory` while `Map<String, Provider<Handler>>` stays verbatim).
+        let display_requested_type = eff_lookup_raw.clone();
 
         // Normalize Dagger `Map<K, Provider<V>>` ONLY after verifying the map classifier FQCN
         // is genuinely `kotlin.collections.Map` or `java.util.Map` (never custom `Map` imports!).
@@ -1793,7 +1877,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 "is_conditional": req.is_conditional,
                 "is_collection": req.is_collection,
                 "is_optional_lookup": eff_optional_lookup,
-                "requested_type": req.requested_type,
+                "requested_type": display_requested_type,
                 "type_lookup_key": res_t.lookup_key,
                 "qualifier_key": qk,
                 "parameter_hint": req.parameter_hint,
@@ -1839,7 +1923,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 is_conditional: req.is_conditional,
                 is_collection: req.is_collection,
                 is_optional_lookup: eff_optional_lookup,
-                requested_type: req.requested_type.clone(),
+                requested_type: display_requested_type,
                 type_lookup_key: res_t.lookup_key,
                 qualifier_key: qk,
                 service_id,
@@ -1866,6 +1950,7 @@ pub fn resolve(
     let mut graph = GraphAccumulator::new();
     let index = RepositoryIndex::build(&sorted_facts, gradle, &mut graph);
     let reverse_edges = build_reverse_gradle_edges(gradle);
+    let scope_dsl_caller_scopes = collect_scope_dsl_caller_scopes(&sorted_facts, &index);
     let mut purpose_cache: BTreeMap<ModuleId, Purpose> = BTreeMap::new();
 
     for (intrinsic, di) in &sorted_facts {
@@ -1885,6 +1970,7 @@ pub fn resolve(
             opts,
             meta,
             base_purpose,
+            scope_dsl_caller_scopes: &scope_dsl_caller_scopes,
             graph: &mut graph,
         }
         .emit();
@@ -2275,7 +2361,10 @@ fn classify_edge_role(interp: &crate::model::gradle::ConfigurationInterpretation
         | ComponentKind::AndroidTest
         | ComponentKind::TestFixtures
         | ComponentKind::ScreenshotTest => EdgeRoleClass::TestOnly,
-        ComponentKind::Lint | ComponentKind::BaselineProfile | ComponentKind::Unknown => {
+        ComponentKind::Lint
+        | ComponentKind::BaselineProfile
+        | ComponentKind::NonRuntime
+        | ComponentKind::Unknown => {
             EdgeRoleClass::Unknown
         }
     }
@@ -2878,6 +2967,41 @@ fn resolve_named_const_qualifier(
     }
 
     // 3. Same-package top-level accessible constant within matching module ownership (when known).
+    if let Some((owner_part, const_part)) = cname.rsplit_once('.') {
+        let (owner_fq, _, _, _) =
+            resolve_classifier(owner_part, pkg, imports, sym, caller_ss);
+        let target_pkg_and_rel = owner_fq
+            .as_deref()
+            .and_then(|fq| {
+                if !pkg.is_empty() && fq.starts_with(pkg) {
+                    fq.strip_prefix(pkg)
+                        .and_then(|r| r.strip_prefix('.'))
+                        .map(|rel| (pkg.to_string(), rel.to_string()))
+                } else {
+                    fq.rsplit_once('.')
+                        .map(|(p, r)| (p.to_string(), r.to_string()))
+                }
+            });
+        if let Some((opkg, orel)) = target_pkg_and_rel
+            && let Some(entries) = sym.consts_by_pkg.get(&(opkg, const_part.to_string()))
+            && let Some((v, has_colon)) = pick_filtered(entries, &|entry| {
+                entry.owner_rel.as_deref() == Some(orel.as_str())
+                    && (!entry.is_private || entry.file_path == ctx.file_path)
+            })
+        {
+            return ResolvedQualifier {
+                qualifier: QualifierRef::Known {
+                    key: "Named".to_string(),
+                    args: vec![v.clone()],
+                },
+                registry_value: Some(v),
+                registry_has_colon: has_colon,
+                knowledge: Knowledge::Heuristic,
+                reason_code: Some(ReasonCode::UnresolvedSymbol),
+                reason_detail: sanitize_reason_detail("const_val_qualifier_nested"),
+            };
+        }
+    }
     if let Some(entries) = sym.consts_by_pkg.get(&(pkg.to_string(), cname.to_string()))
         && let Some((v, has_colon)) = pick_filtered(entries, &|entry| {
             is_accessible_top_level(entry)
@@ -2958,7 +3082,9 @@ impl Lookup<'_, '_> {
     {
         let (enum_fqcn, cls_know, cls_rsn, cls_detail) =
             resolve_classifier(enum_type, pkg, imports, sym, caller_ss);
-        let reg_val = enum_fqcn.as_ref().and_then(|fq| {
+        let mut enum_entry_verified = false;
+        let mut enum_overrides_to_string = false;
+        let enum_reg_val = enum_fqcn.as_ref().and_then(|fq| {
             let infos = sym.enums.get(fq)?;
             let visible: Vec<&EnumInfo> = infos
                 .iter()
@@ -2968,36 +3094,93 @@ impl Lookup<'_, '_> {
                 return None;
             }
             let info = visible[0];
-            if !info.overrides_to_string && info.entries.contains(entry) {
-                // Full Unicode lowercase matching JVM `Locale.ROOT`.
-                Some(entry.to_lowercase())
+            if info.entries.contains(entry) {
+                enum_entry_verified = true;
+                if !info.overrides_to_string {
+                    // Full Unicode lowercase matching JVM `Locale.ROOT`.
+                    Some(entry.to_lowercase())
+                } else {
+                    enum_overrides_to_string = true;
+                    None
+                }
             } else {
                 None
             }
         });
-        let reg_has_colon = reg_val.as_deref().is_some_and(|v| v.contains(':'));
-        let key = enum_fqcn.unwrap_or_else(|| enum_type.to_string());
-        let (know, rsn, detail) =
-            if reg_val.is_some() || matches!(cls_know, Knowledge::Heuristic | Knowledge::Unresolved)
-            {
-                (cls_know, cls_rsn, cls_detail)
-            } else {
+        if enum_entry_verified {
+            let reg_has_colon = enum_reg_val.as_deref().is_some_and(|v| v.contains(':'));
+            let key = enum_fqcn.unwrap_or_else(|| enum_type.to_string());
+            let (know, rsn, detail) = if enum_overrides_to_string {
                 (
                     Knowledge::Heuristic,
                     Some(ReasonCode::UnresolvedSymbol),
                     sanitize_reason_detail("enum_qualifier_unverified_to_string"),
                 )
+            } else {
+                (cls_know, cls_rsn, cls_detail)
             };
+            return ResolvedQualifier {
+                qualifier: QualifierRef::Known {
+                    key,
+                    args: vec![entry.to_string()],
+                },
+                registry_value: enum_reg_val,
+                registry_has_colon: reg_has_colon,
+                knowledge: know,
+                reason_code: rsn,
+                reason_detail: detail,
+            };
+        }
+        let const_match = enum_fqcn.as_ref().and_then(|fq| {
+            let (cpkgs, crel) = if !pkg.is_empty() && fq.starts_with(pkg) {
+                fq.strip_prefix(pkg)
+                    .and_then(|r| r.strip_prefix('.'))
+                    .map(|rel| (pkg.to_string(), rel.to_string()))?
+            } else {
+                fq.rsplit_once('.')
+                    .map(|(p, r)| (p.to_string(), r.to_string()))?
+            };
+            let entries = sym.consts_by_pkg.get(&(cpkgs, entry.to_string()))?;
+            let matched: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    e.owner_rel.as_deref() == Some(crel.as_str())
+                        && is_source_set_visible(&e.source_set, caller_ss)
+                        && (!e.is_private || e.file_path == const_ctx.file_path)
+                })
+                .collect();
+            if matched.len() == 1 {
+                matched[0]
+                    .value
+                    .clone()
+                    .map(|v| (v, matched[0].has_colon))
+            } else {
+                None
+            }
+        });
+        if let Some((v, has_colon)) = const_match {
+            return ResolvedQualifier {
+                qualifier: QualifierRef::Known {
+                    key: "Named".to_string(),
+                    args: vec![v.clone()],
+                },
+                registry_value: Some(v),
+                registry_has_colon: has_colon,
+                knowledge: Knowledge::Heuristic,
+                reason_code: Some(ReasonCode::UnresolvedSymbol),
+                reason_detail: sanitize_reason_detail("const_val_qualifier_nested"),
+            };
+        }
         return ResolvedQualifier {
-            qualifier: QualifierRef::Known {
-                key,
-                args: vec![entry.to_string()],
+            qualifier: QualifierRef::Unresolved {
+                reg_id: reg_id.clone(),
             },
-            registry_value: reg_val,
-            registry_has_colon: reg_has_colon,
-            knowledge: know,
-            reason_code: rsn,
-            reason_detail: detail,
+            registry_value: None,
+            registry_has_colon: false,
+            knowledge: Knowledge::Unresolved,
+            reason_code: cls_rsn.or(Some(ReasonCode::UnresolvedSymbol)),
+            reason_detail: cls_detail
+                .or_else(|| sanitize_reason_detail("enum_or_const_qualifier_unverified")),
         };
     }
 
@@ -3186,7 +3369,143 @@ fn resolve_ann_arg_token(token: &str, imports: &[DiRawImport]) -> String {
             }
         }
     }
+    if let Some((head, tail)) = t.split_once('.') {
+        for imp in imports {
+            if !imp.is_wildcard {
+                let eff = imp
+                    .alias
+                    .as_deref()
+                    .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
+                if eff == head {
+                    return format!("{}.{tail}", imp.path);
+                }
+            }
+        }
+    }
     t.to_string()
+}
+
+fn collect_scope_dsl_caller_scopes(
+    sorted_facts: &[(&IntrinsicFile, &DiFileFacts)],
+    index: &RepositoryIndex<'_>,
+) -> BTreeMap<DiModuleId, Vec<ResolvedScopeOption>> {
+    let mut scopes: BTreeMap<DiModuleId, Vec<ResolvedScopeOption>> = BTreeMap::new();
+    let mut edges: Vec<(DiModuleId, DiModuleId)> = Vec::new();
+    let empty_tps: BTreeSet<String> = BTreeSet::new();
+
+    for (intrinsic, di) in sorted_facts {
+        let Some(owner) = index.owners.get(intrinsic.path.as_str()) else {
+            continue;
+        };
+        if di.has_java_di_signal || owner.is_plugin_build {
+            continue;
+        }
+        let pkg = di.package_name.as_deref().unwrap_or("");
+        let mod_id_by_sym: BTreeMap<&str, DiModuleId> = di
+            .modules
+            .iter()
+            .enumerate()
+            .filter_map(|(m_idx, m)| {
+                index
+                    .module_ids
+                    .get(&(intrinsic.path.as_str().to_string(), m_idx))
+                    .cloned()
+                    .map(|id| (m.symbol.as_str(), id))
+            })
+            .collect();
+        let lookup = Lookup {
+            pkg,
+            imports: &di.imports,
+            symbols: &index.symbols,
+            source_set: &owner.source_set,
+            type_params: &empty_tps,
+        };
+        for (call_idx, call) in di.custom_calls.iter().enumerate() {
+            if !call.type_args.is_empty() || call.type_arg.is_some() {
+                continue;
+            }
+            let targets = resolve_koin_extension_targets(
+                &call.callee,
+                pkg,
+                &di.imports,
+                &index.symbols,
+                &owner.module_id,
+                &owner.source_set,
+            );
+            if targets.is_empty() {
+                continue;
+            }
+            match call.koin_scope_raw.as_deref() {
+                Some("__scope_dsl_inherited__") => {
+                    if let Some(caller_id) = mod_id_by_sym.get(call.owner_module_symbol.as_str()) {
+                        for target_id in targets {
+                            edges.push((caller_id.clone(), target_id));
+                        }
+                    }
+                }
+                Some(raw) => {
+                    let fake_owner = format!("{}:ext_scope", intrinsic.path.as_str());
+                    let fake_reg = DiRegistrationId::new(&fake_owner, &call.callee, call_idx);
+                    let const_ctx = ConstLookupCtx {
+                        file_path: intrinsic.path.as_str(),
+                        owner_rel: owner_rel_from_symbol(Some(&call.owner_module_symbol), pkg),
+                        owner_mod: owner.module_id.as_ref(),
+                    };
+                    let (ks, reg_val, has_colon) =
+                        lookup.koin_scope(Some(raw), &fake_reg, &const_ctx);
+                    let key = match &ks {
+                        KoinScope::Root => "root".to_string(),
+                        KoinScope::Unknown => "unknown".to_string(),
+                        KoinScope::Qualified { qualifier } => {
+                            let qk = qualifier.qualifier_key();
+                            if qk.contains("unresolved") {
+                                format!("raw:{raw}")
+                            } else {
+                                qk
+                            }
+                        }
+                    };
+                    let opt = ResolvedScopeOption {
+                        key,
+                        scope: ks,
+                        reg_val,
+                        has_colon,
+                    };
+                    for target_id in targets {
+                        let list = scopes.entry(target_id).or_default();
+                        if !list.iter().any(|e| e.key == opt.key) {
+                            list.push(opt.clone());
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    for _ in 0..=edges.len() {
+        let mut changed = false;
+        for (parent, child) in &edges {
+            let Some(parent_scopes) = scopes.get(parent).cloned() else {
+                continue;
+            };
+            let child_list = scopes.entry(child.clone()).or_default();
+            for opt in parent_scopes {
+                if !child_list.iter().any(|e| e.key == opt.key) {
+                    child_list.push(opt);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for list in scopes.values_mut() {
+        list.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+    scopes
 }
 
 /// Maps a Kotlin FQCN to its JVM binary name (`Outer$Inner`), returning `None` if nesting
@@ -3308,8 +3627,12 @@ fn resolve_koin_extension_targets(
             fq_candidates.push(imp.path.clone());
         }
     }
-    if fq_candidates.is_empty() && !pkg.is_empty() {
-        fq_candidates.push(format!("{pkg}.{cleaned}"));
+    if fq_candidates.is_empty() {
+        if pkg.is_empty() {
+            fq_candidates.push(cleaned.to_string());
+        } else {
+            fq_candidates.push(format!("{pkg}.{cleaned}"));
+        }
     }
 
     let mut matched = Vec::new();

@@ -580,6 +580,7 @@ fn scope_label(component: ComponentKind, role: DepRole) -> &'static str {
         DepRole::CompileOnly => "compile-only",
         DepRole::RuntimeOnly => "runtime-only",
         DepRole::Processor => "processor",
+        DepRole::NonRuntime => "other",
         _ => "other",
     }
 }
