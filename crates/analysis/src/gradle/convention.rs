@@ -194,8 +194,8 @@ pub fn extract_java_plugin_source(
                         && named[1].kind() == "string_literal"
                         && let StringExpr::Literal(val) =
                             parse_raw_quoted_string(node_text(named[1], source), false)
-                        && let name = node_text(named[0], source).trim()
                     {
+                        let name = node_text(named[0], source).trim();
                         let mut full = Vec::with_capacity(scope.len() + 1);
                         full.extend(scope.iter().cloned());
                         full.push(name.to_string());

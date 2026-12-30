@@ -668,6 +668,29 @@ fn walk_kotlin(
 
         let next_cond = conditional || is_conditional_kind(kind);
 
+        if matches!(kind, "binary_expression" | "call_expression")
+            && matches!(ctx, BlockCtx::TopLevel)
+            && let Some((root_ident, lambda_node)) =
+                crate::gradle::match_kotlin_agp_configure(node, source)
+        {
+            if !root_ident_shadowed(
+                &[PathSeg::Ident(root_ident)],
+                shadowed,
+                &arena,
+                local_head,
+            ) {
+                push_seq(
+                    &mut stack,
+                    lambda_node,
+                    BlockCtx::Android,
+                    conditional,
+                    shadowed,
+                    local_head,
+                );
+            }
+            continue;
+        }
+
         match kind {
             "assignment"
                 if handle_kotlin_assignment(
@@ -683,50 +706,6 @@ fn walk_kotlin(
                     obs_bytes,
                 )? =>
             {
-                continue;
-            }
-            "binary_expression"
-                if matches!(ctx, BlockCtx::TopLevel)
-                    && let Some((root_ident, lambda_node)) =
-                        crate::gradle::match_kotlin_agp_configure(node, source) =>
-            {
-                if !root_ident_shadowed(
-                    &[PathSeg::Ident(root_ident)],
-                    shadowed,
-                    &arena,
-                    local_head,
-                ) {
-                    push_seq(
-                        &mut stack,
-                        lambda_node,
-                        BlockCtx::Android,
-                        conditional,
-                        shadowed,
-                        local_head,
-                    );
-                }
-                continue;
-            }
-            "call_expression"
-                if matches!(ctx, BlockCtx::TopLevel)
-                    && let Some((root_ident, lambda_node)) =
-                        crate::gradle::match_kotlin_agp_configure(node, source) =>
-            {
-                if !root_ident_shadowed(
-                    &[PathSeg::Ident(root_ident)],
-                    shadowed,
-                    &arena,
-                    local_head,
-                ) {
-                    push_seq(
-                        &mut stack,
-                        lambda_node,
-                        BlockCtx::Android,
-                        conditional,
-                        shadowed,
-                        local_head,
-                    );
-                }
                 continue;
             }
             "call_expression"
