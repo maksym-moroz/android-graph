@@ -1,8 +1,9 @@
-//! Hilt/Dagger/JSR-330 and Koin DI Phase A extractor and Phase B resolver.
+//! Hilt/Dagger/JSR-330, Metro, and Koin DI Phase A extractor and Phase B resolver.
 
-mod dagger;
+mod annotation_di;
 mod koin;
 mod kotlin_ast;
+mod metro;
 mod resolve;
 mod types;
 
@@ -40,6 +41,7 @@ pub(crate) fn extract_file(
         bindings: Vec::new(),
         requests: Vec::new(),
         custom_calls: Vec::new(),
+        diags: Vec::new(),
         has_java_di_signal: false,
         has_koin_delegated_injection: false,
         has_koin_compose_injection: false,
@@ -81,6 +83,7 @@ pub(crate) fn extract_file(
                     bindings: Vec::new(),
                     requests: Vec::new(),
                     custom_calls: Vec::new(),
+                    diags: Vec::new(),
                     has_java_di_signal,
                     has_koin_delegated_injection: false,
                     has_koin_compose_injection: false,
@@ -101,7 +104,7 @@ pub(crate) fn extract_file(
             let const_strings = decls.const_strings;
             let decl_meta = decls.meta_annotations;
 
-            let dagger_out = dagger::extract_dagger(
+            let ann_out = annotation_di::extract_annotation_di(
                 syntax,
                 source,
                 package_name.as_deref(),
@@ -117,17 +120,17 @@ pub(crate) fn extract_file(
             );
 
             let mut annotations = decl_meta;
-            annotations.extend(dagger_out.raw_annotations);
-            annotations.extend(dagger_out.meta_annotations);
+            annotations.extend(ann_out.raw_annotations);
+            annotations.extend(ann_out.meta_annotations);
             annotations.extend(koin_out.meta_annotations);
 
-            let mut modules = dagger_out.modules;
+            let mut modules = ann_out.modules;
             modules.extend(koin_out.modules);
 
-            let mut bindings = dagger_out.bindings;
+            let mut bindings = ann_out.bindings;
             bindings.extend(koin_out.bindings);
 
-            let mut requests = dagger_out.requests;
+            let mut requests = ann_out.requests;
             requests.extend(koin_out.requests);
 
             let status = if syntax.has_errors() {
@@ -147,6 +150,7 @@ pub(crate) fn extract_file(
                     bindings,
                     requests,
                     custom_calls: koin_out.custom_calls,
+                    diags: ann_out.diags,
                     has_java_di_signal: false,
                     has_koin_delegated_injection: koin_out.has_delegated_injection,
                     has_koin_compose_injection: koin_out.has_compose_injection,

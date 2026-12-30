@@ -346,15 +346,36 @@ pub fn normalize_type_arg(raw: &str) -> &str {
     s.strip_suffix('?').unwrap_or(s).trim()
 }
 
-/// Unwraps verified Dagger/JSR-330 wrappers (`dagger.Lazy<T>`, `javax/jakarta.inject.Provider<T>`,
-/// `Provider<Lazy<T>>`), while preserving `java.util.Optional<T>` with `is_optional_lookup = true`.
+/// Unwraps verified DI wrappers (`dagger.Lazy<T>`, `javax/jakarta/metro.inject.Provider<T>`,
+/// `Provider<Lazy<T>>`, and — when enabled for Metro — `kotlin.Lazy<T>` and `() -> T` /
+/// `() -> Lazy<T>`), while preserving `java.util.Optional<T>` with `is_optional_lookup = true`.
 ///
-/// Never unwraps `kotlin.Lazy`, `Result`, `Flow`, or arbitrary `Provider` classes.
-pub fn unwrap_dagger_wrapper(
+/// Never unwraps `kotlin.Lazy` for Dagger/Hilt, never unwraps `(A) -> R` or `suspend () -> R`,
+/// and never unwraps `Result`, `Flow`, or arbitrary `Provider` classes.
+pub fn unwrap_di_wrapper(
     raw_type: &str,
+    allow_kotlin_lazy: bool,
+    allow_fn_provider: bool,
     resolve_wrapper_fqcn: impl Fn(&str) -> Option<String>,
 ) -> (RequestKind, String, bool) {
     let cleaned = normalize_type_arg(raw_type);
+    if allow_fn_provider && let Some(ret) = strip_zero_arg_fn_type(cleaned) {
+        let inner = normalize_type_arg(ret);
+        let (inner_base, inner_args) = split_type_and_args(inner);
+        if inner_args.len() == 1 {
+            let inner_fq = resolve_wrapper_fqcn(inner_base);
+            if inner_fq.as_deref() == Some("dagger.Lazy")
+                || (allow_kotlin_lazy && inner_fq.as_deref() == Some("kotlin.Lazy"))
+            {
+                return (
+                    RequestKind::ProviderOfLazy,
+                    normalize_type_arg(inner_args[0]).to_string(),
+                    false,
+                );
+            }
+        }
+        return (RequestKind::Provider, inner.to_string(), false);
+    }
     let (base, args) = split_type_and_args(cleaned);
     if args.len() != 1 {
         return (RequestKind::Direct, cleaned.to_string(), false);
@@ -365,16 +386,22 @@ pub fn unwrap_dagger_wrapper(
     let inner = normalize_type_arg(args[0]);
     match fqcn.as_str() {
         "dagger.Lazy" => (RequestKind::Lazy, inner.to_string(), false),
-        "javax.inject.Provider" | "jakarta.inject.Provider" | "dagger.internal.Provider" => {
+        "kotlin.Lazy" if allow_kotlin_lazy => (RequestKind::Lazy, inner.to_string(), false),
+        "javax.inject.Provider"
+        | "jakarta.inject.Provider"
+        | "dagger.internal.Provider"
+        | "dev.zacsweers.metro.Provider" => {
             let (inner_base, inner_args) = split_type_and_args(inner);
-            if inner_args.len() == 1
-                && resolve_wrapper_fqcn(inner_base).as_deref() == Some("dagger.Lazy")
-            {
-                let nested = normalize_type_arg(inner_args[0]);
-                (RequestKind::ProviderOfLazy, nested.to_string(), false)
-            } else {
-                (RequestKind::Provider, inner.to_string(), false)
+            if inner_args.len() == 1 {
+                let inner_fq = resolve_wrapper_fqcn(inner_base);
+                if inner_fq.as_deref() == Some("dagger.Lazy")
+                    || (allow_kotlin_lazy && inner_fq.as_deref() == Some("kotlin.Lazy"))
+                {
+                    let nested = normalize_type_arg(inner_args[0]);
+                    return (RequestKind::ProviderOfLazy, nested.to_string(), false);
+                }
             }
+            (RequestKind::Provider, inner.to_string(), false)
         }
         "java.util.Optional" | "com.google.common.base.Optional" => {
             // Preserve Optional<T> itself as the requested type, tagged optional_lookup = true.
@@ -382,6 +409,43 @@ pub fn unwrap_dagger_wrapper(
         }
         _ => (RequestKind::Direct, cleaned.to_string(), false),
     }
+}
+
+/// Strips a top-level zero-arg non-suspend Kotlin function type `() -> R` (including outer parens).
+/// Rejects `(A) -> R`, `Receiver.() -> R`, and `suspend () -> R`.
+pub fn strip_zero_arg_fn_type(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    loop {
+        if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            // Only strip if the opening `(` matches the final `)` (not `() -> (A)`).
+            let mut depth = 0usize;
+            let mut wraps_all = true;
+            for (i, ch) in s.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && i + 1 < s.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_all {
+                s = inner.trim();
+                continue;
+            }
+        }
+        break;
+    }
+    if s.starts_with("suspend") {
+        return None;
+    }
+    let after_empty_params = s.strip_prefix("()")?.trim_start();
+    let ret = after_empty_params.strip_prefix("->")?.trim();
+    (!ret.is_empty()).then_some(ret)
 }
 
 /// Kotlin specification default imports (never hardcode Android types like Context/Activity/CoroutineDispatcher).
@@ -538,6 +602,30 @@ pub fn is_known_non_di_annotation(simple_or_fqcn: &str) -> bool {
             | "SerialName"
             | "Serializable"
             | "Assisted"
+    )
+}
+
+/// Returns `true` for known Metro structural annotations handled directly.
+pub fn is_known_metro_structural_annotation(simple_or_fqcn: &str) -> bool {
+    let short = simple_or_fqcn.rsplit('.').next().unwrap_or(simple_or_fqcn);
+    matches!(
+        simple_or_fqcn,
+        "DependencyGraph.Factory" | "GraphExtension.Factory" | "ContributesGraphExtension.Factory"
+    ) || matches!(
+        short,
+        "DependencyGraph"
+            | "GraphExtension"
+            | "ContributesGraphExtension"
+            | "BindingContainer"
+            | "ContributesTo"
+            | "ContributesBinding"
+            | "ContributesIntoSet"
+            | "ContributesIntoMap"
+            | "SingleIn"
+            | "Includes"
+            | "Origin"
+            | "DefaultBinding"
+            | "OptionalBinding"
     )
 }
 

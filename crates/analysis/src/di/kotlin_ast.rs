@@ -358,17 +358,142 @@ pub fn clean_type_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
-/// Resolves a framework annotation name respecting explicit imports and import aliases.
-/// Returns `(resolved_short_name, contradicted_by_explicit_import)`.
-pub fn resolve_framework_ann(imports: &[DiRawImport], ann_name: &str) -> (String, bool) {
-    if ann_name.contains('.') {
-        let short = annotation_short_name(ann_name).to_string();
-        let is_known_pkg = ann_name.starts_with("javax.inject.")
-            || ann_name.starts_with("jakarta.inject.")
-            || ann_name.starts_with("dagger.")
-            || ann_name.starts_with("androidx.hilt.");
-        return (short, !is_known_pkg);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnnotationOrigin {
+    Metro,
+    Hilt,
+    Dagger,
+    Jsr330,
+    Unqualified,
+    Contradicted,
+}
+
+impl AnnotationOrigin {
+    pub const fn is_contradicted(self) -> bool {
+        matches!(self, Self::Contradicted)
     }
+}
+
+fn origin_for_fqcn(fqcn: &str) -> AnnotationOrigin {
+    if fqcn.starts_with("dev.zacsweers.metro.") {
+        AnnotationOrigin::Metro
+    } else if fqcn.starts_with("dagger.hilt.") || fqcn.starts_with("androidx.hilt.") {
+        AnnotationOrigin::Hilt
+    } else if fqcn.starts_with("dagger.") {
+        AnnotationOrigin::Dagger
+    } else if fqcn.starts_with("javax.inject.") || fqcn.starts_with("jakarta.inject.") {
+        AnnotationOrigin::Jsr330
+    } else {
+        AnnotationOrigin::Contradicted
+    }
+}
+
+fn is_known_metro_simple_name(name: &str) -> bool {
+    matches!(
+        name,
+        "DependencyGraph"
+            | "DependencyGraph.Factory"
+            | "GraphExtension"
+            | "GraphExtension.Factory"
+            | "ContributesGraphExtension"
+            | "ContributesGraphExtension.Factory"
+            | "BindingContainer"
+            | "ContributesTo"
+            | "ContributesBinding"
+            | "ContributesIntoSet"
+            | "ContributesIntoMap"
+            | "SingleIn"
+            | "Includes"
+            | "Origin"
+            | "DefaultBinding"
+            | "OptionalBinding"
+            | "Provides"
+            | "Binds"
+            | "BindsOptionalOf"
+            | "Multibinds"
+            | "IntoSet"
+            | "ElementsIntoSet"
+            | "IntoMap"
+            | "StringKey"
+            | "IntKey"
+            | "LongKey"
+            | "ClassKey"
+            | "MapKey"
+            | "Inject"
+            | "Assisted"
+            | "AssistedInject"
+            | "AssistedFactory"
+            | "Qualifier"
+            | "Scope"
+            | "Named"
+            | "Provider"
+    )
+}
+
+/// Resolves a DI annotation name respecting explicit imports, import aliases, wildcards,
+/// and nested annotation owners (e.g. `DependencyGraph.Factory` when `DependencyGraph` is imported).
+pub fn resolve_di_annotation(imports: &[DiRawImport], ann_name: &str) -> (String, AnnotationOrigin) {
+    if let Some((head, tail)) = ann_name.split_once('.') {
+        // Check whether `head` is an explicit import/alias (e.g., `DependencyGraph.Factory`).
+        for imp in imports {
+            if imp.is_wildcard {
+                continue;
+            }
+            let eff = imp
+                .alias
+                .as_deref()
+                .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
+            if eff == head {
+                let target_head = imp.path.rsplit('.').next().unwrap_or(imp.path.as_str());
+                let resolved = format!("{target_head}.{tail}");
+                return (resolved, origin_for_fqcn(&imp.path));
+            }
+        }
+        // Check whether this is a fully-qualified annotation path.
+        let origin = origin_for_fqcn(ann_name);
+        if origin != AnnotationOrigin::Contradicted {
+            // Preserve nested names like `dev.zacsweers.metro.DependencyGraph.Factory`.
+            let short = if tail.contains('.') {
+                ann_name.rsplit_once('.').map_or(annotation_short_name(ann_name), |(p, last)| {
+                    if let Some(prev) = p.rsplit('.').next()
+                        && prev.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        let start = ann_name.len() - prev.len() - 1 - last.len();
+                        &ann_name[start..]
+                    } else {
+                        last
+                    }
+                })
+            } else {
+                annotation_short_name(ann_name)
+            };
+            return (short.to_string(), origin);
+        }
+        // Handle bare nested annotation names under wildcard `import dev.zacsweers.metro.*`
+        // (e.g., `DependencyGraph.Factory`).
+        if is_known_metro_simple_name(ann_name) {
+            let has_metro_wild = imports
+                .iter()
+                .any(|i| i.is_wildcard && i.path.trim_end_matches(".*") == "dev.zacsweers.metro");
+            let has_dagger_wild = imports.iter().any(|i| {
+                i.is_wildcard
+                    && (i.path.starts_with("dagger.")
+                        || i.path.starts_with("javax.inject")
+                        || i.path.starts_with("jakarta.inject"))
+            });
+            if has_metro_wild && !has_dagger_wild {
+                return (ann_name.to_string(), AnnotationOrigin::Metro);
+            }
+            if head.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && !tail.contains('.')
+            {
+                return (ann_name.to_string(), AnnotationOrigin::Unqualified);
+            }
+        }
+        return (annotation_short_name(ann_name).to_string(), AnnotationOrigin::Contradicted);
+    }
+
     for imp in imports {
         if imp.is_wildcard {
             continue;
@@ -384,14 +509,25 @@ pub fn resolve_framework_ann(imports: &[DiRawImport], ann_name: &str) -> (String
                 .next()
                 .unwrap_or(imp.path.as_str())
                 .to_string();
-            let is_known_pkg = imp.path.starts_with("javax.inject.")
-                || imp.path.starts_with("jakarta.inject.")
-                || imp.path.starts_with("dagger.")
-                || imp.path.starts_with("androidx.hilt.");
-            return (target_short, !is_known_pkg);
+            return (target_short, origin_for_fqcn(&imp.path));
         }
     }
-    (ann_name.to_string(), false)
+
+    let has_metro_wild = imports
+        .iter()
+        .any(|i| i.is_wildcard && i.path.trim_end_matches(".*") == "dev.zacsweers.metro");
+    let has_other_di_wild = imports.iter().any(|i| {
+        i.is_wildcard
+            && (i.path.starts_with("dagger.")
+                || i.path.starts_with("javax.inject")
+                || i.path.starts_with("jakarta.inject")
+                || i.path.starts_with("androidx.hilt"))
+    });
+    if has_metro_wild && !has_other_di_wild && is_known_metro_simple_name(ann_name) {
+        return (ann_name.to_string(), AnnotationOrigin::Metro);
+    }
+
+    (ann_name.to_string(), AnnotationOrigin::Unqualified)
 }
 
 /// Decodes standard Kotlin string escape sequences (including `\uXXXX`) uniformly for AST and raw paths.
@@ -704,6 +840,114 @@ pub fn property_declared_type(prop_node: Node<'_>, source: &str) -> Option<Strin
         }
     }
     None
+}
+
+/// Extracts the receiver type of a `property_declaration` (type appearing before `variable_declaration`).
+pub fn property_receiver_type(prop_node: Node<'_>, source: &str) -> Option<String> {
+    let var_decl = first_child_of_kind(prop_node, "variable_declaration")?;
+    let var_start = var_decl.start_byte();
+    let mut cursor = prop_node.walk();
+    let mut last_type = None;
+    for child in prop_node.children(&mut cursor) {
+        if child.start_byte() >= var_start {
+            break;
+        }
+        if matches!(
+            child.kind(),
+            "user_type" | "nullable_type" | "type" | "parenthesized_type"
+        ) {
+            last_type = Some(clean_type_text(node_text(child, source)));
+        }
+    }
+    last_type
+}
+
+/// Extracts `@receiver:...` annotations and annotations attached to a member's receiver type node.
+pub fn extract_receiver_annotations(
+    syntax: &ParsedSyntax,
+    decl_node: Node<'_>,
+    source: &str,
+) -> Vec<DiRawAnnotation> {
+    let mut out: Vec<DiRawAnnotation> = extract_annotations(syntax, decl_node, source)
+        .into_iter()
+        .filter(|a| a.use_site_target.as_deref() == Some("receiver"))
+        .collect();
+    let boundary = decl_node
+        .child_by_field_name("name")
+        .or_else(|| first_child_of_kind(decl_node, "variable_declaration"))
+        .map(|n| n.start_byte())
+        .unwrap_or(0);
+    let mut c = decl_node.walk();
+    for ch in decl_node.children(&mut c) {
+        if ch.start_byte() >= boundary {
+            break;
+        }
+        if matches!(ch.kind(), "user_type" | "nullable_type" | "type" | "parenthesized_type") {
+            let mut stack = vec![ch];
+            while let Some(n) = stack.pop() {
+                if n.kind() == "annotation" {
+                    out.extend(parse_annotation_node(syntax, n, source));
+                    continue;
+                }
+                let mut nc = n.walk();
+                let kids: Vec<Node<'_>> = n.children(&mut nc).collect();
+                for k in kids.into_iter().rev() {
+                    stack.push(k);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts direct supertype declarations from a Kotlin class/object/interface header.
+pub fn extract_class_supertypes(node: Node<'_>, source: &str) -> Vec<String> {
+    let Some(ds) = first_child_of_kind(node, "delegation_specifiers") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut c = ds.walk();
+    for spec in ds.children(&mut c) {
+        if spec.kind() != "delegation_specifier" {
+            continue;
+        }
+        let mut sc = spec.walk();
+        for ch in spec.children(&mut sc) {
+            if !ch.is_named() || is_kotlin_comment(ch) {
+                continue;
+            }
+            match ch.kind() {
+                "constructor_invocation" => {
+                    if let Some(ty) = ch.children(&mut ch.walk()).find(|t| {
+                        matches!(t.kind(), "user_type" | "type" | "nullable_type")
+                    }) {
+                        let cleaned = clean_type_text(node_text(ty, source));
+                        if !cleaned.is_empty() {
+                            out.push(cleaned);
+                        }
+                    }
+                }
+                "explicit_delegation" => {
+                    if let Some(ty) = ch.children(&mut ch.walk()).find(|t| {
+                        matches!(t.kind(), "user_type" | "type" | "nullable_type")
+                    }) {
+                        let cleaned = clean_type_text(node_text(ty, source));
+                        if !cleaned.is_empty() {
+                            out.push(cleaned);
+                        }
+                    }
+                }
+                "user_type" | "type" | "nullable_type" => {
+                    let cleaned = clean_type_text(node_text(ch, source));
+                    if !cleaned.is_empty() {
+                        out.push(cleaned);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Extracts property name from a `property_declaration`.
@@ -1240,8 +1484,8 @@ fn record_meta_annotation_decls(
     meta_anns: &mut Vec<DiRawAnnotation>,
 ) {
     for ann in anns {
-        let (resolved_short, contradicted) = resolve_framework_ann(imports, &ann.name);
-        if contradicted {
+        let (resolved_short, origin) = resolve_di_annotation(imports, &ann.name);
+        if origin.is_contradicted() {
             continue;
         }
         if resolved_short == "Qualifier" {
@@ -1442,6 +1686,17 @@ pub fn recover_annotated_type_decl<'a>(
         return Some(RecoveredAnnotatedDecl {
             anns,
             kind: "class",
+            name,
+            body,
+        });
+    }
+    if lhs_text == "fun"
+        && op_text == "interface"
+        && let Some((name, body)) = extract_call_name_and_lambda(rhs, source)
+    {
+        return Some(RecoveredAnnotatedDecl {
+            anns,
+            kind: "interface",
             name,
             body,
         });

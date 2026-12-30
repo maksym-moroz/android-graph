@@ -488,6 +488,15 @@ pub struct DiRawCustomCall {
     pub span: Span,
 }
 
+/// Typed Phase A diagnostic signal emitted without smuggling `__di_meta:*` strings.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiRawDiag {
+    pub message_key: String,
+    pub owner_symbol: String,
+    pub detail: String,
+    pub span: Span,
+}
+
 /// Intrinsic Phase A DI facts (raw symbolic syntax — relinked in Phase B).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiFileFacts {
@@ -501,6 +510,8 @@ pub struct DiFileFacts {
     pub requests: Vec<DiRawRequestFact>,
     #[serde(default)]
     pub custom_calls: Vec<DiRawCustomCall>,
+    #[serde(default)]
+    pub diags: Vec<DiRawDiag>,
     pub has_java_di_signal: bool,
     pub has_koin_delegated_injection: bool,
     pub has_koin_compose_injection: bool,

@@ -22,7 +22,8 @@ use crate::di::types::{
     extract_source_set_from_path, fallback_build_id, is_gradle_build_logic_path,
     is_test_source_set, koin_jvm_classifier_name, kotlin_default_import_fqcn, make_di_diagnostic,
     module_or_root_key, normalize_type_arg, sanitize_reason_detail, split_type_and_args,
-    split_type_and_args_with_suffix, strip_balanced_generics, unwrap_dagger_wrapper,
+    split_type_and_args_with_suffix, strip_balanced_generics, strip_zero_arg_fn_type,
+    unwrap_di_wrapper,
 };
 use crate::id::{
     BuildId, DeclarationId, DiImplId, DiModuleId, DiRegistrationId, DiRequestId, DiServiceId,
@@ -120,6 +121,9 @@ struct SymbolIndex<'a> {
     /// Koin module symbol -> list of `(DiModuleId, module_id, source_set)`.
     koin_modules_by_symbol: BTreeMap<String, Vec<(DiModuleId, Option<ModuleId>, String)>>,
     koin_modules_by_short: BTreeMap<String, Vec<(DiModuleId, Option<ModuleId>, String)>>,
+    /// Metro graph/extension/binding-container symbol -> list of `(DiModuleId, module_id, source_set)`.
+    metro_containers_by_symbol: BTreeMap<String, Vec<(DiModuleId, Option<ModuleId>, String)>>,
+    metro_containers_by_short: BTreeMap<String, Vec<(DiModuleId, Option<ModuleId>, String)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -612,10 +616,28 @@ impl<'a> RepositoryIndex<'a> {
                             .or_default()
                             .push(entry);
                     }
-                    DiModuleKind::DaggerModule
-                    | DiModuleKind::MetroGraph
+                    DiModuleKind::DaggerModule => {}
+                    DiModuleKind::MetroGraph
                     | DiModuleKind::MetroGraphExtension
-                    | DiModuleKind::MetroBindingContainer => {}
+                    | DiModuleKind::MetroBindingContainer => {
+                        let short = m
+                            .symbol
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(m.symbol.as_str())
+                            .to_string();
+                        let entry = (mod_id, owner.module_id.clone(), owner.source_set.clone());
+                        symbols
+                            .metro_containers_by_symbol
+                            .entry(m.symbol.clone())
+                            .or_default()
+                            .push(entry.clone());
+                        symbols
+                            .metro_containers_by_short
+                            .entry(short)
+                            .or_default()
+                            .push(entry);
+                    }
                 }
             }
         }
@@ -706,6 +728,36 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 DiagnosticLocation::Source {
                     path: self.path.clone(),
                     span: *span,
+                },
+                params,
+            ));
+        }
+
+        // Emit typed Phase A diagnostics (e.g. ambiguous Metro @ContributesBinding supertypes).
+        for (idx, d) in self.facts.diags.iter().enumerate() {
+            let reason_code = match d.message_key.as_str() {
+                "metro_ambiguous_contributed_supertype" => ReasonCode::AmbiguousBinding,
+                "metro_unsupported_contribution" => ReasonCode::UnsupportedExpression,
+                _ => ReasonCode::UnresolvedSymbol,
+            };
+            let mut params = BTreeMap::new();
+            params.insert(
+                "symbol".to_string(),
+                DiagnosticValue::String(d.owner_symbol.clone()),
+            );
+            params.insert(
+                "detail".to_string(),
+                DiagnosticValue::String(d.detail.clone()),
+            );
+            self.graph.insert_diag(make_di_diagnostic(
+                reason_code,
+                DiagnosticSeverity::Warning,
+                &d.message_key,
+                &format!("{}:{}", self.path.as_str(), d.owner_symbol),
+                idx,
+                DiagnosticLocation::Source {
+                    path: self.path.clone(),
+                    span: d.span,
                 },
                 params,
             ));
@@ -952,6 +1004,8 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 "purpose": purpose.as_str(),
                 "installed_in": m.installed_in,
                 "replaces": m.replaces,
+                "scopes": m.scopes,
+                "excludes": m.excludes,
                 "is_actual": m.is_actual,
             });
             self.graph.record_node(
@@ -995,38 +1049,78 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             }
 
             for (inc_idx, inc_ref) in m.includes.iter().enumerate() {
-                if let Some((target_id, know, rsn)) = resolve_koin_module_target(
-                    inc_ref,
-                    pkg,
-                    &self.facts.imports,
-                    sym,
-                    &self.owner.module_id,
-                    &self.owner.source_set,
-                ) {
-                    self.graph.record_edge(
-                        "includes",
-                        (mod_id.as_node_id(), target_id.as_node_id()),
-                        &inc_idx.to_string(),
-                        (know, rsn, rsn.and_then(|_| sanitize_reason_detail(inc_ref))),
-                        json!({"ref": inc_ref}),
-                        ev.clone(),
-                    );
-                } else {
-                    self.graph.insert_diag(make_di_diagnostic(
-                        ReasonCode::UnresolvedSymbol,
-                        DiagnosticSeverity::Warning,
-                        "koin_unresolved_include",
-                        &format!("{}:{}:include", self.path.as_str(), m.symbol),
-                        inc_idx,
-                        DiagnosticLocation::Source {
-                            path: self.path.clone(),
-                            span: m.span,
-                        },
-                        BTreeMap::from([(
-                            "target".to_string(),
-                            DiagnosticValue::String(inc_ref.clone()),
-                        )]),
-                    ));
+                match m.family {
+                    BindingFamily::Koin => {
+                        if let Some((target_id, know, rsn)) = resolve_koin_module_target(
+                            inc_ref,
+                            pkg,
+                            &self.facts.imports,
+                            sym,
+                            &self.owner.module_id,
+                            &self.owner.source_set,
+                        ) {
+                            self.graph.record_edge(
+                                "includes",
+                                (mod_id.as_node_id(), target_id.as_node_id()),
+                                &inc_idx.to_string(),
+                                (know, rsn, rsn.and_then(|_| sanitize_reason_detail(inc_ref))),
+                                json!({"ref": inc_ref}),
+                                ev.clone(),
+                            );
+                        } else {
+                            self.graph.insert_diag(make_di_diagnostic(
+                                ReasonCode::UnresolvedSymbol,
+                                DiagnosticSeverity::Warning,
+                                "koin_unresolved_include",
+                                &format!("{}:{}:include", self.path.as_str(), m.symbol),
+                                inc_idx,
+                                DiagnosticLocation::Source {
+                                    path: self.path.clone(),
+                                    span: m.span,
+                                },
+                                BTreeMap::from([(
+                                    "target".to_string(),
+                                    DiagnosticValue::String(inc_ref.clone()),
+                                )]),
+                            ));
+                        }
+                    }
+                    BindingFamily::Metro => {
+                        if let Some((target_id, know, rsn)) = resolve_metro_container_target(
+                            inc_ref,
+                            pkg,
+                            &self.facts.imports,
+                            sym,
+                            &self.owner.module_id,
+                            &self.owner.source_set,
+                        ) {
+                            self.graph.record_edge(
+                                "includes",
+                                (mod_id.as_node_id(), target_id.as_node_id()),
+                                &inc_idx.to_string(),
+                                (know, rsn, rsn.and_then(|_| sanitize_reason_detail(inc_ref))),
+                                json!({"ref": inc_ref}),
+                                ev.clone(),
+                            );
+                        } else {
+                            self.graph.insert_diag(make_di_diagnostic(
+                                ReasonCode::UnresolvedSymbol,
+                                DiagnosticSeverity::Warning,
+                                "metro_unresolved_include",
+                                &format!("{}:{}:include", self.path.as_str(), m.symbol),
+                                inc_idx,
+                                DiagnosticLocation::Source {
+                                    path: self.path.clone(),
+                                    span: m.span,
+                                },
+                                BTreeMap::from([(
+                                    "target".to_string(),
+                                    DiagnosticValue::String(inc_ref.clone()),
+                                )]),
+                            ));
+                        }
+                    }
+                    BindingFamily::Dagger => {}
                 }
             }
 
@@ -1262,7 +1356,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             (Knowledge::Declared, None, None)
         };
 
-        let reg_sem = json!({
+        let mut reg_sem = json!({
             "binding_family": b.family.as_str(),
             "origin_tag": b.origin_tag.as_str(),
             "binding_kind": b.binding_kind,
@@ -1277,6 +1371,16 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             "property_projection": is_property_projection,
             "conditional_candidates": cond_candidates,
         });
+        if !b.contributes_to.is_empty()
+            && let Some(obj) = reg_sem.as_object_mut()
+        {
+            obj.insert("contributes_to".to_string(), json!(b.contributes_to));
+        }
+        if !b.replaces.is_empty()
+            && let Some(obj) = reg_sem.as_object_mut()
+        {
+            obj.insert("replaces".to_string(), json!(b.replaces));
+        }
         self.graph.record_node(
             reg_id.as_node_id(),
             "di_registration",
@@ -1328,6 +1432,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                     "multibind_declaration" => "multibind_declaration",
                     "optional_binding" => "optional_binding",
                     "instance_binding" => "instance_binding",
+                    "contributes_binding" => "object_instance",
                     _ if is_deferred_callable => "callable_ref",
                     _ => "koin_lambda",
                 });
@@ -1396,12 +1501,11 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         if b.binding_kind == "alias"
             && let Some(ref alias_target) = b.alias_target
         {
-            let res_alias_t = lookup.resolve_type(alias_target, BindingFamily::Dagger);
-            let alias_q_raw = self
-                .meta
-                .dagger_alias_qualifiers
-                .get(&req_owner_key)
-                .map(|s| s.as_str());
+            let res_alias_t = lookup.resolve_type(alias_target, b.family);
+            let alias_q_raw = b
+                .alias_qualifier_raw
+                .as_deref()
+                .or_else(|| self.meta.dagger_alias_qualifiers.get(&req_owner_key).map(String::as_str));
             let res_alias_q = lookup.qualifier(alias_q_raw, &reg_id, &binding_const_ctx);
             let qk = res_alias_q.qualifier.qualifier_key();
             let alias_assessment = combine_knowledge(
@@ -1417,7 +1521,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 ),
             );
             let target_svc_id = self.graph.record_service(
-                BindingFamily::Dagger,
+                b.family,
                 alias_target,
                 &res_alias_t,
                 &qk,
@@ -1452,7 +1556,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
 
         for (exp_idx, exp) in b.exposures.iter().enumerate() {
             let mut map_key_unresolved = false;
-            let raw_type = if b.family == BindingFamily::Dagger {
+            let raw_type = if b.family.is_annotation_driven() {
                 match b.multibinding_kind.as_deref() {
                     Some("into_set") => format!("kotlin.collections.Set<{}>", exp.declared_type),
                     Some("elements_into_set") => exp.declared_type.clone(),
@@ -1480,7 +1584,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             let mut res_t = lookup.resolve_type(&raw_type, b.family);
             // Apply the same Phase B primitive vararg specialization to `@BindsInstance`
             // exposures as dependency requests (never specializing nullable elements!).
-            if b.family == BindingFamily::Dagger
+            if b.family.is_annotation_driven()
                 && b.binding_kind == "instance_binding"
                 && self
                     .meta
@@ -1676,6 +1780,10 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         let (owner_node_id, req_family) =
             if let Some((impl_id, fam)) = owners.implementations.get(&req.owner_symbol) {
                 (impl_id.clone(), *fam)
+            } else if let Some((mod_id, _)) = owners.modules.get(&req.owner_symbol)
+                && let Some(mod_proj) = self.graph.di_modules.get(mod_id.as_str())
+            {
+                (mod_id.as_node_id(), mod_proj.binding_family)
             } else if let Some(ft_id) = owners.framework_targets.get(&req.owner_symbol) {
                 (ft_id.clone(), BindingFamily::Dagger)
             } else {
@@ -1723,11 +1831,12 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
             type_params,
         };
 
+        let is_metro_req = req_family == BindingFamily::Metro;
         let (mut eff_req_kind, mut eff_lookup_raw, eff_optional_lookup) =
-            if req_family == BindingFamily::Dagger {
+            if req_family.is_annotation_driven() {
                 if req.request_kind == RequestKind::Direct {
-                    unwrap_dagger_wrapper(&req.requested_type, |short| {
-                        resolve_wrapper_fqcn(short, &self.facts.imports)
+                    unwrap_di_wrapper(&req.requested_type, is_metro_req, is_metro_req, |short| {
+                        resolve_wrapper_fqcn(short, &self.facts.imports, is_metro_req)
                     })
                 } else {
                     (
@@ -1747,10 +1856,10 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         // `Call.Factory` while `Map<String, Provider<Handler>>` stays verbatim).
         let display_requested_type = eff_lookup_raw.clone();
 
-        // Normalize Dagger `Map<K, Provider<V>>` ONLY after verifying the map classifier FQCN
-        // is genuinely `kotlin.collections.Map` or `java.util.Map` (never custom `Map` imports!).
+        // Normalize `Map<K, Provider<V>>` (and Metro `Map<K, () -> V>`) ONLY after verifying the
+        // map classifier FQCN is genuinely `kotlin.collections.Map` or `java.util.Map`.
         let mut unsupported_aggregate_reason: Option<(ReasonCode, String)> = None;
-        if req_family == BindingFamily::Dagger {
+        if req_family.is_annotation_driven() {
             let (base, args) = split_type_and_args(&eff_lookup_raw);
             let (base_fq, _, _, _) =
                 resolve_classifier(base, pkg, &self.facts.imports, sym, &self.owner.source_set);
@@ -1759,30 +1868,44 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 Some("kotlin.collections.Map" | "java.util.Map")
             );
             if is_std_map && args.len() == 2 {
-                let (vb, vargs) = split_type_and_args(normalize_type_arg(args[1]));
-                if vargs.len() == 1 {
-                    if let Some(wfq) = resolve_wrapper_fqcn(vb, &self.facts.imports) {
-                        if matches!(
-                            wfq.as_str(),
-                            "javax.inject.Provider" | "jakarta.inject.Provider"
-                        ) {
-                            eff_req_kind = RequestKind::Provider;
-                            eff_lookup_raw = format!(
-                                "kotlin.collections.Map<{}, {}>",
-                                args[0].trim(),
-                                normalize_type_arg(vargs[0])
-                            );
-                        } else {
+                let norm_val = normalize_type_arg(args[1]);
+                if is_metro_req && let Some(fn_ret) = strip_zero_arg_fn_type(norm_val) {
+                    eff_req_kind = RequestKind::Provider;
+                    eff_lookup_raw = format!(
+                        "kotlin.collections.Map<{}, {}>",
+                        args[0].trim(),
+                        normalize_type_arg(fn_ret)
+                    );
+                } else {
+                    let (vb, vargs) = split_type_and_args(norm_val);
+                    if vargs.len() == 1 {
+                        if let Some(wfq) =
+                            resolve_wrapper_fqcn(vb, &self.facts.imports, is_metro_req)
+                        {
+                            if matches!(
+                                wfq.as_str(),
+                                "javax.inject.Provider"
+                                    | "jakarta.inject.Provider"
+                                    | "dev.zacsweers.metro.Provider"
+                            ) {
+                                eff_req_kind = RequestKind::Provider;
+                                eff_lookup_raw = format!(
+                                    "kotlin.collections.Map<{}, {}>",
+                                    args[0].trim(),
+                                    normalize_type_arg(vargs[0])
+                                );
+                            } else {
+                                unsupported_aggregate_reason = Some((
+                                    ReasonCode::UnsupportedExpression,
+                                    "unsupported_map_value_wrapper".to_string(),
+                                ));
+                            }
+                        } else if vb == "Provider" || vb == "Lazy" {
                             unsupported_aggregate_reason = Some((
                                 ReasonCode::UnsupportedExpression,
-                                "unsupported_map_value_wrapper".to_string(),
+                                "unverified_map_value_wrapper".to_string(),
                             ));
                         }
-                    } else if vb == "Provider" || vb == "Lazy" {
-                        unsupported_aggregate_reason = Some((
-                            ReasonCode::UnsupportedExpression,
-                            "unverified_map_value_wrapper".to_string(),
-                        ));
                     }
                 }
             }
@@ -1791,7 +1914,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
         let mut res_t = lookup.resolve_type(&eff_lookup_raw, req_family);
         // Specialize `vararg counts: Count` where non-null `typealias Count = Int` -> `kotlin.IntArray`.
         // NEVER specialize nullable `Int?` or `typealias MaybeInt = Int?`!
-        if req_family == BindingFamily::Dagger
+        if req_family.is_annotation_driven()
             && self.meta.vararg_params.contains(&(
                 req.owner_symbol.clone(),
                 req.parameter_hint.clone().unwrap_or_default(),
@@ -1905,7 +2028,7 @@ impl<'a, 'facts> FileResolver<'a, 'facts> {
                 req_assessment.clone(),
                 req_ev.clone(),
             );
-            let edge_kind = if req_family == BindingFamily::Koin {
+            let edge_kind = if req_family.is_runtime_ordered() {
                 "resolves"
             } else {
                 "depends_on"
@@ -1986,6 +2109,8 @@ pub fn resolve(
         }
         .emit();
     }
+
+    resolve_metro_aggregation(&sorted_facts, &index, &mut graph);
 
     // Explicit ordinals 0..=3 are preserved even when earlier gaps are absent because
     // `make_di_diagnostic` embeds the ordinal in `DiagnosticId`.
@@ -2381,17 +2506,24 @@ fn classify_edge_role(interp: &crate::model::gradle::ConfigurationInterpretation
     }
 }
 
-fn resolve_wrapper_fqcn(short: &str, imports: &[DiRawImport]) -> Option<String> {
+fn resolve_wrapper_fqcn(
+    short: &str,
+    imports: &[DiRawImport],
+    allow_kotlin_lazy: bool,
+) -> Option<String> {
     if matches!(
         short,
         "dagger.Lazy"
             | "javax.inject.Provider"
             | "jakarta.inject.Provider"
+            | "dev.zacsweers.metro.Provider"
             | "java.util.Optional"
             | "com.google.common.base.Optional"
-    ) {
+    ) || (allow_kotlin_lazy && short == "kotlin.Lazy")
+    {
         return Some(short.to_string());
     }
+    let mut explicitly_imported = false;
     for imp in imports {
         if imp.is_wildcard {
             continue;
@@ -2400,18 +2532,33 @@ fn resolve_wrapper_fqcn(short: &str, imports: &[DiRawImport]) -> Option<String> 
             .alias
             .as_deref()
             .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
-        if eff == short
-            && matches!(
+        if eff == short {
+            explicitly_imported = true;
+            if matches!(
                 imp.path.as_str(),
                 "dagger.Lazy"
                     | "javax.inject.Provider"
                     | "jakarta.inject.Provider"
+                    | "dev.zacsweers.metro.Provider"
                     | "java.util.Optional"
                     | "com.google.common.base.Optional"
-            )
-        {
-            return Some(imp.path.clone());
+            ) || (allow_kotlin_lazy && imp.path == "kotlin.Lazy")
+            {
+                return Some(imp.path.clone());
+            }
         }
+    }
+    if allow_kotlin_lazy && !explicitly_imported && short == "Lazy" {
+        return Some("kotlin.Lazy".to_string());
+    }
+    if allow_kotlin_lazy
+        && !explicitly_imported
+        && short == "Provider"
+        && imports
+            .iter()
+            .any(|i| i.is_wildcard && i.path.trim_end_matches(".*") == "dev.zacsweers.metro")
+    {
+        return Some("dev.zacsweers.metro.Provider".to_string());
     }
     None
 }
@@ -2568,7 +2715,7 @@ impl<'a, 'facts> Lookup<'a, 'facts> {
         base_fqcn.as_ref().map(|fq| format!("{fq}{suffix_clean}"))
     };
 
-    if family == BindingFamily::Koin {
+    if family.is_runtime_ordered() {
         let lookup_key = full_fqcn
             .clone()
             .unwrap_or_else(|| format!("{base}{suffix_clean}"));
@@ -2595,13 +2742,18 @@ impl<'a, 'facts> Lookup<'a, 'facts> {
     let mut resolved_args = Vec::with_capacity(args.len());
     for arg in args {
         let trimmed_arg = normalize_type_arg(arg);
-        // Support verified Dagger `java.lang.Class<*>` (used by `@ClassKey`) without bypassing
-        // classifier identity or Koin erasure!
-        if trimmed_arg == "*" && base_fqcn.as_deref() == Some("java.lang.Class") {
+        // Support verified `java.lang.Class<*>` and Kotlin `kotlin.reflect.KClass<*>`
+        // (used by Dagger/Metro `@ClassKey`) without bypassing classifier identity or Koin erasure!
+        if trimmed_arg == "*"
+            && matches!(
+                base_fqcn.as_deref(),
+                Some("java.lang.Class" | "kotlin.reflect.KClass")
+            )
+        {
             resolved_args.push("*".to_string());
             continue;
         }
-        let ar = self.expand_type(arg, BindingFamily::Dagger, expansion);
+        let ar = self.expand_type(arg, family, expansion);
         let (k, r, d) = combine_knowledge(
             (knowledge, reason_code, reason_detail),
             (ar.knowledge, ar.reason_code, ar.reason_detail),
@@ -2627,7 +2779,7 @@ impl<'a, 'facts> Lookup<'a, 'facts> {
         if !seg_args.is_empty() {
             let mut seg_resolved = Vec::with_capacity(seg_args.len());
             for arg in seg_args {
-                let ar = self.expand_type(arg, BindingFamily::Dagger, expansion);
+                let ar = self.expand_type(arg, family, expansion);
                 let (k, r, d) = combine_knowledge(
                     (knowledge, reason_code, reason_detail),
                     (ar.knowledge, ar.reason_code, ar.reason_detail),
@@ -3747,6 +3899,344 @@ fn pick_best_module_candidate(
 
 /// Resolves the aggregate map key type for a Dagger `@IntoMap` binding.
 /// Never fabricates `Any` when the map key annotation is unknown or unverified!
+fn resolve_metro_container_target(
+    inc_ref: &str,
+    pkg: &str,
+    imports: &[DiRawImport],
+    sym: &SymbolIndex<'_>,
+    owner_mod: &Option<ModuleId>,
+    owner_ss: &str,
+) -> Option<(DiModuleId, Knowledge, Option<ReasonCode>)> {
+    let cleaned = inc_ref.trim();
+    if let Some(cands) = sym.metro_containers_by_symbol.get(cleaned) {
+        return pick_best_module_candidate(cands, owner_mod, owner_ss);
+    }
+    for imp in imports {
+        if imp.is_wildcard {
+            continue;
+        }
+        let eff = imp
+            .alias
+            .as_deref()
+            .unwrap_or_else(|| imp.path.rsplit('.').next().unwrap_or(imp.path.as_str()));
+        if eff == cleaned {
+            if let Some(cands) = sym.metro_containers_by_symbol.get(&imp.path) {
+                return pick_best_module_candidate(cands, owner_mod, owner_ss);
+            }
+        }
+        if let Some((head, tail)) = cleaned.split_once('.')
+            && eff == head
+        {
+            let qualified = format!("{}.{tail}", imp.path);
+            if let Some(cands) = sym.metro_containers_by_symbol.get(&qualified) {
+                return pick_best_module_candidate(cands, owner_mod, owner_ss);
+            }
+        }
+    }
+    let same_pkg = if pkg.is_empty() {
+        cleaned.to_string()
+    } else {
+        format!("{pkg}.{cleaned}")
+    };
+    if let Some(cands) = sym.metro_containers_by_symbol.get(&same_pkg) {
+        return pick_best_module_candidate(cands, owner_mod, owner_ss);
+    }
+    if let Some(cands) = sym.metro_containers_by_short.get(cleaned) {
+        let same_mod: Vec<_> = cands
+            .iter()
+            .filter(|(_, m, ss)| {
+                m == owner_mod && owner_mod.is_some() && is_source_set_visible(ss, owner_ss)
+            })
+            .cloned()
+            .collect();
+        if !same_mod.is_empty() {
+            return pick_best_module_candidate(&same_mod, owner_mod, owner_ss);
+        }
+    }
+    None
+}
+
+/// Resolves Metro scope aggregation (`@ContributesTo`, `@ContributesBinding`,
+/// `@ContributesIntoSet`, `@ContributesIntoMap`, `@ContributesGraphExtension.Factory`)
+/// into explicit `contributes_to` and `replaces` edges, honoring `excludes` and test isolation.
+fn resolve_metro_aggregation(
+    sorted_facts: &[(&IntrinsicFile, &DiFileFacts)],
+    index: &RepositoryIndex<'_>,
+    graph: &mut GraphAccumulator,
+) {
+    struct GraphTarget {
+        node_id: NodeId,
+        scopes: BTreeSet<String>,
+        excludes: BTreeSet<String>,
+        purpose: Purpose,
+    }
+    struct FileCtx<'a> {
+        pkg: &'a str,
+        imports: &'a [DiRawImport],
+        source_set: &'a str,
+    }
+
+    let resolve_sym_fqcn = |raw: &str, fctx: &FileCtx<'_>| -> String {
+        let (fq_opt, _, _, _) =
+            resolve_classifier(raw, fctx.pkg, fctx.imports, &index.symbols, fctx.source_set);
+        fq_opt.unwrap_or_else(|| {
+            if raw.contains('.') || fctx.pkg.is_empty() {
+                raw.to_string()
+            } else {
+                format!("{}.{}", fctx.pkg, raw)
+            }
+        })
+    };
+
+    // Map each file's symbol/import resolution context by path.
+    let mut file_ctx_by_path: BTreeMap<&str, FileCtx<'_>> = BTreeMap::new();
+    for (intrinsic, di) in sorted_facts {
+        let Some(owner) = index.owners.get(intrinsic.path.as_str()) else {
+            continue;
+        };
+        if di.has_java_di_signal || owner.is_plugin_build {
+            continue;
+        }
+        file_ctx_by_path.insert(
+            intrinsic.path.as_str(),
+            FileCtx {
+                pkg: di.package_name.as_deref().unwrap_or(""),
+                imports: &di.imports,
+                source_set: &owner.source_set,
+            },
+        );
+    }
+
+    // Build lookup tables from emitted `di_module` and `di_registration` nodes.
+    let mut graphs: Vec<GraphTarget> = Vec::new();
+    let mut containers_by_fqcn: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut regs_by_class_fqcn: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+
+    for m in graph.di_modules.values() {
+        if m.binding_family != BindingFamily::Metro {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(m.node_id.as_str()) else {
+            continue;
+        };
+        let Some(ev) = node.evidence_by_pk.values().next() else {
+            continue;
+        };
+        let Some(fctx) = file_ctx_by_path.get(ev.path.as_str()) else {
+            continue;
+        };
+        let sym_fqcn = resolve_sym_fqcn(&node.label, fctx);
+        containers_by_fqcn
+            .entry(sym_fqcn)
+            .or_default()
+            .push(m.node_id.as_node_id());
+        if matches!(
+            m.kind,
+            DiModuleKind::MetroGraph | DiModuleKind::MetroGraphExtension
+        ) && !m.scopes.is_empty()
+        {
+            let scopes = m.scopes.iter().map(|s| resolve_sym_fqcn(s, fctx)).collect();
+            let excludes = m
+                .excludes
+                .iter()
+                .map(|e| resolve_sym_fqcn(e, fctx))
+                .collect();
+            graphs.push(GraphTarget {
+                node_id: m.node_id.as_node_id(),
+                scopes,
+                excludes,
+                purpose: m.purpose,
+            });
+        }
+    }
+
+    for b in graph.di_bindings.values() {
+        if b.variant.binding_family() != BindingFamily::Metro {
+            continue;
+        }
+        if let BindingOwner::Class { ref id } = b.owner
+            && let Some(owner_node) = graph.nodes.get(id.as_str())
+        {
+            regs_by_class_fqcn
+                .entry(owner_node.label.clone())
+                .or_default()
+                .push(b.node_id.as_node_id());
+        }
+    }
+
+    let is_test_purpose = |p: Purpose| {
+        matches!(
+            p,
+            Purpose::Test | Purpose::TestSupport | Purpose::TestReplacement
+        )
+    };
+
+    let mut pending_edges: Vec<(
+        &'static str,
+        NodeId,
+        NodeId,
+        String,
+        serde_json::Value,
+        Evidence,
+    )> = Vec::new();
+
+    // 1. Contributed Metro containers (`@ContributesTo`, `@ContributesGraphExtension.Factory`).
+    for m in graph.di_modules.values() {
+        if m.binding_family != BindingFamily::Metro {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(m.node_id.as_str()) else {
+            continue;
+        };
+        let Some(ev) = node.evidence_by_pk.values().next().cloned() else {
+            continue;
+        };
+        let Some(fctx) = file_ctx_by_path.get(ev.path.as_str()) else {
+            continue;
+        };
+        let contrib_fqcn = resolve_sym_fqcn(&node.label, fctx);
+        for sc in &m.installed_in {
+            let sc_fq = resolve_sym_fqcn(sc, fctx);
+            for g in &graphs {
+                if g.node_id == m.node_id.as_node_id() || !g.scopes.contains(&sc_fq) {
+                    continue;
+                }
+                if is_test_purpose(m.purpose) && !is_test_purpose(g.purpose) {
+                    continue;
+                }
+                if g.excludes.contains(&contrib_fqcn) {
+                    continue;
+                }
+                pending_edges.push((
+                    "contributes_to",
+                    m.node_id.as_node_id(),
+                    g.node_id.clone(),
+                    sc_fq.clone(),
+                    json!({"scope": sc_fq}),
+                    ev.clone(),
+                ));
+            }
+        }
+        for (r_idx, rep) in m.replaces.iter().enumerate() {
+            let rep_fq = resolve_sym_fqcn(rep, fctx);
+            if let Some(targets) = containers_by_fqcn.get(&rep_fq) {
+                for t in targets {
+                    if *t != m.node_id.as_node_id() {
+                        pending_edges.push((
+                            "replaces",
+                            m.node_id.as_node_id(),
+                            t.clone(),
+                            r_idx.to_string(),
+                            json!({"target": rep_fq}),
+                            ev.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Contributed Metro bindings (`@ContributesBinding`, `@ContributesIntoSet`, `@ContributesIntoMap`).
+    for b in graph.di_bindings.values() {
+        if b.variant.binding_family() != BindingFamily::Metro {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(b.node_id.as_str()) else {
+            continue;
+        };
+        let Some(ev) = node.evidence_by_pk.values().next().cloned() else {
+            continue;
+        };
+        let Some(fctx) = file_ctx_by_path.get(ev.path.as_str()) else {
+            continue;
+        };
+        let contribs: Vec<String> = node
+            .semantic
+            .get("contributes_to")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let replaces: Vec<String> = node
+            .semantic
+            .get("replaces")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if contribs.is_empty() && replaces.is_empty() {
+            continue;
+        }
+        let owner_fqcn = graph
+            .nodes
+            .get(b.owner.node_id().as_str())
+            .map(|on| on.label.clone())
+            .unwrap_or_default();
+
+        for sc in &contribs {
+            let sc_fq = resolve_sym_fqcn(sc, fctx);
+            for g in &graphs {
+                if !g.scopes.contains(&sc_fq) {
+                    continue;
+                }
+                if is_test_purpose(b.purpose) && !is_test_purpose(g.purpose) {
+                    continue;
+                }
+                if g.excludes.contains(&owner_fqcn) {
+                    continue;
+                }
+                pending_edges.push((
+                    "contributes_to",
+                    b.node_id.as_node_id(),
+                    g.node_id.clone(),
+                    sc_fq.clone(),
+                    json!({"scope": sc_fq}),
+                    ev.clone(),
+                ));
+            }
+        }
+        for (r_idx, rep) in replaces.iter().enumerate() {
+            let rep_fq = resolve_sym_fqcn(rep, fctx);
+            if let Some(targets) = containers_by_fqcn.get(&rep_fq) {
+                for t in targets {
+                    pending_edges.push((
+                        "replaces",
+                        b.node_id.as_node_id(),
+                        t.clone(),
+                        r_idx.to_string(),
+                        json!({"target": rep_fq}),
+                        ev.clone(),
+                    ));
+                }
+            }
+            if let Some(targets) = regs_by_class_fqcn.get(&rep_fq) {
+                for t in targets {
+                    if *t != b.node_id.as_node_id() {
+                        pending_edges.push((
+                            "replaces",
+                            b.node_id.as_node_id(),
+                            t.clone(),
+                            r_idx.to_string(),
+                            json!({"target": rep_fq}),
+                            ev.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for (kind, from, to, disc, sem, ev) in pending_edges {
+        graph.record_edge(kind, (from, to), &disc, (Knowledge::Derived, None, None), sem, ev);
+    }
+}
+
 fn resolve_map_key_type(
     map_key_info: Option<&str>,
     cross_file_fqcn: Option<&str>,
@@ -3759,21 +4249,28 @@ fn resolve_map_key_type(
     let head = mk_raw.split('(').next().unwrap_or(mk_raw);
     let fq = if let Some(f) = cross_file_fqcn {
         f.to_string()
-    } else if head.starts_with("dagger.multibindings.") {
+    } else if head.starts_with("dagger.multibindings.") || head.starts_with("dev.zacsweers.metro.") {
         head.to_string()
     } else {
         resolve_classifier(head, pkg, imports, sym, caller_ss).0?
     };
     // Consult indexed `@MapKey(unwrapValue = false)` BEFORE built-in names so a custom
-    // `com.example.StringKey` is never misclassified as Dagger's `StringKey`!
+    // `com.example.StringKey` is never misclassified as Dagger's/Metro's `StringKey`!
     if visible_map_key_unwrap(&sym.map_key_fqcns, &fq, caller_ss) == Some(false) {
         return Some(fq);
     }
     match fq.as_str() {
-        "dagger.multibindings.StringKey" => Some("kotlin.String".to_string()),
-        "dagger.multibindings.IntKey" => Some("kotlin.Int".to_string()),
-        "dagger.multibindings.LongKey" => Some("kotlin.Long".to_string()),
+        "dagger.multibindings.StringKey" | "dev.zacsweers.metro.StringKey" => {
+            Some("kotlin.String".to_string())
+        }
+        "dagger.multibindings.IntKey" | "dev.zacsweers.metro.IntKey" => {
+            Some("kotlin.Int".to_string())
+        }
+        "dagger.multibindings.LongKey" | "dev.zacsweers.metro.LongKey" => {
+            Some("kotlin.Long".to_string())
+        }
         "dagger.multibindings.ClassKey" => Some("java.lang.Class<*>".to_string()),
+        "dev.zacsweers.metro.ClassKey" => Some("kotlin.reflect.KClass<*>".to_string()),
         _ => None,
     }
 }
