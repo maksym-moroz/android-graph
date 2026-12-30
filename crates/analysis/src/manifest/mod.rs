@@ -4,6 +4,8 @@ mod gradle_enrich;
 mod resolve;
 mod xml;
 
+pub use xml::classify_string;
+
 use crate::contracts::{
     AnalysisError, DomainOutput, ExtractionInput, ExtractionOutput, IntrinsicFile, ParseStatus,
     ParserKind, ResolutionOptions, SyntaxInput,

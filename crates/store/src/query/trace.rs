@@ -173,13 +173,22 @@ impl QueryEngine {
                 });
             }
 
-            // O49 Pass 2: independent visited set over exact_verified ∪ heuristic_or_unverified.
-            let pass2_mode = if req.include_unresolved {
-                TracePass::AllCompatible
+            // O49 Pass 2: exact_verified ∪ heuristic (never let an equal-length Unresolved path
+            // beat a Heuristic path on alphabetical edge_id).
+            let p2 = bfs_trace(
+                &adj,
+                &from_id,
+                &to_id,
+                req.max_hops,
+                TracePass::ExactAndHeuristic,
+            );
+            let p_fallback = if p2.hops.is_some() || !req.include_unresolved {
+                p2
             } else {
-                TracePass::ExactAndHeuristic
+                // O49 Pass 3: allow Unresolved edges only when no Heuristic path exists.
+                bfs_trace(&adj, &from_id, &to_id, req.max_hops, TracePass::AllCompatible)
             };
-            let p2 = bfs_trace(&adj, &from_id, &to_id, req.max_hops, pass2_mode);
+            let p2 = p_fallback;
             if let Some(hops) = p2.hops {
                 let len = hops.len() as u32;
                 let has_non_exact = hops.iter().any(|h| {

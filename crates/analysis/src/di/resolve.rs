@@ -206,8 +206,16 @@ impl GraphAccumulator {
         );
         if let Some(existing) = self.nodes.get_mut(&key) {
             existing.evidence_by_pk.entry(pk).or_insert(evidence);
-            // Retain the most conservative knowledge/reason across merged occurrences of a shared node.
-            if knowledge_rank(knowledge) > knowledge_rank(existing.knowledge) {
+            if existing.kind == "di_service" {
+                // `di_service` is a shared canonical key node: unrelated test or wildcard
+                // consumers must NOT downgrade an exact production service node!
+                if knowledge_rank(knowledge) < knowledge_rank(existing.knowledge) {
+                    existing.knowledge = knowledge;
+                    existing.reason_code = reason_code;
+                    existing.reason_detail = reason_detail;
+                }
+            } else if knowledge_rank(knowledge) > knowledge_rank(existing.knowledge) {
+                // Retain the most conservative knowledge/reason across merged occurrences of a shared node.
                 existing.knowledge = knowledge;
                 existing.reason_code = reason_code;
                 existing.reason_detail = reason_detail;

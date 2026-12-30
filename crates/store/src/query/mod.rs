@@ -407,20 +407,62 @@ pub(super) fn resolve_module_target(
     if target_kind == "file" || target_kind == "auto" {
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT n.id
-                 FROM files f
-                 JOIN node_evidence ne ON ne.file_id = f.file_id
-                 JOIN nodes n ON n.id = ne.node_id
-                 WHERE f.path = ?1 AND n.domain = 'gradle' AND n.kind = 'module'
-                 ORDER BY n.id COLLATE BINARY ASC LIMIT 2",
+                "SELECT id, semantic_json
+                 FROM nodes
+                 WHERE domain = 'gradle' AND kind = 'module'
+                 ORDER BY id COLLATE BINARY ASC",
             )
             .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-        let matches: Vec<String> = stmt
-            .query_map([target], |r| r.get(0))
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|e| QueryError::from(map_sqlite_error(e)))?
             .collect::<Result<_, _>>()
             .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-        match matches.as_slice() {
+
+        let mut script_matches: Vec<String> = Vec::new();
+        let mut best_prefix_len: Option<usize> = None;
+        let mut prefix_matches: Vec<String> = Vec::new();
+        for (id, sem_json) in rows {
+            let Ok(val) = parse_json_no_dup_keys(&sem_json) else {
+                continue;
+            };
+            if val.get("build_script").and_then(|v| v.as_str()) == Some(target) {
+                script_matches.push(id.clone());
+                continue;
+            }
+            if let Some(dir) = val.get("project_dir").and_then(|v| v.as_str()) {
+                let matches_dir = if dir.is_empty() {
+                    !target.is_empty()
+                } else {
+                    target == dir || target.starts_with(&format!("{dir}/"))
+                };
+                if matches_dir {
+                    let len = dir.len();
+                    match best_prefix_len {
+                        None => {
+                            best_prefix_len = Some(len);
+                            prefix_matches.clear();
+                            prefix_matches.push(id);
+                        }
+                        Some(best) if len > best => {
+                            best_prefix_len = Some(len);
+                            prefix_matches.clear();
+                            prefix_matches.push(id);
+                        }
+                        Some(best) if len == best => {
+                            prefix_matches.push(id);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let chosen = if !script_matches.is_empty() {
+            script_matches
+        } else {
+            prefix_matches
+        };
+        match chosen.as_slice() {
             [single] => return Ok(single.clone()),
             [_, ..] => {
                 return Err(QueryError::InvalidInput(format!(
@@ -733,13 +775,7 @@ pub(super) fn parse_parent_directive(s: &str) -> Result<ParentRemovalDirective, 
 }
 
 pub(super) fn opt_str_to_attr(s: Option<String>) -> StringAttribute {
-    match s {
-        None => StringAttribute::Absent,
-        Some(v) if v.is_empty() => StringAttribute::Empty,
-        Some(v) if v.starts_with("${") => StringAttribute::Placeholder { raw: v },
-        Some(v) if v.starts_with('@') => StringAttribute::Resource { raw: v },
-        Some(v) => StringAttribute::Literal { value: v },
-    }
+    analysis::manifest::classify_string(s.as_deref())
 }
 
 

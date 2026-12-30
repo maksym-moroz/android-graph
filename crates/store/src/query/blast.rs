@@ -161,12 +161,7 @@ impl QueryEngine {
 
             let (rev_adj, unresolved_edges) = load_blast_adjacency(conn, req.include_tests)?;
 
-            let prop = propagate_blast(
-                &rev_adj,
-                &target_id,
-                req.max_depth,
-                req.include_unresolved,
-            );
+            let prop = propagate_blast(&rev_adj, &target_id, req.max_depth);
             let BlastPropagation {
                 states,
                 min_depth_by_mod,
@@ -291,7 +286,7 @@ impl QueryEngine {
                     count: 1,
                 });
             }
-            if !unresolved_edges.is_empty() {
+            if candidate_incoming + unattributed_global > 0 {
                 limitations.push(LimitationCount {
                     code: "UNRESOLVED_INCOMING_TARGETS".to_string(),
                     count: (candidate_incoming + unattributed_global) as usize,
@@ -460,7 +455,6 @@ fn propagate_blast(
     rev_adj: &BTreeMap<String, Vec<BlastEdge>>,
     target_id: &str,
     max_depth: Option<u32>,
-    include_unresolved: bool,
 ) -> BlastPropagation {
         // 4-channel lattice propagation: absent(0) < heuristic(1) < exact(2).
         // State key: (module_id, component_kind, variant_dims).
@@ -522,9 +516,6 @@ fn propagate_blast(
                     if relaxations > MAX_BLAST_RELAXATIONS {
                         budget_limited = true;
                         break;
-                    }
-                    if !include_unresolved && edge.knowledge == Knowledge::Unresolved {
-                        continue;
                     }
                     // Enforce accumulated variant compatibility BEFORE mutating applicability
                     // or configuration limitations so proven-incompatible branches never turn
@@ -592,10 +583,10 @@ fn propagate_blast(
                             // Never upgrade heuristic upstream via exact final edge; require
                             // non-zero applicable incoming export channel.
                             let incoming = match edge.dep_role.as_str() {
-                                "compile_only" | "compile_only_api" | "processor"
+                                "compile_only" | "compile_only_api" => cur_rank.export_compile,
+                                "runtime_only" | "android_test_util" | "processor"
                                 | "lint_checks" | "lint_publish" | "ktlint_ruleset"
-                                | "detekt_plugins" => cur_rank.export_compile,
-                                "runtime_only" | "android_test_util" => cur_rank.export_runtime,
+                                | "detekt_plugins" => cur_rank.export_runtime,
                                 _ => cur_rank.export_compile.max(cur_rank.export_runtime),
                             };
                             let r = incoming.min(edge_strength);
@@ -955,7 +946,20 @@ fn record_best(
 ) {
     match map.get_mut(module_id) {
         Some(existing) => {
-            if rank > existing.0 || (rank == existing.0 && depth < existing.1) {
+            let better = rank > existing.0
+                || (rank == existing.0 && depth < existing.1)
+                || (rank == existing.0
+                    && depth == existing.1
+                    && (
+                        state.unverified_variant(),
+                        state.variant_dims.len(),
+                        state,
+                    ) < (
+                        existing.2.unverified_variant(),
+                        existing.2.variant_dims.len(),
+                        &existing.2,
+                    ));
+            if better {
                 *existing = (rank, depth, state.clone());
             }
         }

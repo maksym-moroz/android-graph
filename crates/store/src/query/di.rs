@@ -201,7 +201,15 @@ impl QueryEngine {
                 let end_line_opt: Option<i64> = r.get(19).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let end_col_opt: Option<i64> = r.get(20).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
 
-                if !matches_di_type(&req.type_query, effective_mode, &type_lookup_key, &declared_type) {
+                let is_unresolved_type = type_lookup_key == "<unresolved>"
+                    || type_lookup_key.starts_with("alias:")
+                    || type_lookup_key.starts_with("alias_generic:")
+                    || type_lookup_key.starts_with("alias_cycle:")
+                    || type_lookup_key.starts_with("alias_budget:")
+                    || type_lookup_key.starts_with("typeparam:");
+                if !is_unresolved_type
+                    && !matches_di_type(&req.type_query, effective_mode, &type_lookup_key, &declared_type)
+                {
                     continue;
                 }
                 // Preserve unresolved qualifiers through qualifier_filter as blocker candidates
@@ -255,9 +263,11 @@ impl QueryEngine {
 
                 let binding_kn = parse_knowledge(&binding_kn_str)?;
                 let edge_kn = parse_knowledge(&edge_kn_str)?;
-                let svc_kn = parse_knowledge(&svc_kn_str)?;
-                let exposure_kn = weakest_knowledge(weakest_knowledge(binding_kn, edge_kn), svc_kn);
-                let effective_kn = if is_unresolved_qualifier {
+                let _ = svc_kn_str;
+                // Do not fold shared `di_service` node knowledge into binding certainty:
+                // unrelated test/wildcard consumers must not poison exact production bindings.
+                let exposure_kn = weakest_knowledge(binding_kn, edge_kn);
+                let effective_kn = if is_unresolved_qualifier || is_unresolved_type {
                     Knowledge::Unresolved
                 } else {
                     exposure_kn
@@ -353,9 +363,10 @@ impl QueryEngine {
             {
                 let mut dstmt = conn
                     .prepare(
-                        "SELECT params_json, related_node_id, file_id
+                        "SELECT message_key, params_json, related_node_id, file_id
                          FROM diagnostics
-                         WHERE domain = 'di' AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL')",
+                         WHERE domain = 'di'
+                           AND reason_code IN ('AMBIGUOUS_BINDING','UNRESOLVED_SYMBOL','UNSUPPORTED_DSL')",
                     )
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                 let mut drows = dstmt
@@ -366,11 +377,13 @@ impl QueryEngine {
                     .map_err(|e| QueryError::from(map_sqlite_error(e)))?
                 {
                     di_diag_count += 1;
-                    let params_json: String = dr.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let related: Option<String> = dr.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
-                    let file_id: Option<i64> = dr.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let message_key: String = dr.get(0).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let params_json: String = dr.get(1).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let related: Option<String> = dr.get(2).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
+                    let file_id: Option<i64> = dr.get(3).map_err(|e| QueryError::from(map_sqlite_error(e)))?;
                     if is_di_diag_relevant(
                         conn,
+                        &message_key,
                         &params_json,
                         related.as_deref(),
                         file_id,
@@ -514,12 +527,27 @@ fn matches_di_qualifier_exact(
 
 fn is_di_diag_relevant(
     conn: &Connection,
+    message_key: &str,
     params_json: &str,
     related_node_id: Option<&str>,
     file_id: Option<i64>,
     req: &FindDiBindingRequest,
     match_mode: &str,
 ) -> Result<bool, QueryError> {
+    // Recognise real resolver blind-spot diagnostics that can hide bindings of the queried type.
+    if matches!(
+        message_key,
+        "java_di_binding_unsupported"
+            | "coverage_gap_java_di_bindings"
+            | "koin_custom_dsl"
+            | "koin_unresolved_include"
+            | "koin_unresolved_extension"
+    ) {
+        if message_key.starts_with("java_di") || message_key == "coverage_gap_java_di_bindings" {
+            return Ok(req.family != Some(BindingFamily::Koin));
+        }
+        return Ok(req.family != Some(BindingFamily::Dagger));
+    }
     // 1. Check explicit classifier in params_json FIRST.
     //    - Explicit mismatch rejects immediately (prevents global unrelated poisoning).
     //    - Explicit match records `classifier_matched = true` and MUST STILL pass all
