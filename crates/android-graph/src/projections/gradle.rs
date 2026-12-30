@@ -484,8 +484,10 @@ pub fn emit_from_resolved(
         Value::String(ctx.completeness.as_str().to_string()),
     );
     if !unresolved_entries.is_empty() {
-        metadata.insert("unresolved".to_string(), Value::Array(unresolved_entries));
+        let deduped = dedup_unresolved_entries(unresolved_entries);
+        metadata.insert("unresolved".to_string(), Value::Array(deduped));
     }
+    ctx.attach_config_assumptions(&mut metadata);
 
     Ok(WireExtraction {
         protocol_version: crate::projections::protocol::PROTOCOL_VERSION,
@@ -497,6 +499,39 @@ pub fn emit_from_resolved(
         presence: Presence::Present,
         metadata,
     })
+}
+
+/// Deduplicates repeated unresolved entries emitted from `unresolved_ref` + `diagnostic` + `edge`
+/// at the exact same `(code, source, line, column)` site while keeping distinct reasons intact.
+fn dedup_unresolved_entries(entries: Vec<Value>) -> Vec<Value> {
+    let key_of = |v: &Value| -> (String, String, i64, i64, String) {
+        (
+            v.get("code").and_then(Value::as_str).unwrap_or("").to_string(),
+            v.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
+            v.get("line").and_then(Value::as_i64).unwrap_or(-1),
+            v.get("column").and_then(Value::as_i64).unwrap_or(-1),
+            v.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+        )
+    };
+    let mut has_specific: BTreeSet<(String, String, i64, i64)> = BTreeSet::new();
+    for v in &entries {
+        let (code, src, line, col, reason) = key_of(v);
+        if !reason.is_empty() && reason != code {
+            has_specific.insert((code, src, line, col));
+        }
+    }
+    let mut seen: BTreeSet<(String, String, i64, i64, String)> = BTreeSet::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for v in entries {
+        let k = key_of(&v);
+        if k.4 == k.0 && has_specific.contains(&(k.0.clone(), k.1.clone(), k.2, k.3)) {
+            continue;
+        }
+        if seen.insert(k) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Exact Gradle plugin ID classification (never substring guesses like `contains("application")`).

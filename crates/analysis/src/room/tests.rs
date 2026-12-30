@@ -2985,3 +2985,32 @@ fn database_version_resolves_same_file_const_val_and_rejects_ambiguous_or_comput
         None
     );
 }
+
+#[test]
+fn opts_room_schema_dirs_discovers_history_without_gradle_block() {
+    let schema_json = r#"{"formatVersion":1,"database":{"version":1,"identityHash":"abc","entities":[{"tableName":"users","createSql":"CREATE TABLE IF NOT EXISTS `users` (`id` INTEGER NOT NULL, PRIMARY KEY(`id`))","fields":[{"fieldPath":"id","columnName":"id","affinity":"INTEGER","notNull":true}],"primaryKey":{"columnNames":["id"],"autoGenerate":false},"indices":[],"foreignKeys":[]}],"views":[],"setupQueries":[]}}"#;
+    let p_json = RepoPath::new_non_empty("custom/schemas/com.example.AppDb/1.json").unwrap();
+    let f_json = extract_intrinsic(
+        SourceFile {
+            path: &p_json,
+            bytes: schema_json.as_bytes(),
+        },
+        ParserKind::Json,
+    )
+    .unwrap();
+    let mut opts = ResolutionOptions::v1_default();
+    opts.room.schema_dirs.insert("custom/schemas".to_string());
+    let gradle = GradleContextFacts::empty();
+    let out = resolve(
+        [0u8; 32],
+        &[(&f_json, f_json.facts.room.as_ref().unwrap())],
+        &RepoInventory::empty(),
+        &gradle,
+        &opts,
+    );
+    let DomainProjections::Room(rp) = out.projections else {
+        panic!("expected RoomProjections");
+    };
+    assert_eq!(rp.histories.len(), 1);
+    assert_eq!(rp.histories[0].export_root.as_str(), "custom/schemas");
+}

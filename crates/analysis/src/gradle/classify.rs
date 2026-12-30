@@ -4,6 +4,7 @@
 //! syntactic hints with strict token boundaries, longest-match priority, overlapping
 //! processor+base rejection, and source-set conflict detection.
 
+use crate::contracts::CustomConfigRole;
 use crate::model::gradle::{
     ApplicabilityKind, ComponentKind, ConfigurationInterpretation, DepRole, TargetRequest,
 };
@@ -215,6 +216,41 @@ pub fn classify_configuration(
     }
 
     unknown_interp(target_request)
+}
+
+/// Classifies a user-declared custom Gradle configuration using its configured [`CustomConfigRole`].
+pub fn classify_custom_configuration(
+    role: CustomConfigRole,
+    source_set: Option<&str>,
+    target_request: TargetRequest,
+) -> ConfigurationInterpretation {
+    let (dep_role, scope) = match role {
+        CustomConfigRole::CompileAbi => (DepRole::Api, ScopeInfo::Main),
+        CustomConfigRole::Runtime => (DepRole::Implementation, ScopeInfo::Main),
+        CustomConfigRole::UnitTest => (DepRole::Implementation, ScopeInfo::UnitTest),
+        CustomConfigRole::AndroidTest => (DepRole::Implementation, ScopeInfo::AndroidTest),
+        CustomConfigRole::TestFixtures => (DepRole::Implementation, ScopeInfo::TestFixtures),
+        CustomConfigRole::ScreenshotTest => (DepRole::Implementation, ScopeInfo::ScreenshotTest),
+        CustomConfigRole::Processor => (DepRole::Processor, ScopeInfo::Main),
+        CustomConfigRole::Lint => (DepRole::LintChecks, ScopeInfo::Lint),
+        CustomConfigRole::NonRuntime => (DepRole::RuntimeOnly, ScopeInfo::Unknown),
+    };
+    let final_scope = if source_set.is_some() {
+        resolve_scope_with_source_set(
+            (scope != ScopeInfo::Main).then_some(scope),
+            true,
+            source_set.and_then(classify_source_set_scope),
+        )
+    } else {
+        scope
+    };
+    ConfigurationInterpretation {
+        component_kind: final_scope.component_kind(),
+        dep_role,
+        target_request,
+        applicability_kind: final_scope.applicability_kind(false),
+        variant_hint: None,
+    }
 }
 
 fn unknown_interp(target_request: TargetRequest) -> ConfigurationInterpretation {

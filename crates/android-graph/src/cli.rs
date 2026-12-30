@@ -79,6 +79,7 @@ impl GradleSettingsArgs {
         GradleSettingsConfig {
             include_calls: self.settings_include_calls.iter().cloned().collect(),
             include_tree_calls: self.settings_tree_calls.iter().cloned().collect(),
+            include_globs: Default::default(),
             ignore_dirs: self.settings_ignore_dirs.iter().cloned().collect(),
         }
     }

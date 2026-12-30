@@ -1224,7 +1224,7 @@ pub fn resolve_manifests(
     facts: &[(&IntrinsicFile, &ManifestFileFacts)],
     inv: &RepoInventory,
     gradle: &GradleContextFacts,
-    _opts: &ResolutionOptions,
+    opts: &ResolutionOptions,
 ) -> DomainOutput {
     let mut out = ManifestOutput::new();
     let index = ResolutionIndex::build(facts, inv, gradle);
@@ -1240,7 +1240,10 @@ pub fn resolve_manifests(
 
     let file_point = Span::point(1, 1).expect("1:1 is valid");
 
-    for (file, mf) in manifest_files {
+    for (file, raw_mf) in manifest_files {
+        let substituted_owned = (!opts.manifest.placeholders.is_empty())
+            .then(|| substitute_placeholders_in_file(raw_mf, &opts.manifest.placeholders));
+        let mf = substituted_owned.as_ref().unwrap_or(raw_mf);
         let Ok(manifest_id) = ManifestFileId::try_new(file.path.as_str()) else {
             continue;
         };
@@ -1797,4 +1800,199 @@ fn data_has_placeholder(d: &DataElement) -> bool {
     .flatten()
     .any(contains_placeholder);
     known || d.extra.values().any(|v| contains_placeholder(v))
+}
+
+/// Single-pass non-recursive substitution of `${key}` manifest placeholders using Tier-B
+/// `[manifest].placeholders` assertions. Leaves unknown `${key}` placeholders intact so
+/// downstream resolution still fails loud with `manifest_placeholder_unresolved`.
+fn substitute_manifest_placeholders(raw: &str, placeholders: &BTreeMap<String, String>) -> String {
+    if !raw.contains("${") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if let Some(val) = placeholders.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sub_string_attr(attr: &StringAttribute, placeholders: &BTreeMap<String, String>) -> StringAttribute {
+    match attr {
+        StringAttribute::Placeholder { raw } => {
+            let next = substitute_manifest_placeholders(raw, placeholders);
+            if contains_placeholder(&next) {
+                StringAttribute::Placeholder { raw: next }
+            } else if next.is_empty() {
+                StringAttribute::Empty
+            } else {
+                StringAttribute::Literal { value: next }
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn sub_bool_attr(
+    attr: &BooleanDeclaration,
+    placeholders: &BTreeMap<String, String>,
+) -> BooleanDeclaration {
+    match attr {
+        BooleanDeclaration::Placeholder { raw } => {
+            let next = substitute_manifest_placeholders(raw, placeholders);
+            if contains_placeholder(&next) {
+                BooleanDeclaration::Placeholder { raw: next }
+            } else {
+                super::xml::classify_boolean(Some(next.as_str()))
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn sub_data_element(d: &DataElement, placeholders: &BTreeMap<String, String>) -> DataElement {
+    let sub_opt = |o: &Option<String>| o.as_deref().map(|s| substitute_manifest_placeholders(s, placeholders));
+    DataElement {
+        scheme: sub_opt(&d.scheme),
+        host: sub_opt(&d.host),
+        port: sub_opt(&d.port),
+        path: sub_opt(&d.path),
+        path_prefix: sub_opt(&d.path_prefix),
+        path_pattern: sub_opt(&d.path_pattern),
+        path_suffix: sub_opt(&d.path_suffix),
+        path_advanced_pattern: sub_opt(&d.path_advanced_pattern),
+        ssp: sub_opt(&d.ssp),
+        ssp_prefix: sub_opt(&d.ssp_prefix),
+        ssp_pattern: sub_opt(&d.ssp_pattern),
+        ssp_suffix: sub_opt(&d.ssp_suffix),
+        mime_type: sub_opt(&d.mime_type),
+        extra: d
+            .extra
+            .iter()
+            .map(|(k, v)| (k.clone(), substitute_manifest_placeholders(v, placeholders)))
+            .collect(),
+    }
+}
+
+fn substitute_placeholders_in_file(
+    mf: &ManifestFileFacts,
+    placeholders: &BTreeMap<String, String>,
+) -> ManifestFileFacts {
+    let sub_opt = |o: &Option<String>| o.as_deref().map(|s| substitute_manifest_placeholders(s, placeholders));
+    let sub_children = |items: &[ChildDirective]| -> Vec<ChildDirective> {
+        items
+            .iter()
+            .map(|cd| ChildDirective {
+                tag: cd.tag.clone(),
+                name: sub_opt(&cd.name),
+                merger: cd.merger.clone(),
+            })
+            .collect()
+    };
+    ManifestFileFacts {
+        manifest_package: sub_opt(&mf.manifest_package),
+        application: mf.application.as_ref().map(|app| ManifestApplication {
+            name: sub_opt(&app.name),
+            enabled: sub_bool_attr(&app.enabled, placeholders),
+            permission: sub_string_attr(&app.permission, placeholders),
+            allow_backup: sub_bool_attr(&app.allow_backup, placeholders),
+            merger: app.merger.clone(),
+            child_directives: sub_children(&app.child_directives),
+        }),
+        uses_permissions: mf
+            .uses_permissions
+            .iter()
+            .map(|up| ManifestUsesPermission {
+                tag: up.tag.clone(),
+                name: sub_string_attr(&up.name, placeholders),
+                max_sdk_version: sub_opt(&up.max_sdk_version),
+                uses_permission_flags: up
+                    .uses_permission_flags
+                    .iter()
+                    .map(|f| substitute_manifest_placeholders(f, placeholders))
+                    .collect(),
+                merger: up.merger.clone(),
+            })
+            .collect(),
+        top_level_directives: sub_children(&mf.top_level_directives),
+        components: mf
+            .components
+            .iter()
+            .map(|comp| ManifestComponent {
+                component_kind: comp.component_kind,
+                declared_name: substitute_manifest_placeholders(&comp.declared_name, placeholders),
+                target_activity: sub_opt(&comp.target_activity),
+                declared_exported: sub_bool_attr(&comp.declared_exported, placeholders),
+                declared_enabled: sub_bool_attr(&comp.declared_enabled, placeholders),
+                permission: sub_string_attr(&comp.permission, placeholders),
+                read_permission: sub_string_attr(&comp.read_permission, placeholders),
+                write_permission: sub_string_attr(&comp.write_permission, placeholders),
+                authorities: comp
+                    .authorities
+                    .iter()
+                    .map(|a| substitute_manifest_placeholders(a, placeholders))
+                    .collect(),
+                grant_uri_permissions: sub_bool_attr(&comp.grant_uri_permissions, placeholders),
+                intent_filters: comp
+                    .intent_filters
+                    .iter()
+                    .map(|f| IntentFilter {
+                        actions: f
+                            .actions
+                            .iter()
+                            .map(|a| substitute_manifest_placeholders(a, placeholders))
+                            .collect(),
+                        categories: f
+                            .categories
+                            .iter()
+                            .map(|c| substitute_manifest_placeholders(c, placeholders))
+                            .collect(),
+                        auto_verify: sub_bool_attr(&f.auto_verify, placeholders),
+                        priority: sub_string_attr(&f.priority, placeholders),
+                        order: sub_string_attr(&f.order, placeholders),
+                        data: f
+                            .data
+                            .iter()
+                            .map(|d| sub_data_element(d, placeholders))
+                            .collect(),
+                        relative_filter_groups: f
+                            .relative_filter_groups
+                            .iter()
+                            .map(|g| crate::model::manifest::UriRelativeFilterGroup {
+                                allow: sub_bool_attr(&g.allow, placeholders),
+                                data: g
+                                    .data
+                                    .iter()
+                                    .map(|d| sub_data_element(d, placeholders))
+                                    .collect(),
+                            })
+                            .collect(),
+                        merger: f.merger.clone(),
+                    })
+                    .collect(),
+                merger: comp.merger.clone(),
+                parent_directive: comp.parent_directive,
+                child_directives: sub_children(&comp.child_directives),
+                span: comp.span,
+            })
+            .collect(),
+        gradle_namespaces: mf.gradle_namespaces.clone(),
+        gradle_src_files: mf.gradle_src_files.clone(),
+    }
 }

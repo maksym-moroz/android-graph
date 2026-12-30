@@ -1694,4 +1694,42 @@ android {
         }
         assert!(out.edges.iter().all(|e| e.kind() != "aliases-activity"));
     }
+
+    #[test]
+    fn manifest_placeholders_substitute_configured_and_keep_unknown_unresolved() {
+        let xml_doc = intrinsic_xml(
+            "app/src/main/AndroidManifest.xml",
+            r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                <application>
+                    <provider
+                        android:name="androidx.core.content.FileProvider"
+                        android:authorities="${applicationId}.provider;${otherId}.extra"
+                        android:exported="false" />
+                </application>
+            </manifest>"#,
+        );
+        let mut opts = ResolutionOptions::v1_default();
+        opts.manifest
+            .placeholders
+            .insert("applicationId".to_string(), "com.example.app".to_string());
+        let out = resolve(
+            [7; 32],
+            &[(&xml_doc, xml_doc.facts.manifest.as_ref().unwrap())],
+            &RepoInventory::empty(),
+            &GradleContextFacts::empty(),
+            &opts,
+        );
+        out.validate().unwrap();
+        let prov = &manifest_proj(&out).components[0].component;
+        assert_eq!(
+            prov.authorities,
+            vec!["com.example.app.provider", "${otherId}.extra"]
+        );
+        let unresolved_count = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message_key == "manifest_placeholder_unresolved")
+            .count();
+        assert_eq!(unresolved_count, 1, "expected only unknown ${{otherId}} to warn");
+    }
 }

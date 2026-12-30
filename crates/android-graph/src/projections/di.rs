@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use analysis::contracts::{DomainOutput, DomainProjections, IntrinsicFile, ParserKind, ResolutionOptions};
+use analysis::contracts::{DomainOutput, DomainProjections, IntrinsicFile, ParserKind};
 use analysis::id::pct_enc;
 use analysis::model::di::{
     BindingFamily, BindingOwner, DiBindingVariant, DiModuleProjection, KoinScope, Lifetime,
@@ -42,7 +42,7 @@ pub fn emit(
         &pairs,
         &repo.inventory,
         &gradle_ctx,
-        &ResolutionOptions::v1_default(),
+        &ctx.resolution_opts,
     );
 
     match view {
@@ -104,6 +104,7 @@ fn emit_di_vocabulary(
         let mut metadata = Map::new();
         metadata.insert("view".to_string(), Value::String("di".to_string()));
         metadata.insert("unresolved".to_string(), Value::Array(Vec::new()));
+        ctx.attach_config_assumptions(&mut metadata);
         return Ok(WireExtraction::empty_present(
             SCHEMA_DI,
             vec![VOCAB_DI],
@@ -662,6 +663,7 @@ fn emit_di_vocabulary(
     let mut metadata = Map::new();
     metadata.insert("view".to_string(), Value::String("di".to_string()));
     metadata.insert("unresolved".to_string(), Value::Array(Vec::new()));
+    ctx.attach_config_assumptions(&mut metadata);
     if skipped_non_impl_requests > 0 {
         metadata.insert(
             "limitations".to_string(),
@@ -721,6 +723,7 @@ fn emit_discovery_graph(
         let mut metadata = Map::new();
         metadata.insert("view".to_string(), Value::String("graph".to_string()));
         metadata.insert("unresolved".to_string(), Value::Array(unresolved));
+        ctx.attach_config_assumptions(&mut metadata);
         return Ok(WireExtraction::empty_present(
             SCHEMA_GRAPH,
             Vec::new(),
@@ -963,6 +966,7 @@ fn emit_discovery_graph(
     let mut metadata = Map::new();
     metadata.insert("view".to_string(), Value::String("graph".to_string()));
     metadata.insert("unresolved".to_string(), Value::Array(unresolved));
+    ctx.attach_config_assumptions(&mut metadata);
 
     Ok(WireExtraction {
         protocol_version: crate::projections::protocol::PROTOCOL_VERSION,

@@ -32,7 +32,10 @@ This document defines the closed v1 static extraction grammar for `android-graph
 - `enableFeaturePreview(...)`
 - `versionCatalogs { create("<alias>") { from(files("<path>.versions.toml")) } }` (and `register(...)` with static alias and file literal, including relative parent paths such as `../gradle/libs.versions.toml` in included builds)
 - Annotated top-level Kotlin blocks (e.g., `@Suppress("UnstableApiUsage") dependencyResolutionManagement { ... }`) are unwrapped cleanly.
-- Declarative custom settings-plugin DSLs configured via `.android-graph.toml` (`[gradle.settings]`: `include_calls`, `include_tree_calls`, `ignore_dirs`) or repeatable CLI flags (`--settings-include-call`, `--settings-tree-call`, `--settings-ignore-dir`), or `projections` `inputs.settingsIncludeCalls` / `settingsTreeCalls` / `settingsIgnoreDirs`.
+- Declarative custom settings-plugin DSLs configured via `.android-graph.toml` (`[gradle.settings]`: `include_calls`, `include_tree_calls`, `include_globs`, `ignore_dirs`) or repeatable CLI flags (`--settings-include-call`, `--settings-tree-call`, `--settings-ignore-dir`), or `projections` `inputs.settingsIncludeCalls` / `settingsTreeCalls` / `settingsIgnoreDirs`.
+- Declarative semantic adapters in `.android-graph.toml` (see [`docs/adr/0006-declarative-repo-config-semantic-adapters.md`](./docs/adr/0006-declarative-repo-config-semantic-adapters.md)) are loaded uniformly by CLI, MCP, and `projections-emit` (both standalone and `--projections-stdin` modes):
+  - **Tier A (self-verifying):** `[gradle.settings]`, `[di.koin]` (`single_type_arg_helpers`, `factory_type_arg_helpers`, `scoped_type_arg_helpers`), `[room]` (`schema_dirs`)
+  - **Tier B (explicit trust assertions, surfaced in `config_assumptions` / `metadata.config_assumptions` and allowed in strict mode):** `[discovery]` (`exclude_paths`), `[gradle.dependencies]` (`custom_configurations`, `external_helpers`), `[manifest]` (`placeholders`)
 - **Fail-loud unindexed check:** if unowned `build.gradle(.kts)` files remain alongside unhandled custom settings calls or settings plugins, `gradle` emits `DYNAMIC_CONTEXT_MUTATION` (`unindexed_build_scripts`) with `params.unindexed_count` and marks the build incomplete.
 
 ### `build.gradle(.kts)` `dependencies { ... }`
@@ -81,6 +84,7 @@ This document defines the closed v1 static extraction grammar for `android-graph
 **Module declarations:**
 - Top-level `val` or `fun` returning `module { ... }` or `lazyModule { ... }` (including qualified `org.koin.dsl.module` / `org.koin.dsl.lazyModule`)
 - `includes(...)` linking child modules
+- `Module` and `ScopeDSL` extension functions (both `{ ... }` block bodies and `= expr` expression bodies) are indexed as `KoinModuleExtension`s and linked from module/scope call sites.
 
 **Scopes:**
 - `scope<T> { ... }`

@@ -429,6 +429,18 @@ pub struct DiConstFact {
     pub span: Span,
 }
 
+/// Unrecognized top-level call inside a Koin module or scope body, resolved in Phase B against
+/// indexed `Module`/`ScopeDSL` extensions and `[di.koin]` helper mappings.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiRawCustomCall {
+    pub owner_module_symbol: String,
+    pub callee: String,
+    pub type_arg: Option<String>,
+    pub koin_scope_raw: Option<String>,
+    pub source_order: u32,
+    pub span: Span,
+}
+
 /// Intrinsic Phase A DI facts (raw symbolic syntax — relinked in Phase B).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiFileFacts {
@@ -440,6 +452,8 @@ pub struct DiFileFacts {
     pub modules: Vec<DiRawModuleFact>,
     pub bindings: Vec<DiRawBindingFact>,
     pub requests: Vec<DiRawRequestFact>,
+    #[serde(default)]
+    pub custom_calls: Vec<DiRawCustomCall>,
     pub has_java_di_signal: bool,
     pub has_koin_delegated_injection: bool,
     pub has_koin_compose_injection: bool,

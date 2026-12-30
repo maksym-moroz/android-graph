@@ -8509,3 +8509,62 @@ fn custom_settings_plugin_fails_loud_until_configured_and_respects_ignore_dirs()
         "ignored screenshots dir leaked into modules: {mod_labels:?}"
     );
 }
+
+#[test]
+fn repo_config_adapters_handle_include_globs_custom_configs_and_external_helpers() {
+    use crate::contracts::{CustomConfigRole, ResolutionOptions};
+
+    let files = vec![
+        parse_file(
+            "settings.gradle.kts",
+            ParserKind::GradleKts,
+            "rootProject.name = \"demo\"\ninclude(\":app\")\n",
+        ),
+        parse_file(
+            "app/build.gradle.kts",
+            ParserKind::GradleKts,
+            "dependencies {\n  customTestClasses(project(\":feature:home:api\"))\n  implementation(extLib(\"junit\"))\n  implementation(otherHelper(\"x\"))\n}\n",
+        ),
+        parse_file("feature/home/api/build.gradle.kts", ParserKind::GradleKts, ""),
+        parse_file("feature/screenshots/snap/build.gradle.kts", ParserKind::GradleKts, ""),
+    ];
+    let inv = inv_from_files(&files);
+    let pairs: Vec<_> = files
+        .iter()
+        .filter_map(|f| f.facts.gradle.as_ref().map(|g| (f, g)))
+        .collect();
+    let mut opts = ResolutionOptions::v1_default();
+    opts.gradle_settings.include_globs.insert("feature/*/*".to_string());
+    opts.gradle_settings.ignore_dirs.insert("screenshots".to_string());
+    opts.gradle_dependencies
+        .custom_configurations
+        .insert("customTestClasses".to_string(), CustomConfigRole::UnitTest);
+    opts.gradle_dependencies
+        .external_helpers
+        .insert("extLib".to_string());
+    let (out, _) = crate::gradle::resolve([0u8; 32], &pairs, &inv, &opts);
+
+    let mod_labels: BTreeSet<&str> = out
+        .nodes
+        .iter()
+        .filter(|n| n.kind() == "module")
+        .map(|n| n.label())
+        .collect();
+    assert!(mod_labels.contains(":feature:home:api"), "got {mod_labels:?}");
+    assert!(!mod_labels.iter().any(|l| l.contains("screenshots")));
+    assert!(
+        !out.diagnostics.iter().any(|d| d.message_key == "unknown_configuration"),
+        "configured custom_configuration must not warn: {:?}",
+        out.diagnostics
+    );
+    let unresolved_target_count = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "unresolved_target_expr")
+        .count();
+    assert_eq!(
+        unresolved_target_count, 1,
+        "only unconfigured otherHelper() must emit unresolved_target_expr: {:?}",
+        out.diagnostics
+    );
+}

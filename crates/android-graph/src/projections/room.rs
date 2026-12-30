@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use analysis::contracts::{DomainProjections, IntrinsicFile, ParserKind, ResolutionOptions};
+use analysis::contracts::{DomainProjections, IntrinsicFile, ParserKind};
 use analysis::id::{pct_enc, sqlite_ident_fold};
 use analysis::model::room::{
     DefaultKind, OrdersState, RoomExportIssueKind, RoomSchemaSnapshot, RoomTable,
@@ -35,7 +35,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         &room_pairs,
         &repo.inventory,
         &gradle_ctx,
-        &ResolutionOptions::v1_default(),
+        &ctx.resolution_opts,
     );
 
     let DomainProjections::Room(ref rp) = domain_out.projections else {
@@ -192,6 +192,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 "no Room schema export histories discovered in permitted scope".to_string()
             })]),
         );
+        ctx.attach_config_assumptions(&mut metadata);
         return Ok(WireExtraction::empty_present(SCHEMA, Vec::new(), metadata));
     }
 
@@ -724,6 +725,7 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     metadata.insert("databases".to_string(), Value::Array(databases_meta));
     metadata.insert("unresolved".to_string(), Value::Array(unresolved_meta));
     metadata.insert("limitations".to_string(), Value::Array(limitations));
+    ctx.attach_config_assumptions(&mut metadata);
 
     Ok(WireExtraction {
         protocol_version: crate::projections::protocol::PROTOCOL_VERSION,

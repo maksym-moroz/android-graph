@@ -22,9 +22,9 @@ use crate::source::{
 use crate::syntax::{ParsedSyntax, grammar_for};
 
 /// Phase A extraction + discovery policy version.
-pub const EXTRACTOR_VERSION: u32 = 10;
+pub const EXTRACTOR_VERSION: u32 = 11;
 /// Phase B resolution + IDs + semantic_hash version.
-pub const RESOLVER_VERSION: u32 = 10;
+pub const RESOLVER_VERSION: u32 = 11;
 /// Query, traversal, sorting, and cursor semantics version (independent of `RESOLVER_VERSION`).
 pub const QUERY_SEMANTICS_VERSION: u32 = 4;
 /// `githubnext/projections` comparison-semantic contract version (`--contract <N>`).
@@ -290,6 +290,20 @@ impl<'a> ExtractionInput<'a> {
     }
 }
 
+/// Declarative file-discovery exclusion configuration (Tier-B assumption).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    #[serde(default)]
+    pub exclude_paths: BTreeSet<String>,
+}
+
+impl DiscoveryConfig {
+    pub fn is_empty(&self) -> bool {
+        self.exclude_paths.is_empty()
+    }
+}
+
 /// Declarative configuration for custom Gradle settings-plugin module discovery DSLs.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +313,8 @@ pub struct GradleSettingsConfig {
     #[serde(default)]
     pub include_tree_calls: BTreeSet<String>,
     #[serde(default)]
+    pub include_globs: BTreeSet<String>,
+    #[serde(default)]
     pub ignore_dirs: BTreeSet<String>,
 }
 
@@ -306,6 +322,7 @@ impl GradleSettingsConfig {
     pub fn is_empty(&self) -> bool {
         self.include_calls.is_empty()
             && self.include_tree_calls.is_empty()
+            && self.include_globs.is_empty()
             && self.ignore_dirs.is_empty()
     }
 
@@ -313,8 +330,203 @@ impl GradleSettingsConfig {
         self.include_calls.extend(other.include_calls.iter().cloned());
         self.include_tree_calls
             .extend(other.include_tree_calls.iter().cloned());
+        self.include_globs
+            .extend(other.include_globs.iter().cloned());
         self.ignore_dirs.extend(other.ignore_dirs.iter().cloned());
     }
+}
+
+/// Blast-radius role mapped to a repository-defined Gradle configuration name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomConfigRole {
+    CompileAbi,
+    Runtime,
+    UnitTest,
+    AndroidTest,
+    TestFixtures,
+    ScreenshotTest,
+    Processor,
+    Lint,
+    NonRuntime,
+}
+
+impl CustomConfigRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompileAbi => "compile_abi",
+            Self::Runtime => "runtime",
+            Self::UnitTest => "unit_test",
+            Self::AndroidTest => "android_test",
+            Self::TestFixtures => "test_fixtures",
+            Self::ScreenshotTest => "screenshot_test",
+            Self::Processor => "processor",
+            Self::Lint => "lint",
+            Self::NonRuntime => "non_runtime",
+        }
+    }
+}
+
+/// Declarative Gradle dependency semantic adapters (Tier-B assumptions).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradleDependenciesConfig {
+    #[serde(default)]
+    pub custom_configurations: BTreeMap<String, CustomConfigRole>,
+    #[serde(default)]
+    pub external_helpers: BTreeSet<String>,
+}
+
+impl GradleDependenciesConfig {
+    pub fn is_empty(&self) -> bool {
+        self.custom_configurations.is_empty() && self.external_helpers.is_empty()
+    }
+}
+
+/// Repository-level `[gradle]` configuration section.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GradleRepoConfig {
+    #[serde(default)]
+    pub settings: GradleSettingsConfig,
+    #[serde(default)]
+    pub dependencies: GradleDependenciesConfig,
+}
+
+/// Declarative Koin generic helper mappings (Tier-A self-verifying adapters).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiKoinConfig {
+    #[serde(default)]
+    pub single_type_arg_helpers: BTreeSet<String>,
+    #[serde(default)]
+    pub factory_type_arg_helpers: BTreeSet<String>,
+    #[serde(default)]
+    pub scoped_type_arg_helpers: BTreeSet<String>,
+}
+
+impl DiKoinConfig {
+    pub fn is_empty(&self) -> bool {
+        self.single_type_arg_helpers.is_empty()
+            && self.factory_type_arg_helpers.is_empty()
+            && self.scoped_type_arg_helpers.is_empty()
+    }
+}
+
+/// Repository-level `[di]` configuration section.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiRepoConfig {
+    #[serde(default)]
+    pub koin: DiKoinConfig,
+}
+
+/// Declarative Room schema directory configuration (Tier-A self-verifying adapter).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomConfig {
+    #[serde(default)]
+    pub schema_dirs: BTreeSet<String>,
+}
+
+impl RoomConfig {
+    pub fn is_empty(&self) -> bool {
+        self.schema_dirs.is_empty()
+    }
+}
+
+/// Declarative `AndroidManifest.xml` placeholder assertions (Tier-B assumptions).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestConfig {
+    #[serde(default)]
+    pub placeholders: BTreeMap<String, String>,
+}
+
+impl ManifestConfig {
+    pub fn is_empty(&self) -> bool {
+        self.placeholders.is_empty()
+    }
+}
+
+/// Explicit Tier-B assumption surfaced in CLI status, MCP `graph_status`, `doctor`, and
+/// `projections` `metadata.config_assumptions`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct ConfigAssumption {
+    pub domain: String,
+    pub kind: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Unified repository-level `.android-graph.toml` configuration (ADR-0006).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
+    #[serde(default)]
+    pub gradle: GradleRepoConfig,
+    #[serde(default)]
+    pub di: DiRepoConfig,
+    #[serde(default)]
+    pub room: RoomConfig,
+    #[serde(default)]
+    pub manifest: ManifestConfig,
+}
+
+impl RepoConfig {
+    /// Returns the deterministic sorted list of active Tier-B trust assertions.
+    pub fn tier_b_assumptions(&self) -> Vec<ConfigAssumption> {
+        collect_tier_b_assumptions(
+            &self.discovery,
+            &self.gradle.dependencies,
+            &self.manifest,
+        )
+    }
+}
+
+fn collect_tier_b_assumptions(
+    discovery: &DiscoveryConfig,
+    gradle_deps: &GradleDependenciesConfig,
+    manifest: &ManifestConfig,
+) -> Vec<ConfigAssumption> {
+    let mut out = Vec::new();
+    for pat in &discovery.exclude_paths {
+        out.push(ConfigAssumption {
+            domain: "discovery".to_string(),
+            kind: "exclude_path".to_string(),
+            key: pat.clone(),
+            value: None,
+        });
+    }
+    for (cfg, role) in &gradle_deps.custom_configurations {
+        out.push(ConfigAssumption {
+            domain: "gradle".to_string(),
+            kind: "custom_configuration".to_string(),
+            key: cfg.clone(),
+            value: Some(role.as_str().to_string()),
+        });
+    }
+    for helper in &gradle_deps.external_helpers {
+        out.push(ConfigAssumption {
+            domain: "gradle".to_string(),
+            kind: "external_helper".to_string(),
+            key: helper.clone(),
+            value: None,
+        });
+    }
+    for (key, val) in &manifest.placeholders {
+        out.push(ConfigAssumption {
+            domain: "manifest".to_string(),
+            kind: "placeholder".to_string(),
+            key: key.clone(),
+            value: Some(val.clone()),
+        });
+    }
+    out.sort();
+    out
 }
 
 /// Options controlling Phase B domain resolution and invalidation hashing.
@@ -323,8 +535,18 @@ pub struct ResolutionOptions {
     pub include_convention_plugins: bool,
     pub include_unresolved_placeholders: bool,
     pub extra_flags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "DiscoveryConfig::is_empty")]
+    pub discovery: DiscoveryConfig,
     #[serde(default, skip_serializing_if = "GradleSettingsConfig::is_empty")]
     pub gradle_settings: GradleSettingsConfig,
+    #[serde(default, skip_serializing_if = "GradleDependenciesConfig::is_empty")]
+    pub gradle_dependencies: GradleDependenciesConfig,
+    #[serde(default, skip_serializing_if = "DiKoinConfig::is_empty")]
+    pub di_koin: DiKoinConfig,
+    #[serde(default, skip_serializing_if = "RoomConfig::is_empty")]
+    pub room: RoomConfig,
+    #[serde(default, skip_serializing_if = "ManifestConfig::is_empty")]
+    pub manifest: ManifestConfig,
 }
 
 impl ResolutionOptions {
@@ -333,8 +555,45 @@ impl ResolutionOptions {
             include_convention_plugins: true,
             include_unresolved_placeholders: true,
             extra_flags: BTreeMap::new(),
+            discovery: DiscoveryConfig::default(),
             gradle_settings: GradleSettingsConfig::default(),
+            gradle_dependencies: GradleDependenciesConfig::default(),
+            di_koin: DiKoinConfig::default(),
+            room: RoomConfig::default(),
+            manifest: ManifestConfig::default(),
         }
+    }
+
+    pub fn apply_repo_config(&mut self, cfg: &RepoConfig) {
+        self.discovery
+            .exclude_paths
+            .extend(cfg.discovery.exclude_paths.iter().cloned());
+        self.gradle_settings.merge(&cfg.gradle.settings);
+        self.gradle_dependencies
+            .custom_configurations
+            .extend(cfg.gradle.dependencies.custom_configurations.clone());
+        self.gradle_dependencies
+            .external_helpers
+            .extend(cfg.gradle.dependencies.external_helpers.iter().cloned());
+        self.di_koin
+            .single_type_arg_helpers
+            .extend(cfg.di.koin.single_type_arg_helpers.iter().cloned());
+        self.di_koin
+            .factory_type_arg_helpers
+            .extend(cfg.di.koin.factory_type_arg_helpers.iter().cloned());
+        self.di_koin
+            .scoped_type_arg_helpers
+            .extend(cfg.di.koin.scoped_type_arg_helpers.iter().cloned());
+        self.room
+            .schema_dirs
+            .extend(cfg.room.schema_dirs.iter().cloned());
+        self.manifest
+            .placeholders
+            .extend(cfg.manifest.placeholders.clone());
+    }
+
+    pub fn tier_b_assumptions(&self) -> Vec<ConfigAssumption> {
+        collect_tier_b_assumptions(&self.discovery, &self.gradle_dependencies, &self.manifest)
     }
 
     pub fn canonical_hash(&self) -> Result<[u8; 32], AnalysisError> {

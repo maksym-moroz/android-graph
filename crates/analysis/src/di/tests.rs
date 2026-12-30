@@ -3279,3 +3279,76 @@ val mod = module {
         .unwrap();
     assert_eq!(first_qual, "known:Named:1:q");
 }
+
+#[test]
+fn koin_scope_dsl_expr_extension_and_type_arg_helpers() {
+    use crate::contracts::ResolutionOptions;
+    let src = r#"
+package com.example.di
+import org.koin.core.module.Module
+import org.koin.core.module.dsl.scopedOf
+import org.koin.dsl.ScopeDSL
+import org.koin.dsl.module
+
+interface MyApi
+interface MyHandler
+class MyHandlerImpl : MyHandler
+class Host
+
+fun ScopeDSL.myHandlerDefinition() = scopedOf(::MyHandlerImpl)
+inline fun <reified T : Any> Module.singleApi(): Unit = Unit
+
+val appModule = module {
+    singleApi<MyApi>()
+    singleApi()
+    unknownHelper<MyApi>()
+    scope<Host> {
+        myHandlerDefinition()
+    }
+}
+"#;
+    let f = extract_intrinsic(
+        SourceFile {
+            path: &RepoPath::new_non_empty("app/src/main/kotlin/com/example/di/AppModule.kt").unwrap(),
+            bytes: src.as_bytes(),
+        },
+        ParserKind::Kotlin,
+    )
+    .unwrap();
+    let gradle = GradleContextFacts::empty();
+    let mut opts = ResolutionOptions::v1_default();
+    opts.di_koin
+        .single_type_arg_helpers
+        .insert("singleApi".to_string());
+    let out = crate::di::resolve(
+        [0u8; 32],
+        &[(&f, f.facts.di.as_ref().unwrap())],
+        &RepoInventory::empty(),
+        &gradle,
+        &opts,
+    );
+
+    let DomainProjections::Di(dp) = out.projections else {
+        panic!("expected DiProjections");
+    };
+    let exposed: std::collections::BTreeSet<&str> = dp.exposes.iter().map(|e| e.declared_type.as_str()).collect();
+    assert!(exposed.contains("MyApi"), "expected MyApi exposed via singleApi<MyApi>: {exposed:?}");
+    assert!(
+        exposed.contains("MyHandlerImpl"),
+        "expected MyHandlerImpl extracted from ScopeDSL = scopedOf extension: {exposed:?}"
+    );
+    let custom_dsl_calls: Vec<&str> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.message_key == "koin_custom_dsl")
+        .filter_map(|d| match d.params.get("dsl") {
+            Some(crate::provenance::DiagnosticValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        custom_dsl_calls,
+        vec!["singleApi", "unknownHelper"],
+        "expected untyped singleApi() and unconfigured unknownHelper() to stay koin_custom_dsl"
+    );
+}

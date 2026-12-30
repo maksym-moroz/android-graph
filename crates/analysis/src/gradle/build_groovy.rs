@@ -672,6 +672,7 @@ impl<'a> GroovyBuildExtractor<'a> {
                 (
                     GradleRawTargetKind::Unresolved {
                         reason: "syntax_error_region".to_string(),
+                        callee: None,
                     },
                     TargetRequest::Default,
                 )
@@ -725,6 +726,7 @@ impl<'a> GroovyBuildExtractor<'a> {
                 (
                     GradleRawTargetKind::Unresolved {
                         reason: "syntax_error_region".to_string(),
+                        callee: None,
                     },
                     TargetRequest::Default,
                 )
@@ -983,6 +985,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
             return (
                 GradleRawTargetKind::Unresolved {
                     reason: "wrapper_depth_exceeded".to_string(),
+                    callee: None,
                 },
                 outer_request.unwrap_or(TargetRequest::Default),
             );
@@ -1013,6 +1016,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                     return (
                         GradleRawTargetKind::Unresolved {
                             reason: "empty_wrapper".to_string(),
+                            callee: None,
                         },
                         outer_request.unwrap_or(TargetRequest::Default),
                     );
@@ -1027,6 +1031,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                 return (
                     GradleRawTargetKind::Unresolved {
                         reason: "unsupported_call".to_string(),
+                        callee: None,
                     },
                     outer_request.unwrap_or(TargetRequest::Default),
                 );
@@ -1037,6 +1042,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                     return (
                         GradleRawTargetKind::Unresolved {
                             reason: "unsupported_member_access".to_string(),
+                            callee: None,
                         },
                         outer_request.unwrap_or(TargetRequest::Default),
                     );
@@ -1045,6 +1051,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                     return (
                         GradleRawTargetKind::Unresolved {
                             reason: "unsupported_member_access".to_string(),
+                            callee: None,
                         },
                         outer_request.unwrap_or(TargetRequest::Default),
                     );
@@ -1058,6 +1065,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                         return (
                             GradleRawTargetKind::Unresolved {
                                 reason: "non_path_project_accessor".to_string(),
+                                callee: None,
                             },
                             outer_request.unwrap_or(TargetRequest::Default),
                         );
@@ -1091,6 +1099,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                 return (
                     GradleRawTargetKind::Unresolved {
                         reason: "unsupported_member_access".to_string(),
+                        callee: None,
                     },
                     outer_request.unwrap_or(TargetRequest::Default),
                 );
@@ -1105,13 +1114,16 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                         },
                         None => GradleRawTargetKind::Unresolved {
                             reason: "invalid_external_coord".to_string(),
+                            callee: None,
                         },
                     },
                     StringExpr::Template => GradleRawTargetKind::Unresolved {
                         reason: "string_template".to_string(),
+                        callee: None,
                     },
                     StringExpr::Dynamic => GradleRawTargetKind::Unresolved {
                         reason: "dynamic_string".to_string(),
+                        callee: None,
                     },
                 };
                 return (kind, outer_request.unwrap_or(TargetRequest::Default));
@@ -1120,6 +1132,7 @@ fn parse_groovy_target_expr(expr: Node<'_>, source: &str) -> (GradleRawTargetKin
                 return (
                     GradleRawTargetKind::Unresolved {
                         reason: "dynamic_target_expr".to_string(),
+                        callee: None,
                     },
                     outer_request.unwrap_or(TargetRequest::Default),
                 );
@@ -1210,12 +1223,14 @@ fn parse_groovy_project_args(
     if dynamic {
         return GradleRawTargetKind::Unresolved {
             reason: "dynamic_project_expr".to_string(),
+            callee: None,
         };
     }
     if let Some(acc) = accessor {
         if config.is_some() {
             return GradleRawTargetKind::Unresolved {
                 reason: "accessor_with_configuration".to_string(),
+                callee: None,
             };
         }
         return GradleRawTargetKind::TypeSafeAccessor { accessor: acc };
@@ -1224,6 +1239,7 @@ fn parse_groovy_project_args(
         if !is_valid_gradle_project_path(&p, true) {
             return GradleRawTargetKind::Unresolved {
                 reason: "invalid_project_path".to_string(),
+                callee: None,
             };
         }
         let final_path = if is_root_recv && !p.starts_with(':') {
@@ -1238,6 +1254,7 @@ fn parse_groovy_project_args(
     } else {
         GradleRawTargetKind::Unresolved {
             reason: "missing_project_path".to_string(),
+            callee: None,
         }
     }
 }
