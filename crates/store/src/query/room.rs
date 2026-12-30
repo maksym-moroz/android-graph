@@ -593,10 +593,7 @@ fn invalid_export_versions(
         let Some(stem) = fname.strip_suffix(".json") else {
             continue;
         };
-        if stem.is_empty()
-            || !stem.bytes().all(|b| b.is_ascii_digit())
-            || (stem.len() > 1 && stem.starts_with('0'))
-        {
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         if let Ok(v) = stem.parse::<i32>()

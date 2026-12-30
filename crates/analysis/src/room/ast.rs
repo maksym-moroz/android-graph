@@ -147,20 +147,10 @@ pub struct DtoFact {
     pub span: Span,
 }
 
-/// Extracted `@DatabaseView` declaration.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DatabaseViewFact {
-    pub class_fqn: String,
-    pub view_name: Option<String>,
-    pub query_sql: Option<String>,
-    pub span: Span,
-}
-
 /// Complete Kotlin/Java Room AST extraction bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RoomAstBundle {
     pub facts: RoomFileFacts,
-    pub views: Vec<DatabaseViewFact>,
     pub dtos: Vec<DtoFact>,
     /// Map `(dao_fqn, method_name, param_types)` -> unwrapped return type FQN candidate.
     pub dao_return_types: BTreeMap<(String, String, Vec<String>), String>,
@@ -179,6 +169,7 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
         package: String::new(),
         imports: ImportTable::default(),
         local_int_consts: BTreeMap::new(),
+        local_str_consts: BTreeMap::new(),
         local_types: BTreeSet::new(),
         local_annotation_names: BTreeSet::new(),
         type_fields: BTreeMap::new(),
@@ -187,7 +178,6 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
         entities: Vec::new(),
         daos: Vec::new(),
         auto_migration_specs: Vec::new(),
-        views: Vec::new(),
         dtos: Vec::new(),
         dao_return_types: BTreeMap::new(),
         dao_unwrapped_return_failed: BTreeSet::new(),
@@ -263,7 +253,6 @@ pub fn extract_room_ast(source: &str, syntax: &ParsedSyntax) -> RoomAstBundle {
             daos: ctx.daos,
             auto_migration_specs: ctx.auto_migration_specs,
         },
-        views: ctx.views,
         dtos: ctx.dtos,
         dao_return_types: ctx.dao_return_types,
         unsupported_auto_migration_spans: ctx.unsupported_auto_migration_spans,
@@ -386,16 +375,20 @@ fn collect_reachable_dto_accesses(
 
         for rel in &dto.relations {
             if let Some(junc_fqn) = &rel.junction_type_fqn {
-                let target = entity_tables
-                    .get(junc_fqn)
-                    .cloned()
-                    .unwrap_or_else(|| junc_fqn.clone());
+                let target = if let Some(t) = entity_tables.get(junc_fqn) {
+                    t.clone()
+                } else {
+                    incomplete = true;
+                    junc_fqn.clone()
+                };
                 accesses.insert((RoomAccessKind::JunctionRead, target));
             }
-            let target = entity_tables
-                .get(&rel.entity_type_fqn)
-                .cloned()
-                .unwrap_or_else(|| rel.entity_type_fqn.clone());
+            let target = if let Some(t) = entity_tables.get(&rel.entity_type_fqn) {
+                t.clone()
+            } else {
+                incomplete = true;
+                rel.entity_type_fqn.clone()
+            };
             accesses.insert((RoomAccessKind::RelationRead, target));
 
             let prop_is_known_local = dto_map.contains_key(rel.property_type_fqn.as_str())
@@ -765,14 +758,14 @@ struct ExtractCtx<'a> {
     imports: ImportTable,
     local_types: BTreeSet<String>,
     local_annotation_names: BTreeSet<String>,
-    local_int_consts: BTreeMap<String, Option<i32>>,
+    local_int_consts: BTreeMap<(String, bool, String), Option<i32>>,
+    local_str_consts: BTreeMap<(String, bool, String), Option<String>>,
     type_fields: BTreeMap<String, Vec<String>>,
     unresolved_field_types: BTreeSet<String>,
     databases: Vec<RoomDatabaseSourceFact>,
     entities: Vec<RoomEntityFact>,
     daos: Vec<RoomDaoFact>,
     auto_migration_specs: Vec<RoomAutoMigrationSpecFact>,
-    views: Vec<DatabaseViewFact>,
     dtos: Vec<DtoFact>,
     dao_return_types: BTreeMap<(String, String, Vec<String>), String>,
     dao_unwrapped_return_failed: BTreeSet<(String, String, Vec<String>)>,
@@ -814,9 +807,9 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    fn record_int_const(&mut self, key: String, val: Option<i32>) {
+    fn record_int_const(&mut self, owner_chain: &str, is_companion: bool, name: String, val: Option<i32>) {
         self.local_int_consts
-            .entry(key)
+            .entry((owner_chain.to_string(), is_companion, name))
             .and_modify(|existing| {
                 if *existing != val {
                     *existing = None;
@@ -825,7 +818,18 @@ impl<'a> ExtractCtx<'a> {
             .or_insert(val);
     }
 
-    fn record_kotlin_const_property(&mut self, prop: Node<'_>, owners: &[String]) {
+    fn record_str_const(&mut self, owner_chain: &str, is_companion: bool, name: String, val: Option<String>) {
+        self.local_str_consts
+            .entry((owner_chain.to_string(), is_companion, name))
+            .and_modify(|existing| {
+                if *existing != val {
+                    *existing = None;
+                }
+            })
+            .or_insert(val);
+    }
+
+    fn record_kotlin_const_property(&mut self, prop: Node<'_>, owners: &[(String, bool)]) {
         let mut cursor = prop.walk();
         let mut has_const = false;
         let mut has_val = false;
@@ -833,6 +837,9 @@ impl<'a> ExtractCtx<'a> {
         let mut rhs_node: Option<Node<'_>> = None;
         let mut saw_eq = false;
         for ch in prop.children(&mut cursor) {
+            if matches!(ch.kind(), "line_comment" | "block_comment" | "comment") {
+                continue;
+            }
             match ch.kind() {
                 "modifiers" => {
                     let mtext = self.text(ch);
@@ -867,26 +874,40 @@ impl<'a> ExtractCtx<'a> {
         let Some(const_name) = name.filter(|n| !n.is_empty()) else {
             return;
         };
-        let val = rhs_node.and_then(|n| parse_const_int_literal(self.text(n)));
-        self.record_int_const(const_name.clone(), val);
-        if !owners.is_empty() {
-            self.record_int_const(format!("{}.{}", owners.join("."), const_name), val);
-            if let Some(last) = owners.last()
-                && last == "Companion"
-                && owners.len() >= 2
-            {
-                self.record_int_const(
-                    format!("{}.{}", owners[..owners.len() - 1].join("."), const_name),
-                    val,
+        let rhs_text = rhs_node.map(|n| self.text(n));
+        let val = rhs_text.and_then(|t| parse_const_int_literal(t, false));
+        let sval = rhs_text.and_then(|t| decode_string_literal_for(t, false));
+        let owner_names: Vec<&str> = owners.iter().map(|(n, _)| n.as_str()).collect();
+        let in_companion = owners.last().is_some_and(|(_, is_c)| *is_c);
+        self.record_int_const(&owner_names.join("."), in_companion, const_name.clone(), val);
+        if sval.is_some() {
+            self.record_str_const(&owner_names.join("."), in_companion, const_name.clone(), sval.clone());
+        }
+        if in_companion && owner_names.len() >= 2 {
+            // Also index under enclosing class name so `MyDb.VERSION` resolves for both
+            // unnamed and named companion objects!
+            self.record_int_const(
+                &owner_names[..owner_names.len() - 1].join("."),
+                true,
+                const_name.clone(),
+                val,
+            );
+            if sval.is_some() {
+                self.record_str_const(
+                    &owner_names[..owner_names.len() - 1].join("."),
+                    true,
+                    const_name,
+                    sval,
                 );
             }
         }
     }
 
-    fn record_java_const_field(&mut self, field: Node<'_>, owners: &[String]) {
+    fn record_java_const_field(&mut self, field: Node<'_>, owners: &[(String, bool)]) {
         let mut has_static = false;
         let mut has_final = false;
         let mut is_int = false;
+        let mut is_string = false;
         let mut cursor = field.walk();
         let children: Vec<Node<'_>> = field.children(&mut cursor).collect();
         for ch in &children {
@@ -899,12 +920,18 @@ impl<'a> ExtractCtx<'a> {
                 "integral_type" => {
                     is_int = self.text(*ch).trim() == "int";
                 }
+                "type_identifier" | "scoped_type_identifier" => {
+                    let t = self.text(*ch).trim();
+                    is_string = t == "String" || t == "java.lang.String";
+                }
                 _ => {}
             }
         }
-        if !has_static || !has_final || !is_int {
+        if !has_static || !has_final || (!is_int && !is_string) {
             return;
         }
+        let owner_names: Vec<&str> = owners.iter().map(|(n, _)| n.as_str()).collect();
+        let owner_key = owner_names.join(".");
         for ch in children {
             if ch.kind() == "variable_declarator" {
                 let Some(id_node) = child_of_kind(ch, "identifier") else {
@@ -915,6 +942,9 @@ impl<'a> ExtractCtx<'a> {
                 let mut saw_eq = false;
                 let mut rhs = None;
                 for vch in ch.children(&mut vc) {
+                    if matches!(vch.kind(), "line_comment" | "block_comment" | "comment") {
+                        continue;
+                    }
                     if vch.kind() == "=" {
                         saw_eq = true;
                     } else if saw_eq && vch.is_named() {
@@ -922,17 +952,20 @@ impl<'a> ExtractCtx<'a> {
                         break;
                     }
                 }
-                let val = rhs.and_then(|n| parse_const_int_literal(self.text(n)));
-                self.record_int_const(const_name.clone(), val);
-                if !owners.is_empty() {
-                    self.record_int_const(format!("{}.{}", owners.join("."), const_name), val);
+                if is_int {
+                    let val = rhs.and_then(|n| parse_const_int_literal(self.text(n), true));
+                    self.record_int_const(&owner_key, false, const_name.clone(), val);
+                }
+                if is_string {
+                    let sval = rhs.and_then(|n| decode_string_literal_for(self.text(n), true));
+                    self.record_str_const(&owner_key, false, const_name, sval);
                 }
             }
         }
     }
 
     fn collect_local_declarations(&mut self, root_parent: Node<'_>) {
-        let mut stack: Vec<(Node<'_>, Vec<String>)> = vec![(root_parent, Vec::new())];
+        let mut stack: Vec<(Node<'_>, Vec<(String, bool)>)> = vec![(root_parent, Vec::new())];
         while let Some((parent, owners)) = stack.pop() {
             let mut cursor = parent.walk();
             let children: Vec<Node<'_>> = parent.children(&mut cursor).collect();
@@ -961,7 +994,7 @@ impl<'a> ExtractCtx<'a> {
                                 if is_ann {
                                     self.local_annotation_names.insert(name.clone());
                                 }
-                                next_owners.push(name);
+                                next_owners.push((name, false));
                             }
                         }
                         if let Some(body) = child_of_kind(child, "class_body")
@@ -976,7 +1009,7 @@ impl<'a> ExtractCtx<'a> {
                             .map(|n| self.text(n).trim().to_string())
                             .filter(|n| !n.is_empty())
                             .unwrap_or_else(|| "Companion".to_string());
-                        next_owners.push(comp_name);
+                        next_owners.push((comp_name, true));
                         if let Some(body) = child_of_kind(child, "class_body") {
                             stack.push((body, next_owners));
                         }
@@ -1125,9 +1158,19 @@ impl<'a> ExtractCtx<'a> {
                     .is_room_annotation(&a.name, "Fts3", &self.local_annotation_names)
         });
         if entity_ann.is_some() || fts_ann.is_some() {
+            let is_java = self.grammar == SyntaxGrammar::Java;
+            let owner_rel = if !self.package.is_empty() && class_fqn.starts_with(&self.package) {
+                class_fqn
+                    .strip_prefix(&self.package)
+                    .and_then(|r| r.strip_prefix('.'))
+                    .unwrap_or(&class_fqn)
+            } else {
+                &class_fqn
+            };
             let table_name = match entity_ann.and_then(|a| find_arg_value(a, "tableName")) {
                 None => Some(simple_name.clone()),
-                Some(raw) => decode_string_literal(&raw), // None when non-literal constant!
+                Some(raw) => resolve_str_const_scoped(&raw, owner_rel, is_java, &self.local_str_consts)
+                    .filter(|s| !s.is_empty()),
             };
             self.entities.push(RoomEntityFact {
                 class_fqn: class_fqn.clone(),
@@ -1137,33 +1180,7 @@ impl<'a> ExtractCtx<'a> {
             });
         }
 
-        // 3. @DatabaseView (only default to class name when viewName arg is ABSENT).
-        if let Some(view_ann) = annotations.iter().find(|a| {
-            self.imports
-                .is_room_annotation(&a.name, "DatabaseView", &self.local_annotation_names)
-        }) {
-            let query_sql = find_arg_value(view_ann, "value")
-                .or_else(|| {
-                    view_ann
-                        .args
-                        .first()
-                        .filter(|a| a.name.is_none())
-                        .map(|a| a.raw_value.clone())
-                })
-                .and_then(|raw| decode_string_literal(&raw));
-            let view_name = match find_arg_value(view_ann, "viewName") {
-                None => Some(simple_name.clone()),
-                Some(raw) => decode_string_literal(&raw), // None when non-literal constant!
-            };
-            self.views.push(DatabaseViewFact {
-                class_fqn: class_fqn.clone(),
-                view_name,
-                query_sql,
-                span: decl_span,
-            });
-        }
-
-        // 4. AutoMigrationSpec declarations — require verified AutoMigrationSpec supertype!
+        // 3. AutoMigrationSpec declarations — require verified AutoMigrationSpec supertype!
         // Retain even operation-free callback specs (`override fun onPostMigrate(...)`) so they
         // are neither falsely reported unresolved nor dropped before duplicate detection.
         let implements_spec = supertypes
@@ -1281,8 +1298,17 @@ impl<'a> ExtractCtx<'a> {
         ann: &ParsedAnnotation,
         type_params: &BTreeSet<String>,
     ) {
+        let owner_rel = if !self.package.is_empty() && class_fqn.starts_with(&self.package) {
+            class_fqn
+                .strip_prefix(&self.package)
+                .and_then(|r| r.strip_prefix('.'))
+                .unwrap_or(class_fqn)
+        } else {
+            class_fqn
+        };
+        let is_java = self.grammar == SyntaxGrammar::Java;
         let version = find_arg_value(ann, "version")
-            .and_then(|v| resolve_db_version(&v, &self.local_int_consts));
+            .and_then(|v| resolve_db_version_scoped(&v, owner_rel, is_java, &self.local_int_consts));
         let export_schema = find_arg_value(ann, "exportSchema").and_then(|v| match v.trim() {
             "true" => Some(true),
             "false" => Some(false),
@@ -1301,7 +1327,7 @@ impl<'a> ExtractCtx<'a> {
             .unwrap_or_default();
 
         let auto_migrations = find_arg_value(ann, "autoMigrations")
-            .map(|raw| self.parse_auto_migrations(&raw, ann.span, type_params))
+            .map(|raw| self.parse_auto_migrations(&raw, owner_rel, ann.span, type_params))
             .unwrap_or_default();
 
         self.databases.push(RoomDatabaseSourceFact {
@@ -1317,9 +1343,11 @@ impl<'a> ExtractCtx<'a> {
     fn parse_auto_migrations(
         &mut self,
         raw: &str,
+        owner_rel: &str,
         span: Span,
         type_params: &BTreeSet<String>,
     ) -> Vec<(i32, i32, Option<AutoMigrationSpecRef>, Span)> {
+        let is_java = self.grammar == SyntaxGrammar::Java;
         let mut out = Vec::new();
         for (call_name, call_inner) in extract_all_nested_calls(raw) {
             if !self
@@ -1328,9 +1356,23 @@ impl<'a> ExtractCtx<'a> {
             {
                 continue;
             }
-            let from = find_kv_in_call(&call_inner, "from").and_then(|v| v.parse::<i32>().ok());
-            let to = find_kv_in_call(&call_inner, "to").and_then(|v| v.parse::<i32>().ok());
-            let spec_raw = find_kv_in_call(&call_inner, "spec");
+            let pos_args: Vec<&str> = split_top_level_commas(&call_inner)
+                .into_iter()
+                .map(|(_, _, s)| s.trim())
+                .filter(|s| !s.is_empty() && !s.contains('='))
+                .collect();
+            let from_raw = find_kv_in_call(&call_inner, "from")
+                .or_else(|| pos_args.first().map(|s| (*s).to_string()));
+            let to_raw = find_kv_in_call(&call_inner, "to")
+                .or_else(|| pos_args.get(1).map(|s| (*s).to_string()));
+            let spec_raw = find_kv_in_call(&call_inner, "spec")
+                .or_else(|| pos_args.get(2).map(|s| (*s).to_string()));
+            let from = from_raw
+                .as_deref()
+                .and_then(|v| resolve_db_version_scoped(v, owner_rel, is_java, &self.local_int_consts));
+            let to = to_raw
+                .as_deref()
+                .and_then(|v| resolve_db_version_scoped(v, owner_rel, is_java, &self.local_int_consts));
             let spec = spec_raw
                 .as_deref()
                 .and_then(extract_single_class_ref)
@@ -1631,7 +1673,8 @@ impl<'a> ExtractCtx<'a> {
                             .filter(|a| a.name.is_none())
                             .map(|a| a.raw_value.clone())
                     });
-                    match raw_sql_arg.and_then(|r| decode_static_sql_expr(&r)) {
+                    let is_java = self.grammar == SyntaxGrammar::Java;
+                    match raw_sql_arg.and_then(|r| decode_static_sql_expr(&r, is_java)) {
                         Some(sql) => {
                             let analysis = dao_sql::analyze_sql(&sql);
                             if analysis.incomplete_coverage {
@@ -1667,22 +1710,24 @@ impl<'a> ExtractCtx<'a> {
                     .imports
                     .is_room_annotation(&ann.name, "Upsert", &self.local_annotation_names)
             {
-                if let Some(entity_raw) = find_arg_value(ann, "entity")
-                    && let Some(entity_ref) = extract_single_class_ref(&entity_raw)
-                {
-                    let fqn = self.imports.resolve(
-                        &entity_ref,
-                        &self.package,
-                        &self.local_types,
-                        &method_type_params,
-                    );
-                    if method_type_params.contains(&fqn) {
-                        incomplete_coverage = true;
-                    } else {
-                        let acc = (RoomAccessKind::SqlWrite, fqn);
-                        if !accesses.contains(&acc) {
-                            accesses.push(acc);
+                if let Some(entity_raw) = find_arg_value(ann, "entity") {
+                    if let Some(entity_ref) = extract_single_class_ref(&entity_raw) {
+                        let fqn = self.imports.resolve(
+                            &entity_ref,
+                            &self.package,
+                            &self.local_types,
+                            &method_type_params,
+                        );
+                        if method_type_params.contains(&fqn) {
+                            incomplete_coverage = true;
+                        } else {
+                            let acc = (RoomAccessKind::SqlWrite, fqn);
+                            if !accesses.contains(&acc) {
+                                accesses.push(acc);
+                            }
                         }
+                    } else {
+                        incomplete_coverage = true;
                     }
                 } else {
                     if missing_param_type || param_types.is_empty() {
@@ -1945,7 +1990,17 @@ impl<'a> ExtractCtx<'a> {
     fn parse_annotation_node(&self, node: Node<'_>) -> Option<ParsedAnnotation> {
         let span = self.span(node);
         let raw = self.text(node).trim();
-        let stripped = raw.strip_prefix('@').unwrap_or(raw).trim();
+        let mut stripped = raw.strip_prefix('@').unwrap_or(raw).trim();
+        for target in [
+            "field", "param", "get", "set", "property", "delegate", "receiver", "setparam",
+        ] {
+            if let Some(rest) = stripped.strip_prefix(target)
+                && let Some(after_colon) = rest.trim_start().strip_prefix(':')
+            {
+                stripped = after_colon.trim_start();
+                break;
+            }
+        }
         let (name_part, args) = match stripped.find('(') {
             Some(idx) => {
                 let name = stripped[..idx].trim().to_string();
@@ -2458,16 +2513,48 @@ fn first_positional_arg(call_inner: &str) -> Option<String> {
     }
 }
 
-fn decode_static_sql_expr(raw: &str) -> Option<String> {
+fn decode_static_sql_expr(raw: &str, is_java: bool) -> Option<String> {
     let mut acc = String::new();
     let mut saw_part = false;
     let parts = split_top_level_plus(raw)?;
     for part in parts {
-        let s = decode_string_literal(part.trim())?;
+        let cleaned = strip_leading_trailing_comments(part);
+        let s = decode_string_literal_for(cleaned, is_java)?;
         acc.push_str(&s);
         saw_part = true;
     }
     if saw_part { Some(acc) } else { None }
+}
+
+fn strip_leading_trailing_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix("/*") {
+            let Some(end) = rest.find("*/") else {
+                break;
+            };
+            s = &rest[end + 2..];
+        } else if let Some(rest) = s.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else {
+            break;
+        }
+    }
+    loop {
+        s = s.trim_end();
+        if let Some(open) = s.rfind("/*")
+            && s.ends_with("*/")
+            && open + 2 <= s.len() - 2
+        {
+            s = &s[..open];
+        } else {
+            break;
+        }
+    }
+    s.trim()
 }
 
 fn split_top_level_plus(s: &str) -> Option<Vec<&str>> {
@@ -2491,17 +2578,21 @@ fn split_top_level_plus(s: &str) -> Option<Vec<&str>> {
 }
 
 fn decode_string_literal(raw: &str) -> Option<String> {
+    decode_string_literal_for(raw, false)
+}
+
+fn decode_string_literal_for(raw: &str, is_java: bool) -> Option<String> {
     let s = raw.trim();
     if s.starts_with("\"\"\"") && s.ends_with("\"\"\"") && s.len() >= 6 {
         let inner = &s[3..s.len() - 3];
-        if contains_unescaped_dollar(inner) {
+        if !is_java && inner.contains('$') {
             return None;
         }
         return Some(inner.to_string());
     }
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
-        if contains_unescaped_dollar(inner) {
+        if !is_java && contains_unescaped_dollar(inner) {
             return None;
         }
         let mut out = String::with_capacity(inner.len());
@@ -2554,8 +2645,14 @@ fn extract_single_class_ref(raw: &str) -> Option<String> {
 
 fn extract_class_refs(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let trimmed = raw
-        .trim()
+    let mut trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("arrayOf(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        trimmed = inner.trim();
+    }
+    trimmed = trimmed
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_start_matches('{')
@@ -2579,6 +2676,13 @@ fn extract_class_refs(raw: &str) -> Vec<String> {
 fn unwrap_container_type(raw: &str) -> Option<String> {
     let mut cur = raw.trim().trim_end_matches('?').trim();
     for _ in 0..4 {
+        cur = cur
+            .strip_prefix("out ")
+            .or_else(|| cur.strip_prefix("in "))
+            .or_else(|| cur.strip_prefix("? extends "))
+            .or_else(|| cur.strip_prefix("? super "))
+            .map(str::trim)
+            .unwrap_or(cur);
         let Some((outer, inner_rest)) = cur.split_once('<') else {
             break;
         };
@@ -2604,7 +2708,12 @@ fn unwrap_container_type(raw: &str) -> Option<String> {
         {
             let inside = inner_rest[..close].trim();
             let selected = if outer_simple == "PagingSource" {
-                inside.rsplit(',').next().unwrap_or(inside).trim()
+                let parts = split_top_level_commas(inside);
+                if parts.len() == 2 {
+                    parts[1].2.trim()
+                } else {
+                    return None;
+                }
             } else {
                 inside
             };
@@ -2613,6 +2722,13 @@ fn unwrap_container_type(raw: &str) -> Option<String> {
         }
         return None;
     }
+    let cur = cur
+        .strip_prefix("out ")
+        .or_else(|| cur.strip_prefix("in "))
+        .or_else(|| cur.strip_prefix("? extends "))
+        .or_else(|| cur.strip_prefix("? super "))
+        .map(str::trim)
+        .unwrap_or(cur);
     let cleaned = cur
         .trim_start_matches("vararg ")
         .trim_end_matches("[]")
@@ -2674,26 +2790,133 @@ fn extract_clean_package_name(node: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-fn parse_const_int_literal(raw: &str) -> Option<i32> {
+fn parse_const_int_literal(raw: &str, is_java: bool) -> Option<i32> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-    {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, s),
+    };
+    if body.is_empty() || body.starts_with('_') || body.ends_with('_') {
         return None;
     }
-    let cleaned = s.replace('_', "");
-    cleaned.parse::<i32>().ok()
+    let (radix, digits) = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        (16, h)
+    } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+        (2, b)
+    } else if is_java && body.len() > 1 && body.starts_with('0') && body.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        (8, &body[1..])
+    } else {
+        (10, body)
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+        return None;
+    }
+    let cleaned = digits.replace('_', "");
+    let unsigned = u32::from_str_radix(&cleaned, radix).ok()?;
+    if neg {
+        if unsigned == (i32::MAX as u32) + 1 {
+            Some(i32::MIN)
+        } else {
+            i32::try_from(unsigned).ok().map(|v| -v)
+        }
+    } else {
+        i32::try_from(unsigned).ok()
+    }
 }
 
-fn resolve_db_version(raw: &str, consts: &BTreeMap<String, Option<i32>>) -> Option<i32> {
-    if let Some(v) = parse_const_int_literal(raw) {
+fn resolve_db_version_scoped(
+    raw: &str,
+    owner_rel: &str,
+    is_java: bool,
+    consts: &BTreeMap<(String, bool, String), Option<i32>>,
+) -> Option<i32> {
+    if let Some(v) = parse_const_int_literal(raw, is_java) {
         return Some(v);
     }
-    consts.get(raw.trim()).copied().flatten()
+    let key = raw.trim();
+    if let Some((owner_part, name_part)) = key.rsplit_once('.') {
+        // Explicit qualified reference (`MyDb.VERSION`, `MyDb.Companion.VERSION`, `Consts.VERSION`).
+        if let Some(v) = consts.get(&(owner_part.to_string(), false, name_part.to_string())) {
+            return *v;
+        }
+        if let Some(v) = consts.get(&(owner_part.to_string(), true, name_part.to_string())) {
+            return *v;
+        }
+        let qualified = if owner_rel.is_empty() {
+            owner_part.to_string()
+        } else {
+            format!("{owner_rel}.{owner_part}")
+        };
+        if let Some(v) = consts.get(&(qualified.clone(), false, name_part.to_string())) {
+            return *v;
+        }
+        if let Some(v) = consts.get(&(qualified, true, name_part.to_string())) {
+            return *v;
+        }
+        return None;
+    }
+    // Unqualified lookup: enclosing companion/class -> enclosing scopes -> file top-level.
+    let mut scope = owner_rel;
+    loop {
+        if let Some(v) = consts.get(&(scope.to_string(), true, key.to_string())) {
+            return *v;
+        }
+        if let Some(v) = consts.get(&(scope.to_string(), false, key.to_string())) {
+            return *v;
+        }
+        if scope.is_empty() {
+            break;
+        }
+        scope = scope.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+    }
+    None
+}
+
+fn resolve_str_const_scoped(
+    raw: &str,
+    owner_rel: &str,
+    is_java: bool,
+    consts: &BTreeMap<(String, bool, String), Option<String>>,
+) -> Option<String> {
+    if let Some(s) = decode_string_literal_for(raw, is_java) {
+        return Some(s);
+    }
+    let key = raw.trim();
+    if let Some((owner_part, name_part)) = key.rsplit_once('.') {
+        if let Some(v) = consts.get(&(owner_part.to_string(), false, name_part.to_string())) {
+            return v.clone();
+        }
+        if let Some(v) = consts.get(&(owner_part.to_string(), true, name_part.to_string())) {
+            return v.clone();
+        }
+        let qualified = if owner_rel.is_empty() {
+            owner_part.to_string()
+        } else {
+            format!("{owner_rel}.{owner_part}")
+        };
+        if let Some(v) = consts.get(&(qualified.clone(), false, name_part.to_string())) {
+            return v.clone();
+        }
+        if let Some(v) = consts.get(&(qualified, true, name_part.to_string())) {
+            return v.clone();
+        }
+        return None;
+    }
+    let mut scope = owner_rel;
+    loop {
+        if let Some(v) = consts.get(&(scope.to_string(), true, key.to_string())) {
+            return v.clone();
+        }
+        if let Some(v) = consts.get(&(scope.to_string(), false, key.to_string())) {
+            return v.clone();
+        }
+        if scope.is_empty() {
+            break;
+        }
+        scope = scope.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+    }
+    None
 }

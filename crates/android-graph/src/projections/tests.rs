@@ -1860,3 +1860,137 @@ placeholders = { applicationId = "com.example.app" }
     let bad_req: super::protocol::ExtractorRequest = serde_json::from_value(bad_req_json).unwrap();
     assert!(ProjectionsContext::from_request(bad_req, &m_opts).is_err());
 }
+
+#[test]
+fn slice4_strict_completeness_and_absent_config_assumptions() {
+    let tmp = TempDir::new("slice4_strict");
+    tmp.write(
+        ".android-graph.toml",
+        "[manifest.placeholders]\nAPP_HOST = \"example.com\"\n",
+    );
+    tmp.write(
+        "app/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<application>
+  <activity android:name=".MainActivity" android:exported="${UNRESOLVED_FLAG}" />
+</application>
+</manifest>"#,
+    );
+    let file_list = tmp.path().join("files.json");
+    std::fs::write(
+        &file_list,
+        serde_json::to_string(&vec![
+            ".android-graph.toml",
+            "app/src/main/AndroidManifest.xml",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Manifest defaults to Exploration (succeeds with unresolved), but rejects Strict.
+    let exp_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Manifest,
+        view: None,
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let req_json = json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-manifest", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": file_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    });
+    let req: super::protocol::ExtractorRequest = serde_json::from_value(req_json.clone()).unwrap();
+    let ctx = ProjectionsContext::from_request(req, &exp_opts).unwrap();
+    let repo = ctx.extract_repository().unwrap();
+    assert_eq!(ctx.completeness, Completeness::Exploration);
+    let ok = crate::projections::manifest::emit(&ctx, &repo).unwrap();
+    assert!(!ok.metadata["unresolved"].as_array().unwrap().is_empty());
+
+    let strict_opts = ProjectionsEmitOptions {
+        completeness: Some("strict".to_string()),
+        ..exp_opts
+    };
+    let req2: super::protocol::ExtractorRequest = serde_json::from_value(req_json).unwrap();
+    let ctx2 = ProjectionsContext::from_request(req2, &strict_opts).unwrap();
+    let repo2 = ctx2.extract_repository().unwrap();
+    assert!(
+        crate::projections::manifest::emit(&ctx2, &repo2).is_err(),
+        "manifest with unresolved diagnostics must reject completeness=strict"
+    );
+
+    // 2. Absent Gradle extraction preserves metadata.config_assumptions.
+    let abs_tmp = TempDir::new("slice4_absent");
+    abs_tmp.write(
+        ".android-graph.toml",
+        "[discovery]\nexclude_paths = [\"generated\"]\n",
+    );
+    let abs_list = abs_tmp.path().join("files.json");
+    std::fs::write(&abs_list, serde_json::to_string(&vec![".android-graph.toml"]).unwrap()).unwrap();
+    let g_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Modules,
+        view: None,
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let g_req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-gradle-modules", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": abs_tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": abs_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let g_ctx = ProjectionsContext::from_request(g_req, &g_opts).unwrap();
+    let g_repo = g_ctx.extract_repository().unwrap();
+    let abs_out = crate::projections::gradle::emit(&g_ctx, &g_repo).unwrap();
+    assert_eq!(abs_out.presence, super::protocol::Presence::Absent);
+    assert!(
+        abs_out.metadata.get("config_assumptions").is_some(),
+        "absent Gradle extraction must retain config_assumptions: {:?}",
+        abs_out.metadata
+    );
+
+    // 3. DI --view graph defaults to Exploration (not Strict).
+    let di_opts = ProjectionsEmitOptions {
+        extractor: ExtractorKind::Di,
+        view: Some(crate::types::ExtractorView::Graph),
+        contract: 1,
+        completeness: None,
+        projections_stdin: true,
+        repo_root: None,
+        out_path: None,
+        gradle_settings: Default::default(),
+    };
+    let di_req: super::protocol::ExtractorRequest = serde_json::from_value(json!({
+        "protocolVersion": 0,
+        "projection": { "id": "android-di-discovery", "definition": {} },
+        "repository": {
+            "mode": "in-place",
+            "root": abs_tmp.path().to_str().unwrap(),
+            "revision": "HEAD",
+            "files": { "file": abs_list.to_str().unwrap() }
+        },
+        "capabilities": { "trusted": true, "network": false }
+    }))
+    .unwrap();
+    let di_ctx = ProjectionsContext::from_request(di_req, &di_opts).unwrap();
+    assert_eq!(di_ctx.completeness, Completeness::Exploration);
+}

@@ -127,7 +127,7 @@ android-graph diff --base-db base.db --head-db head.db --format markdown
 android-graph doctor --repo /path/to/android-app --verify --format json
 ```
 
-All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-relocated`, and `--format text|json`. Default CLI `query` runs a bounded `250 ms` quick freshness check on every non-`status` subcommand, whereas non-`graph_status` MCP tools skip per-call freshness checks. Run `android-graph <command> --help` for full flag details.
+All `query` subcommands accept global `--repo <PATH>`, `--db <DB>`, `--allow-relocated`, and `--format text|json`. Ordinary CLI `query` subcommands perform a fast metadata-only `.android-graph.toml` hash check against the snapshot; `status` runs a bounded `250 ms` metadata-only quick freshness check (or exact verification with `--verify`) and reports persisted `config_assumptions`. Non-`graph_status` MCP tools skip per-call freshness checks. Run `android-graph <command> --help` for full flag details.
 
 ---
 

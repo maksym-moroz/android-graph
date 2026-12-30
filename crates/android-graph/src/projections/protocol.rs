@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::source::{IndexDiscoveryOptions, ProjectionInputs, SafeFsReader, SourceIoError};
-use crate::types::{AppError, ExtractorKind, ProjectionsEmitOptions};
+use crate::types::{AppError, ExtractorKind, ExtractorView, ProjectionsEmitOptions};
 
 pub const PROTOCOL_VERSION: u32 = 0;
 pub const MAX_WARNINGS: usize = 20;
@@ -423,10 +423,11 @@ pub struct WireExtraction {
 }
 
 impl WireExtraction {
-    pub fn absent(
+    pub fn absent_with_metadata(
         schema: &'static str,
         vocabularies: Vec<&'static str>,
         mut missing_inputs: Vec<String>,
+        metadata: Map<String, Value>,
     ) -> Result<Self, WireFailure> {
         missing_inputs.sort();
         missing_inputs.dedup();
@@ -446,7 +447,7 @@ impl WireExtraction {
             relationships: Vec::new(),
             missing_inputs,
             presence: Presence::Absent,
-            metadata: Map::new(),
+            metadata,
         })
     }
 
@@ -905,7 +906,7 @@ impl ProjectionsContext {
         .map_err(source_io_to_failure)?;
         let completeness = match opts.completeness.as_deref() {
             Some(raw) => Completeness::parse(raw)?,
-            None => default_completeness(opts.extractor),
+            None => default_completeness(opts.extractor, opts.view),
         };
         let mut resolution_opts = ResolutionOptions::v1_default();
         resolution_opts.apply_repo_config(&repo_cfg);
@@ -1279,10 +1280,12 @@ fn require_abs_path(raw: &str, field: &str) -> Result<(), WireFailure> {
     Ok(())
 }
 
-fn default_completeness(extractor: ExtractorKind) -> Completeness {
-    match extractor {
-        ExtractorKind::Modules | ExtractorKind::Di => Completeness::Strict,
-        ExtractorKind::RoomSchema | ExtractorKind::Manifest => Completeness::Exploration,
+fn default_completeness(extractor: ExtractorKind, view: Option<ExtractorView>) -> Completeness {
+    match (extractor, view) {
+        (ExtractorKind::Modules, _) => Completeness::Strict,
+        (ExtractorKind::Di, Some(ExtractorView::Graph)) => Completeness::Exploration,
+        (ExtractorKind::Di, _) => Completeness::Strict,
+        (ExtractorKind::RoomSchema, _) | (ExtractorKind::Manifest, _) => Completeness::Exploration,
     }
 }
 
@@ -1301,7 +1304,7 @@ fn resolve_completeness(
         })?;
         return Completeness::parse(raw);
     }
-    Ok(default_completeness(opts.extractor))
+    Ok(default_completeness(opts.extractor, opts.view))
 }
 
 fn parse_project_path(raw: &str) -> Result<RepoPath, WireFailure> {

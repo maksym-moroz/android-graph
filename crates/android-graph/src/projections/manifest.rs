@@ -99,6 +99,13 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 .iter()
                 .map(|d| diag_to_unresolved_entry(d, ctx)),
         );
+        if ctx.completeness == crate::projections::protocol::Completeness::Strict
+            && !unresolved.is_empty()
+        {
+            return Err(WireFailure::summary_only(
+                "strict AndroidManifest extraction failed: unresolved manifest diagnostics present; use completeness=exploration",
+            ));
+        }
         metadata.insert("unresolved".to_string(), Value::Array(unresolved));
         ctx.attach_config_assumptions(&mut metadata);
         return Ok(WireExtraction::empty_present(SCHEMA, Vec::new(), metadata));
@@ -742,6 +749,14 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 ProjectionsContext::confidence_for(edge.knowledge()),
             ),
         );
+    }
+
+    if ctx.completeness == crate::projections::protocol::Completeness::Strict
+        && !unresolved.is_empty()
+    {
+        return Err(WireFailure::summary_only(
+            "strict AndroidManifest extraction failed: unresolved manifest diagnostics present; use completeness=exploration",
+        ));
     }
 
     let mut metadata = Map::new();

@@ -1837,16 +1837,65 @@ fn sub_string_attr(attr: &StringAttribute, placeholders: &BTreeMap<String, Strin
     match attr {
         StringAttribute::Placeholder { raw } => {
             let next = substitute_manifest_placeholders(raw, placeholders);
-            if contains_placeholder(&next) {
-                StringAttribute::Placeholder { raw: next }
-            } else if next.is_empty() {
-                StringAttribute::Empty
-            } else {
-                StringAttribute::Literal { value: next }
-            }
+            super::xml::classify_string(Some(next.as_str()))
         }
         other => other.clone(),
     }
+}
+
+fn sub_merger_directives(
+    directives: &crate::model::manifest::MergerDirectives,
+    placeholders: &BTreeMap<String, String>,
+) -> crate::model::manifest::MergerDirectives {
+    let sub_refs = |refs: &[crate::model::manifest::MergerAttributeRef]| {
+        refs.iter()
+            .map(|r| crate::model::manifest::MergerAttributeRef {
+                raw: substitute_manifest_placeholders(&r.raw, placeholders),
+                namespace_uri: r
+                    .namespace_uri
+                    .as_ref()
+                    .map(|s| substitute_manifest_placeholders(s, placeholders)),
+                local_name: substitute_manifest_placeholders(&r.local_name, placeholders),
+            })
+            .collect()
+    };
+    crate::model::manifest::MergerDirectives {
+        node: directives.node.clone(),
+        replace: sub_refs(&directives.replace),
+        remove: sub_refs(&directives.remove),
+        strict: sub_refs(&directives.strict),
+        selector: directives
+            .selector
+            .as_ref()
+            .map(|s| substitute_manifest_placeholders(s, placeholders)),
+    }
+}
+
+fn split_and_norm(items: &[String], sep: char, placeholders: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = items
+        .iter()
+        .flat_map(|s| {
+            let sub = substitute_manifest_placeholders(s, placeholders);
+            sub.split(sep)
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn sort_dedup_sub(items: &[String], placeholders: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = items
+        .iter()
+        .map(|s| substitute_manifest_placeholders(s, placeholders).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn sub_bool_attr(
@@ -1901,7 +1950,7 @@ fn substitute_placeholders_in_file(
             .map(|cd| ChildDirective {
                 tag: cd.tag.clone(),
                 name: sub_opt(&cd.name),
-                merger: cd.merger.clone(),
+                merger: sub_merger_directives(&cd.merger, placeholders),
             })
             .collect()
     };
@@ -1912,7 +1961,7 @@ fn substitute_placeholders_in_file(
             enabled: sub_bool_attr(&app.enabled, placeholders),
             permission: sub_string_attr(&app.permission, placeholders),
             allow_backup: sub_bool_attr(&app.allow_backup, placeholders),
-            merger: app.merger.clone(),
+            merger: sub_merger_directives(&app.merger, placeholders),
             child_directives: sub_children(&app.child_directives),
         }),
         uses_permissions: mf
@@ -1922,74 +1971,73 @@ fn substitute_placeholders_in_file(
                 tag: up.tag.clone(),
                 name: sub_string_attr(&up.name, placeholders),
                 max_sdk_version: sub_opt(&up.max_sdk_version),
-                uses_permission_flags: up
-                    .uses_permission_flags
-                    .iter()
-                    .map(|f| substitute_manifest_placeholders(f, placeholders))
-                    .collect(),
-                merger: up.merger.clone(),
+                uses_permission_flags: split_and_norm(&up.uses_permission_flags, '|', placeholders),
+                merger: sub_merger_directives(&up.merger, placeholders),
             })
             .collect(),
         top_level_directives: sub_children(&mf.top_level_directives),
         components: mf
             .components
             .iter()
-            .map(|comp| ManifestComponent {
-                component_kind: comp.component_kind,
-                declared_name: substitute_manifest_placeholders(&comp.declared_name, placeholders),
-                target_activity: sub_opt(&comp.target_activity),
-                declared_exported: sub_bool_attr(&comp.declared_exported, placeholders),
-                declared_enabled: sub_bool_attr(&comp.declared_enabled, placeholders),
-                permission: sub_string_attr(&comp.permission, placeholders),
-                read_permission: sub_string_attr(&comp.read_permission, placeholders),
-                write_permission: sub_string_attr(&comp.write_permission, placeholders),
-                authorities: comp
-                    .authorities
-                    .iter()
-                    .map(|a| substitute_manifest_placeholders(a, placeholders))
-                    .collect(),
-                grant_uri_permissions: sub_bool_attr(&comp.grant_uri_permissions, placeholders),
-                intent_filters: comp
+            .map(|comp| {
+                let mut intent_filters: Vec<IntentFilter> = comp
                     .intent_filters
                     .iter()
-                    .map(|f| IntentFilter {
-                        actions: f
-                            .actions
-                            .iter()
-                            .map(|a| substitute_manifest_placeholders(a, placeholders))
-                            .collect(),
-                        categories: f
-                            .categories
-                            .iter()
-                            .map(|c| substitute_manifest_placeholders(c, placeholders))
-                            .collect(),
-                        auto_verify: sub_bool_attr(&f.auto_verify, placeholders),
-                        priority: sub_string_attr(&f.priority, placeholders),
-                        order: sub_string_attr(&f.order, placeholders),
-                        data: f
+                    .map(|f| {
+                        let mut data: Vec<DataElement> = f
                             .data
                             .iter()
                             .map(|d| sub_data_element(d, placeholders))
-                            .collect(),
-                        relative_filter_groups: f
-                            .relative_filter_groups
-                            .iter()
-                            .map(|g| crate::model::manifest::UriRelativeFilterGroup {
-                                allow: sub_bool_attr(&g.allow, placeholders),
-                                data: g
-                                    .data
-                                    .iter()
-                                    .map(|d| sub_data_element(d, placeholders))
-                                    .collect(),
-                            })
-                            .collect(),
-                        merger: f.merger.clone(),
+                            .collect();
+                        data.sort();
+                        data.dedup();
+                        IntentFilter {
+                            actions: sort_dedup_sub(&f.actions, placeholders),
+                            categories: sort_dedup_sub(&f.categories, placeholders),
+                            auto_verify: sub_bool_attr(&f.auto_verify, placeholders),
+                            priority: sub_string_attr(&f.priority, placeholders),
+                            order: sub_string_attr(&f.order, placeholders),
+                            data,
+                            relative_filter_groups: f
+                                .relative_filter_groups
+                                .iter()
+                                .map(|g| {
+                                    let mut gdata: Vec<DataElement> = g
+                                        .data
+                                        .iter()
+                                        .map(|d| sub_data_element(d, placeholders))
+                                        .collect();
+                                    gdata.sort();
+                                    gdata.dedup();
+                                    crate::model::manifest::UriRelativeFilterGroup {
+                                        allow: sub_bool_attr(&g.allow, placeholders),
+                                        data: gdata,
+                                    }
+                                })
+                                .collect(),
+                            merger: sub_merger_directives(&f.merger, placeholders),
+                        }
                     })
-                    .collect(),
-                merger: comp.merger.clone(),
-                parent_directive: comp.parent_directive,
-                child_directives: sub_children(&comp.child_directives),
-                span: comp.span,
+                    .collect();
+                intent_filters.sort();
+                intent_filters.dedup();
+                ManifestComponent {
+                    component_kind: comp.component_kind,
+                    declared_name: substitute_manifest_placeholders(&comp.declared_name, placeholders),
+                    target_activity: sub_opt(&comp.target_activity),
+                    declared_exported: sub_bool_attr(&comp.declared_exported, placeholders),
+                    declared_enabled: sub_bool_attr(&comp.declared_enabled, placeholders),
+                    permission: sub_string_attr(&comp.permission, placeholders),
+                    read_permission: sub_string_attr(&comp.read_permission, placeholders),
+                    write_permission: sub_string_attr(&comp.write_permission, placeholders),
+                    authorities: split_and_norm(&comp.authorities, ';', placeholders),
+                    grant_uri_permissions: sub_bool_attr(&comp.grant_uri_permissions, placeholders),
+                    intent_filters,
+                    merger: sub_merger_directives(&comp.merger, placeholders),
+                    parent_directive: comp.parent_directive,
+                    child_directives: sub_children(&comp.child_directives),
+                    span: comp.span,
+                }
             })
             .collect(),
         gradle_namespaces: mf.gradle_namespaces.clone(),

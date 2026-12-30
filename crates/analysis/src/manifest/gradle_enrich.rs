@@ -405,6 +405,29 @@ fn resolve_block_ctx<'a>(
             let idx = intern_ss_name(ss_names, (*ident).to_string());
             Some(BlockCtx::SourceSet(Some(idx)))
         }
+        (
+            BlockCtx::SourceSets,
+            [PathSeg::Ident(ident), PathSeg::Ident("manifest")],
+        ) if !is_container_or_scope_method(ident) && !is_collection_callback(ident) => {
+            let idx = intern_ss_name(ss_names, (*ident).to_string());
+            Some(BlockCtx::SourceSetManifest(Some(idx)))
+        }
+        (
+            BlockCtx::SourceSets,
+            [PathSeg::Ident(name), PathSeg::Ident("manifest")],
+        ) if is_collection_callback(name) => Some(BlockCtx::SourceSetManifest(None)),
+        (
+            BlockCtx::SourceSets,
+            [
+                PathSeg::Call { method, literal_arg, arg_count },
+                PathSeg::Ident("manifest"),
+            ],
+        ) if is_source_set_factory(method) && *arg_count == 1 => {
+            let idx = literal_arg
+                .as_ref()
+                .map(|s| intern_ss_name(ss_names, s.clone()));
+            Some(BlockCtx::SourceSetManifest(idx))
+        }
         (BlockCtx::SourceSet(ss_opt), [PathSeg::Ident("manifest")]) => {
             Some(BlockCtx::SourceSetManifest(ss_opt))
         }

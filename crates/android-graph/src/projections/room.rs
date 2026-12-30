@@ -77,8 +77,16 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     // candidates as fatal `MalformedJson` and unrelated non-numeric files (e.g. `notes.json`)
     // as `NonNumericFileInHistoryDir`. Only additionally fail on Phase A errors for numeric
     // Room candidate filenames (`^[0-9]+\.json$`).
-    let room_roots: BTreeSet<&analysis::source::RepoPath> =
-        gradle_ctx.room_schema_dirs.iter().collect();
+    let mut room_roots: BTreeSet<analysis::source::RepoPath> = gradle_ctx
+        .room_schema_dirs
+        .iter()
+        .cloned()
+        .collect();
+    for raw_dir in &ctx.resolution_opts.room.schema_dirs {
+        if let Ok(rp) = analysis::source::RepoPath::new_non_empty(raw_dir) {
+            room_roots.insert(rp);
+        }
+    }
     let intrinsic_errors = ctx.collect_intrinsic_issues(repo, false, |f| {
         f.parser_kind == ParserKind::Json
             && f.path.file_name().is_some_and(is_numeric_json_filename)
@@ -148,7 +156,11 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
     let mut by_history: BTreeMap<(String, String), Vec<&RoomSchemaSnapshot>> = BTreeMap::new();
     for (_ver_id, snap) in &rp.snapshots {
         let key = (
-            ctx.analysis_to_project_rel(&snap.export_root),
+            if snap.export_root.is_root() {
+                String::new()
+            } else {
+                ctx.analysis_to_project_rel(&snap.export_root)
+            },
             snap.database_fqn.clone(),
         );
         by_history.entry(key).or_default().push(snap);
@@ -179,7 +191,16 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
             }
         }
         if !missing.is_empty() && unresolved_meta.is_empty() {
-            return WireExtraction::absent(SCHEMA, Vec::new(), missing);
+            let mut metadata = Map::new();
+            ctx.attach_config_assumptions(&mut metadata);
+            return WireExtraction::absent_with_metadata(SCHEMA, Vec::new(), missing, metadata);
+        }
+        if ctx.completeness == crate::projections::protocol::Completeness::Strict
+            && !unresolved_meta.is_empty()
+        {
+            return Err(WireFailure::summary_only(
+                "strict Room schema extraction failed: unresolved or conflicting Room schema diagnostics present; use completeness=exploration",
+            ));
         }
         let mut metadata = Map::new();
         metadata.insert("databases".to_string(), Value::Array(Vec::new()));
@@ -721,6 +742,14 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
         ));
     }
 
+    if ctx.completeness == crate::projections::protocol::Completeness::Strict
+        && !unresolved_meta.is_empty()
+    {
+        return Err(WireFailure::summary_only(
+            "strict Room schema extraction failed: unresolved or conflicting Room schema diagnostics present; use completeness=exploration",
+        ));
+    }
+
     let mut metadata = Map::new();
     metadata.insert("databases".to_string(), Value::Array(databases_meta));
     metadata.insert("unresolved".to_string(), Value::Array(unresolved_meta));
@@ -819,7 +848,11 @@ fn resolve_history_prefixes(
     let mut prefixes = Vec::with_capacity(selected.len());
     let mut seen = BTreeSet::new();
     for ((export_root_rel, db_fqn), _snap) in selected {
-        let alias_key = format!("{export_root_rel}/{db_fqn}");
+        let alias_key = if export_root_rel.is_empty() {
+            db_fqn.clone()
+        } else {
+            format!("{export_root_rel}/{db_fqn}")
+        };
         let resolved = if let Some(alias) = history_aliases.get(&alias_key) {
             alias.clone()
         } else if let Some(alias) = history_aliases.get(db_fqn) {

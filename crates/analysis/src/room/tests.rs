@@ -1060,7 +1060,7 @@ fn regression_unicode_annotation_no_panic_and_shadowed_wildcard_and_fqn_and_java
     "#;
     let p_fqn = parse_source(fqn_kt, SyntaxGrammar::Kotlin).unwrap();
     let b_fqn = extract_room_ast(fqn_kt, &p_fqn);
-    assert_eq!(b_fqn.facts.entities[0].table_name, None);
+    assert_eq!(b_fqn.facts.entities[0].table_name.as_deref(), Some("users"));
     let ins_access = &b_fqn.facts.daos[0].methods[0].accesses;
     assert_eq!(
         ins_access,
@@ -3013,4 +3013,140 @@ fn opts_room_schema_dirs_discovers_history_without_gradle_block() {
     };
     assert_eq!(rp.histories.len(), 1);
     assert_eq!(rp.histories[0].export_root.as_str(), "custom/schemas");
+}
+
+#[test]
+fn slice4_room_scoped_consts_automigrations_replace_sql_variance_and_defaults() {
+    use crate::syntax::{SyntaxGrammar, parse_source};
+
+    // 1. Named companion const val, positional @AutoMigration(1, 2), arrayOf(...),
+    //    @Entity(tableName = ""), @Entity(tableName = CONST), @field: use-site target.
+    let kt_src = r#"
+package com.example.db
+import androidx.room.*
+
+const val TABLE_NAME = "items"
+
+@Entity(tableName = TABLE_NAME)
+data class ItemEntity(@PrimaryKey @field:ColumnInfo(name = "id") val id: Int)
+
+@Entity(tableName = "")
+data class EmptyNameEntity(@PrimaryKey val id: Int)
+
+@Dao
+interface ItemDao {
+    @Query("SELECT * FROM items")
+    fun paged(): androidx.paging.PagingSource<Int, out ItemEntity>
+
+    @Query("REPLACE INTO items(id) VALUES(:id)")
+    fun replaceItem(id: Int)
+}
+
+@Database(
+    entities = arrayOf(ItemEntity::class),
+    version = AppDb.DB_VERSION,
+    autoMigrations = [AutoMigration(1, 2)],
+)
+abstract class AppDb : RoomDatabase() {
+    companion object Meta {
+        const val DB_VERSION = 2
+    }
+}
+"#;
+    let parsed_kt = parse_source(kt_src, SyntaxGrammar::Kotlin).unwrap();
+    let bundle_kt = crate::room::ast::extract_room_ast(kt_src, &parsed_kt);
+    assert_eq!(bundle_kt.facts.databases.len(), 1);
+    assert_eq!(bundle_kt.facts.databases[0].version, Some(2));
+    assert_eq!(bundle_kt.facts.databases[0].entity_refs.len(), 1);
+    assert_eq!(bundle_kt.facts.databases[0].auto_migrations.len(), 1);
+    assert_eq!(bundle_kt.facts.databases[0].auto_migrations[0].0, 1);
+    assert_eq!(bundle_kt.facts.databases[0].auto_migrations[0].1, 2);
+    assert_eq!(
+        bundle_kt
+            .facts
+            .entities
+            .iter()
+            .find(|e| e.class_fqn.ends_with("ItemEntity"))
+            .unwrap()
+            .table_name
+            .as_deref(),
+        Some("items")
+    );
+    assert_eq!(
+        bundle_kt
+            .facts
+            .entities
+            .iter()
+            .find(|e| e.class_fqn.ends_with("EmptyNameEntity"))
+            .unwrap()
+            .table_name,
+        None,
+        "empty @Entity(tableName = \"\") must not be Some(\"\")"
+    );
+
+    // 2. Java hex/octal static final int constants and `$` inside Java @Query string.
+    let java_src = r#"
+package com.example.db;
+import androidx.room.*;
+
+@Dao
+interface LegacyDao {
+    @Query("SELECT * FROM tbl$1")
+    int count();
+}
+
+@Database(entities = {}, version = LegacyDb.VER)
+abstract class LegacyDb extends RoomDatabase {
+    static final int VER = 0x10;
+}
+"#;
+    let parsed_j = parse_source(java_src, SyntaxGrammar::Java).unwrap();
+    let bundle_j = crate::room::ast::extract_room_ast(java_src, &parsed_j);
+    assert_eq!(bundle_j.facts.databases[0].version, Some(16));
+    let legacy_dao = &bundle_j.facts.daos[0];
+    assert!(
+        legacy_dao.methods[0].accesses.iter().any(|(_, t)| t == "tbl$1"),
+        "Java @Query string with `$` must be preserved: {:?}",
+        legacy_dao.methods[0].accesses
+    );
+
+    // 3. REPLACE INTO parses cleanly in dao_sql.
+    let rep = crate::room::dao_sql::analyze_sql("REPLACE INTO items(id) VALUES(:id)");
+    assert!(!rep.incomplete_coverage, "REPLACE INTO should not be incomplete: {rep:?}");
+    assert!(rep.accesses.iter().any(|(_, t)| t == "items"), "{rep:?}");
+
+    // 4. CURRENT_TIMESTAMP is NOT treated as a safe non-null static literal in room/diff.rs.
+    let from = parse_schema(1, "CREATE TABLE `t` (`id` INTEGER NOT NULL, PRIMARY KEY(`id`))", "h1", r#"[{"fieldPath":"id","columnName":"id","affinity":"INTEGER","notNull":true}]"#);
+    let to = parse_schema(2, "CREATE TABLE `t` (`id` INTEGER NOT NULL, `ts` TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(`id`))", "h2", r#"[{"fieldPath":"id","columnName":"id","affinity":"INTEGER","notNull":true},{"fieldPath":"ts","columnName":"ts","affinity":"TEXT","notNull":true,"defaultValue":"CURRENT_TIMESTAMP"}]"#);
+    let report = diff_snapshots(&from, &to, &[]);
+    assert!(
+        report.interpreted_findings.iter().any(|f| {
+            f.change_code == "default_usability_unverified"
+                && f.severity == crate::model::room::RoomChangeSeverity::Warning
+        }),
+        "CURRENT_TIMESTAMP must NOT be treated as safe static default: {:?}",
+        report.interpreted_findings
+    );
+}
+
+fn parse_schema(ver: i32, create_sql: &str, hash: &str, fields_json: &str) -> crate::model::room::RoomSchemaSnapshot {
+    let raw = format!(
+        r#"{{"formatVersion":1,"database":{{"version":{ver},"identityHash":"{hash}","entities":[{{"tableName":"t","createSql":"{create_sql}","fields":{fields_json},"primaryKey":{{"columnNames":["id"],"autoGenerate":false}},"indices":[],"foreignKeys":[]}}],"views":[],"setupQueries":[]}}}}"#
+    );
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let cand = crate::room::schema_json::classify_json_value(&val);
+    let crate::model::room::RoomJsonCandidate::ParsedV1(parsed) = cand else {
+        panic!("expected ParsedV1: {cand:?}");
+    };
+    let root = RepoPath::new_non_empty("schemas").unwrap();
+    let hist = crate::id::RoomHistoryId::new(root.as_str(), "com.example.Db");
+    crate::room::validate::validate_and_resolve_snapshot(
+        &parsed,
+        hist,
+        root,
+        "com.example.Db".to_string(),
+        None,
+        &RepoPath::new_non_empty(&format!("schemas/com.example.Db/{ver}.json")).unwrap(),
+    )
+    .unwrap()
 }

@@ -234,9 +234,7 @@ fn parse_entity(
         Some(v) => parse_string_array(v, "invalid_content_sync_triggers")?,
     };
 
-    let is_virtual = fts_version.is_some()
-        || fts_options.is_some()
-        || is_virtual_table_ddl(&raw_create_sql);
+    let is_virtual = is_virtual_table_ddl(&raw_create_sql);
 
     let fields_arr = obj
         .get("fields")

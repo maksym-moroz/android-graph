@@ -46,7 +46,24 @@ pub fn analyze_sql(sql: &str) -> SqlAnalysisResult {
     }
 
     let dialect = SQLiteDialect {};
-    let stmts = match Parser::parse_sql(&dialect, trimmed) {
+    // sqlparser's SQLiteDialect rejects standalone `REPLACE INTO ...`; rewrite a leading
+    // `REPLACE INTO` keyword to `INSERT OR REPLACE INTO` (preserving exact table/columns/values).
+    let normalized_sql = {
+        let mut words = trimmed.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some(w1), Some(w2))
+                if w1.eq_ignore_ascii_case("REPLACE") && w2.eq_ignore_ascii_case("INTO") =>
+            {
+                let rest_start = trimmed
+                    .find(w2)
+                    .map(|idx| idx + w2.len())
+                    .unwrap_or(trimmed.len());
+                format!("INSERT OR REPLACE INTO{}", &trimmed[rest_start..])
+            }
+            _ => trimmed.to_string(),
+        }
+    };
+    let stmts = match Parser::parse_sql(&dialect, &normalized_sql) {
         Ok(s) if !s.is_empty() => s,
         _ => {
             return SqlAnalysisResult {
@@ -779,17 +796,30 @@ impl SqlWalker {
                 self.visit_expr(b, ctes);
             }
             Expr::Like {
-                expr, pattern, ..
+                expr,
+                pattern,
+                escape_char,
+                ..
             }
             | Expr::ILike {
-                expr, pattern, ..
+                expr,
+                pattern,
+                escape_char,
+                ..
             }
             | Expr::SimilarTo {
-                expr, pattern, ..
-            }
-            | Expr::RLike {
-                expr, pattern, ..
+                expr,
+                pattern,
+                escape_char,
+                ..
             } => {
+                self.visit_expr(expr, ctes);
+                self.visit_expr(pattern, ctes);
+                if let Some(esc) = escape_char {
+                    self.visit_expr(esc, ctes);
+                }
+            }
+            Expr::RLike { expr, pattern, .. } => {
                 self.visit_expr(expr, ctes);
                 self.visit_expr(pattern, ctes);
             }

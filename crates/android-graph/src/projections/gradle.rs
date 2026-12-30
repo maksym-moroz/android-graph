@@ -45,7 +45,9 @@ pub fn emit(ctx: &ProjectionsContext, repo: &ExtractedRepo) -> Result<WireExtrac
                 "The anchor settings.gradle / settings.gradle.kts is outside the declared scope",
             ));
         }
-        return WireExtraction::absent(SCHEMA, Vec::new(), missing_anchors);
+        let mut metadata = Map::new();
+        ctx.attach_config_assumptions(&mut metadata);
+        return WireExtraction::absent_with_metadata(SCHEMA, Vec::new(), missing_anchors, metadata);
     }
 
     let (domain_out, gradle_ctx) = ctx.resolve_gradle(repo);
@@ -275,8 +277,6 @@ pub fn emit_from_resolved(
     }
 
     for diag in &domain_out.diagnostics {
-        unresolved_entries.push(diag_to_unresolved_entry(diag, ctx));
-        let wd = WireDiagnostic::from_analysis_diag(diag, ctx);
         if diag.reason_code == ReasonCode::ConventionPluginPartial {
             has_convention_plugin_partial = true;
         }
@@ -284,7 +284,8 @@ pub fn emit_from_resolved(
             diag.severity,
             DiagnosticSeverity::Error | DiagnosticSeverity::Warning
         ) {
-            completeness_findings.push(wd);
+            unresolved_entries.push(diag_to_unresolved_entry(diag, ctx));
+            completeness_findings.push(WireDiagnostic::from_analysis_diag(diag, ctx));
         }
     }
 
@@ -407,12 +408,29 @@ pub fn emit_from_resolved(
         entry.worst_knowledge = worse_knowledge(entry.worst_knowledge, edge.knowledge());
     }
 
+    // Deduplicate completeness findings BEFORE capping warnings or checking strictness so
+    // strict failures and `metadata.unresolved` share the exact same deduplicated ledger.
+    let deduped_unresolved = dedup_unresolved_entries(unresolved_entries);
+    let mut seen_wd: BTreeSet<(String, String, u32, u32, String)> = BTreeSet::new();
+    let deduped_findings: Vec<WireDiagnostic> = completeness_findings
+        .into_iter()
+        .filter(|wd| {
+            seen_wd.insert((
+                wd.code.clone().unwrap_or_default(),
+                wd.path.clone().unwrap_or_default(),
+                wd.line.unwrap_or(0),
+                wd.column.unwrap_or(0),
+                wd.message.clone(),
+            ))
+        })
+        .collect();
+
     // Unified completeness decision: strict fails on ANY finding; exploration marks `partial`.
-    let is_incomplete = !completeness_findings.is_empty()
-        || !unresolved_entries.is_empty()
+    let is_incomplete = !deduped_findings.is_empty()
+        || !deduped_unresolved.is_empty()
         || has_convention_plugin_partial;
     if ctx.completeness == Completeness::Strict && is_incomplete {
-        let first = completeness_findings.first().cloned().unwrap_or_else(|| {
+        let first = deduped_findings.first().cloned().unwrap_or_else(|| {
             WireDiagnostic::message("unresolved or convention-plugin Gradle declarations present")
         });
         let summary = if has_convention_plugin_partial {
@@ -421,7 +439,7 @@ pub fn emit_from_resolved(
             "strict Gradle extraction failed: unresolved or dynamic dependency declarations present; use android-gradle-modules-exploration without required negative rules"
         };
         return Err(
-            WireFailure::with_first(summary, first).with_warnings(cap_warnings(completeness_findings))
+            WireFailure::with_first(summary, first).with_warnings(cap_warnings(deduped_findings))
         );
     }
 
@@ -483,9 +501,8 @@ pub fn emit_from_resolved(
         "completeness".to_string(),
         Value::String(ctx.completeness.as_str().to_string()),
     );
-    if !unresolved_entries.is_empty() {
-        let deduped = dedup_unresolved_entries(unresolved_entries);
-        metadata.insert("unresolved".to_string(), Value::Array(deduped));
+    if !deduped_unresolved.is_empty() {
+        metadata.insert("unresolved".to_string(), Value::Array(deduped_unresolved));
     }
     ctx.attach_config_assumptions(&mut metadata);
 

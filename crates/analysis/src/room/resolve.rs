@@ -1275,7 +1275,13 @@ fn parse_numeric_stem(stem: &str) -> NumericStem {
 }
 
 fn is_direct_child_of_any(dir: &RepoPath, roots: &BTreeSet<&RepoPath>) -> bool {
-    dir.parent().is_some_and(|p| roots.contains(&p))
+    if dir.parent().is_some_and(|p| roots.contains(&p)) {
+        return true;
+    }
+    // Also recognize `<root>/<variant>/<db.fqn>` (2 levels below a configured Room schema root).
+    dir.parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|gp| roots.contains(&gp))
 }
 
 /// Returns true when `dir` matches Room's conventional `schemas/<db.fqn>` export layout.

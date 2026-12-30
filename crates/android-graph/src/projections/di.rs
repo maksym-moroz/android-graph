@@ -720,6 +720,13 @@ fn emit_discovery_graph(
     }
 
     if domain_out.nodes.is_empty() && domain_out.edges.is_empty() {
+        if ctx.completeness == crate::projections::protocol::Completeness::Strict
+            && !unresolved.is_empty()
+        {
+            return Err(WireFailure::summary_only(
+                "strict DI discovery extraction failed: unresolved DI diagnostics or parse errors present; use completeness=exploration",
+            ));
+        }
         let mut metadata = Map::new();
         metadata.insert("view".to_string(), Value::String("graph".to_string()));
         metadata.insert("unresolved".to_string(), Value::Array(unresolved));
@@ -962,6 +969,14 @@ fn emit_discovery_graph(
 
     entities.sort_by(|a, b| a.id.cmp(&b.id));
     relationships.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if ctx.completeness == crate::projections::protocol::Completeness::Strict
+        && !unresolved.is_empty()
+    {
+        return Err(WireFailure::summary_only(
+            "strict DI discovery extraction failed: unresolved DI diagnostics or parse errors present; use completeness=exploration",
+        ));
+    }
 
     let mut metadata = Map::new();
     metadata.insert("view".to_string(), Value::String("graph".to_string()));
